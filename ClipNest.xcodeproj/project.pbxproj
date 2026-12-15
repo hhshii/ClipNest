@@ -1,0 +1,373 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		A10000040000000000000001 /* ClipNestCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000030000000000000002 /* ClipNestCore */; };
+		A10000040000000000000002 /* ClipNestCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000030000000000000003 /* ClipNestCore */; };
+		A10000060000000000000001 /* ClipNestMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000001 /* ClipNestMacApp.swift */; };
+		A10000060000000000000002 /* MacClipboardMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000002 /* MacClipboardMonitor.swift */; };
+		A10000060000000000000003 /* ClipNestIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000004 /* ClipNestIOSApp.swift */; };
+		A10000060000000000000004 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000005 /* ContentView.swift */; };
+		A10000060000000000000005 /* ClipNestIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000006 /* ClipNestIntents.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		A10000050000000000000001 /* ClipNestMacApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipNestMacApp.swift; sourceTree = "<group>"; };
+		A10000050000000000000002 /* MacClipboardMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacClipboardMonitor.swift; sourceTree = "<group>"; };
+		A10000050000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A10000050000000000000004 /* ClipNestIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipNestIOSApp.swift; sourceTree = "<group>"; };
+		A10000050000000000000005 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		A10000050000000000000006 /* ClipNestIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipNestIntents.swift; sourceTree = "<group>"; };
+		A10000050000000000000007 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A10000070000000000000001 /* ClipNestMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000070000000000000002 /* ClipNestIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		A10000090000000000000002 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000040000000000000001 /* ClipNestCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000090000000000000005 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000040000000000000002 /* ClipNestCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		A10000020000000000000001 = {
+			isa = PBXGroup;
+			children = (
+				A10000020000000000000003 /* Apps */,
+				A10000020000000000000002 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		A10000020000000000000002 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				A10000070000000000000001 /* ClipNestMac.app */,
+				A10000070000000000000002 /* ClipNestIOS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		A10000020000000000000003 /* Apps */ = {
+			isa = PBXGroup;
+			children = (
+				A10000020000000000000004 /* ClipNestMac */,
+				A10000020000000000000005 /* ClipNestIOS */,
+			);
+			path = Apps;
+			sourceTree = "<group>";
+		};
+		A10000020000000000000004 /* ClipNestMac */ = {
+			isa = PBXGroup;
+			children = (
+				A10000050000000000000001 /* ClipNestMacApp.swift */,
+				A10000050000000000000002 /* MacClipboardMonitor.swift */,
+				A10000050000000000000003 /* Info.plist */,
+			);
+			path = ClipNestMac;
+			sourceTree = "<group>";
+		};
+		A10000020000000000000005 /* ClipNestIOS */ = {
+			isa = PBXGroup;
+			children = (
+				A10000050000000000000004 /* ClipNestIOSApp.swift */,
+				A10000050000000000000005 /* ContentView.swift */,
+				A10000050000000000000006 /* ClipNestIntents.swift */,
+				A10000050000000000000007 /* Info.plist */,
+			);
+			path = ClipNestIOS;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		A10000080000000000000001 /* ClipNestMac */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A100000A0000000000000002 /* Build configuration list for PBXNativeTarget "ClipNestMac" */;
+			buildPhases = (
+				A10000090000000000000001 /* Sources */,
+				A10000090000000000000002 /* Frameworks */,
+				A10000090000000000000003 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ClipNestMac;
+			packageProductDependencies = (
+				A10000030000000000000002 /* ClipNestCore */,
+			);
+			productName = ClipNestMac;
+			productReference = A10000070000000000000001 /* ClipNestMac.app */;
+			productType = "com.apple.product-type.application";
+		};
+		A10000080000000000000002 /* ClipNestIOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A100000A0000000000000003 /* Build configuration list for PBXNativeTarget "ClipNestIOS" */;
+			buildPhases = (
+				A10000090000000000000004 /* Sources */,
+				A10000090000000000000005 /* Frameworks */,
+				A10000090000000000000006 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ClipNestIOS;
+			packageProductDependencies = (
+				A10000030000000000000003 /* ClipNestCore */,
+			);
+			productName = ClipNestIOS;
+			productReference = A10000070000000000000002 /* ClipNestIOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		A10000010000000000000001 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1600;
+				LastUpgradeCheck = 1600;
+			};
+			buildConfigurationList = A100000A0000000000000001 /* Build configuration list for PBXProject "ClipNest" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				zh_CN,
+				Base,
+			);
+			mainGroup = A10000020000000000000001;
+			packageReferences = (
+				A10000030000000000000001 /* XCLocalSwiftPackageReference "Packages/ClipNestCore" */,
+			);
+			productRefGroup = A10000020000000000000002 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				A10000080000000000000001 /* ClipNestMac */,
+				A10000080000000000000002 /* ClipNestIOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		A10000090000000000000003 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000090000000000000006 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		A10000090000000000000001 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000060000000000000001 /* ClipNestMacApp.swift in Sources */,
+				A10000060000000000000002 /* MacClipboardMonitor.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000090000000000000004 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000060000000000000003 /* ClipNestIOSApp.swift in Sources */,
+				A10000060000000000000004 /* ContentView.swift in Sources */,
+				A10000060000000000000005 /* ClipNestIntents.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A100000B0000000000000001 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = "DEBUG $(inherited)";
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 6.0;
+			};
+			name = Debug;
+		};
+		A100000B0000000000000002 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_VERSION = 6.0;
+			};
+			name = Release;
+		};
+		A100000B0000000000000003 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Apps/ClipNestMac/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.clipnest.mac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Debug;
+		};
+		A100000B0000000000000004 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				COMBINE_HIDPI_IMAGES = YES;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Apps/ClipNestMac/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 15.0;
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.clipnest.mac;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+			};
+			name = Release;
+		};
+		A100000B0000000000000005 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Apps/ClipNestIOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.clipnest.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A100000B0000000000000006 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Apps/ClipNestIOS/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = com.clipnest.ios;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		A100000A0000000000000001 /* Build configuration list for PBXProject "ClipNest" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A100000B0000000000000001 /* Debug */,
+				A100000B0000000000000002 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A100000A0000000000000002 /* Build configuration list for PBXNativeTarget "ClipNestMac" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A100000B0000000000000003 /* Debug */,
+				A100000B0000000000000004 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		A100000A0000000000000003 /* Build configuration list for PBXNativeTarget "ClipNestIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A100000B0000000000000005 /* Debug */,
+				A100000B0000000000000006 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		A10000030000000000000001 /* XCLocalSwiftPackageReference "Packages/ClipNestCore" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = Packages/ClipNestCore;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		A10000030000000000000002 /* ClipNestCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000030000000000000001 /* XCLocalSwiftPackageReference "Packages/ClipNestCore" */;
+			productName = ClipNestCore;
+		};
+		A10000030000000000000003 /* ClipNestCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000030000000000000001 /* XCLocalSwiftPackageReference "Packages/ClipNestCore" */;
+			productName = ClipNestCore;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = A10000010000000000000001 /* Project object */;
+}

@@ -1,0 +1,23 @@
+import Foundation
+
+public enum SyncChannelKind: String, Codable, Hashable, Sendable, CaseIterable {
+    case lan
+    case relay
+    case cloudKit
+}
+
+public enum SyncTransportError: Error, Sendable {
+    case notConnected
+    case invalidEndpoint
+    case encodingFailed
+    case sendFailed(String)
+}
+
+public protocol SyncTransport: Sendable {
+    var channel: SyncChannelKind { get }
+    func isAvailable() async -> Bool
+    func start() async throws
+    func stop() async
+    func send(_ envelope: SyncEnvelope) async throws
+    func incomingStream() async -> AsyncStream<SyncEnvelope>
+}
