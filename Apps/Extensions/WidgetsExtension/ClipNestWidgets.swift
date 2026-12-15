@@ -57,6 +57,7 @@ private struct ClipWidgetProvider: TimelineProvider {
 
 private struct ClipNestWidgetEntryView: View {
     @Environment(\.widgetFamily) private var family
+    @Environment(\.widgetRenderingMode) private var renderingMode
     let entry: ClipWidgetEntry
 
     var body: some View {
@@ -80,6 +81,7 @@ private struct ClipNestWidgetEntryView: View {
                 Label("剪存", systemImage: "doc.on.clipboard")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.tint)
+                    .widgetAccentable()
                 Spacer()
             }
 
@@ -99,29 +101,32 @@ private struct ClipNestWidgetEntryView: View {
 
             HStack(spacing: 6) {
                 Button(intent: SaveClipboardIntent()) {
-                    VStack(spacing: 2) {
-                        Image(systemName: "arrow.up.circle.fill")
-                            .font(.body)
+                    VStack(spacing: 3) {
+                        Image(systemName: "arrow.up")
+                            .font(.subheadline.weight(.semibold))
                         Text("推送")
-                            .font(.caption2.weight(.medium))
+                            .font(.caption2.weight(.semibold))
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
                 .tint(.blue)
+                .widgetAccentable()
 
                 Button(intent: PullLatestClipIntent()) {
-                    VStack(spacing: 2) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.body)
+                    VStack(spacing: 3) {
+                        Image(systemName: "arrow.down")
+                            .font(.subheadline.weight(.semibold))
                         Text("拉取")
-                            .font(.caption2.weight(.medium))
+                            .font(.caption2.weight(.semibold))
                     }
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 6)
                 }
                 .buttonStyle(.bordered)
+                .buttonBorderShape(.roundedRectangle(radius: 12))
                 .tint(.teal)
             }
         }
@@ -131,9 +136,10 @@ private struct ClipNestWidgetEntryView: View {
     private func mediumOrLargeView(maxItems: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                Label("剪存", systemImage: "doc.on.clipboard.fill")
+                Label("剪存", systemImage: "doc.on.clipboard")
                     .font(.subheadline.weight(.semibold))
                     .foregroundStyle(.tint)
+                    .widgetAccentable()
 
                 Spacer()
 
@@ -142,14 +148,17 @@ private struct ClipNestWidgetEntryView: View {
                         .font(.caption2.weight(.semibold))
                 }
                 .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.capsule)
                 .controlSize(.mini)
                 .tint(.blue)
+                .widgetAccentable()
 
                 Button(intent: PullLatestClipIntent()) {
                     Label("拉取最新", systemImage: "arrow.down")
                         .font(.caption2.weight(.semibold))
                 }
                 .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
                 .controlSize(.mini)
                 .tint(.teal)
             }
@@ -169,6 +178,7 @@ private struct ClipNestWidgetEntryView: View {
                                 Image(systemName: iconName(for: item))
                                     .font(.caption2)
                                     .foregroundStyle(item.isPinned ? .orange : .secondary)
+                                    .widgetAccentable(item.isPinned)
                                 Text(item.displayPreview)
                                     .font(.caption)
                                     .lineLimit(1)
@@ -179,9 +189,9 @@ private struct ClipNestWidgetEntryView: View {
                                     .foregroundStyle(.tertiary)
                                     .lineLimit(1)
                             }
-                            .padding(.horizontal, 8)
+                            .padding(.horizontal, 9)
                             .padding(.vertical, 5)
-                            .background(Color(.secondarySystemFill), in: RoundedRectangle(cornerRadius: 7))
+                            .background(rowBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
                         .buttonStyle(.plain)
                     }
@@ -192,10 +202,18 @@ private struct ClipNestWidgetEntryView: View {
         .containerBackground(.fill.tertiary, for: .widget)
     }
 
+    private var rowBackground: AnyShapeStyle {
+        if renderingMode == .accented {
+            return AnyShapeStyle(.primary.opacity(0.08))
+        }
+        return AnyShapeStyle(Color(.secondarySystemFill))
+    }
+
     private var accessoryRectangularView: some View {
         VStack(alignment: .leading, spacing: 2) {
             Label("剪存", systemImage: "doc.on.clipboard")
                 .font(.caption2.weight(.semibold))
+                .widgetAccentable()
             Text(entry.items.first?.displayPreview ?? "轻点同步剪贴板")
                 .font(.caption2)
                 .lineLimit(2)
@@ -208,7 +226,7 @@ private struct ClipNestWidgetEntryView: View {
         switch item.kind {
         case .url: return "link"
         case .image: return "photo"
-        case .video: return "video.fill"
+        case .video: return "video"
         case .color: return "paintpalette"
         default: return "doc.on.clipboard"
         }

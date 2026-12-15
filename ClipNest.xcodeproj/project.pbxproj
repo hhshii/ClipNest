@@ -22,6 +22,13 @@
 		A10000060000000000000008 /* ClipNestShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000011 /* ClipNestShortcuts.swift */; };
 		A10000060000000000000009 /* ClipNestWidgets.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000012 /* ClipNestWidgets.swift */; };
 		A1000006000000000000000A /* ClipNestIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000006 /* ClipNestIntents.swift */; };
+		A1000006000000000000000B /* IOSSyncPreferences.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000015 /* IOSSyncPreferences.swift */; };
+		A1000006000000000000000C /* IOSClipViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000016 /* IOSClipViewModel.swift */; };
+		A1000006000000000000000D /* LiquidGlassHelpers.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000017 /* LiquidGlassHelpers.swift */; };
+		A1000006000000000000000E /* ClipRowView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000018 /* ClipRowView.swift */; };
+		A1000006000000000000000F /* LiquidGlassDock.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000019 /* LiquidGlassDock.swift */; };
+		A10000060000000000000010 /* MediaPreviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001A /* MediaPreviewSheet.swift */; };
+		A10000060000000000000011 /* IOSSyncSettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001B /* IOSSyncSettingsSheet.swift */; };
 		A100000C0000000000000001 /* ClipNestKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000003 /* ClipNestKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A100000C0000000000000002 /* ClipNestShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000004 /* ClipNestShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A100000C0000000000000003 /* ClipNestWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000005 /* ClipNestWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
@@ -90,6 +97,13 @@
 		A10000050000000000000012 /* ClipNestWidgets.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipNestWidgets.swift; sourceTree = "<group>"; };
 		A10000050000000000000013 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A10000050000000000000014 /* ClipNestWidgets.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ClipNestWidgets.entitlements; sourceTree = "<group>"; };
+		A10000050000000000000015 /* IOSSyncPreferences.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSSyncPreferences.swift; sourceTree = "<group>"; };
+		A10000050000000000000016 /* IOSClipViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSClipViewModel.swift; sourceTree = "<group>"; };
+		A10000050000000000000017 /* LiquidGlassHelpers.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassHelpers.swift; sourceTree = "<group>"; };
+		A10000050000000000000018 /* ClipRowView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipRowView.swift; sourceTree = "<group>"; };
+		A10000050000000000000019 /* LiquidGlassDock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassDock.swift; sourceTree = "<group>"; };
+		A1000005000000000000001A /* MediaPreviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPreviewSheet.swift; sourceTree = "<group>"; };
+		A1000005000000000000001B /* IOSSyncSettingsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSSyncSettingsSheet.swift; sourceTree = "<group>"; };
 		A10000070000000000000001 /* ClipNestMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000002 /* ClipNestIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000003 /* ClipNestKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ClipNestKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -194,6 +208,9 @@
 		A10000020000000000000005 /* ClipNestIOS */ = {
 			isa = PBXGroup;
 			children = (
+				A1000002000000000000000B /* Models */,
+				A1000002000000000000000C /* ViewModels */,
+				A1000002000000000000000D /* Views */,
 				A10000050000000000000004 /* ClipNestIOSApp.swift */,
 				A10000050000000000000005 /* ContentView.swift */,
 				A10000050000000000000006 /* ClipNestIntents.swift */,
@@ -202,6 +219,34 @@
 				A10000050000000000000009 /* ClipNestIOS.entitlements */,
 			);
 			path = ClipNestIOS;
+			sourceTree = "<group>";
+		};
+		A1000002000000000000000B /* Models */ = {
+			isa = PBXGroup;
+			children = (
+				A10000050000000000000015 /* IOSSyncPreferences.swift */,
+			);
+			path = Models;
+			sourceTree = "<group>";
+		};
+		A1000002000000000000000C /* ViewModels */ = {
+			isa = PBXGroup;
+			children = (
+				A10000050000000000000016 /* IOSClipViewModel.swift */,
+			);
+			path = ViewModels;
+			sourceTree = "<group>";
+		};
+		A1000002000000000000000D /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				A10000050000000000000017 /* LiquidGlassHelpers.swift */,
+				A10000050000000000000018 /* ClipRowView.swift */,
+				A10000050000000000000019 /* LiquidGlassDock.swift */,
+				A1000005000000000000001A /* MediaPreviewSheet.swift */,
+				A1000005000000000000001B /* IOSSyncSettingsSheet.swift */,
+			);
+			path = Views;
 			sourceTree = "<group>";
 		};
 		A10000020000000000000006 /* Extensions */ = {
@@ -445,6 +490,13 @@
 				A10000060000000000000004 /* ContentView.swift in Sources */,
 				A10000060000000000000005 /* ClipNestIntents.swift in Sources */,
 				A10000060000000000000008 /* ClipNestShortcuts.swift in Sources */,
+				A1000006000000000000000B /* IOSSyncPreferences.swift in Sources */,
+				A1000006000000000000000C /* IOSClipViewModel.swift in Sources */,
+				A1000006000000000000000D /* LiquidGlassHelpers.swift in Sources */,
+				A1000006000000000000000E /* ClipRowView.swift in Sources */,
+				A1000006000000000000000F /* LiquidGlassDock.swift in Sources */,
+				A10000060000000000000010 /* MediaPreviewSheet.swift in Sources */,
+				A10000060000000000000011 /* IOSSyncSettingsSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

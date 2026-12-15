@@ -1,0 +1,174 @@
+import ClipNestCore
+import SwiftUI
+
+struct IOSSyncSettingsSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft: IOSSyncPreferences
+    @State private var passphrase = ""
+
+    let runtimeStatus: SyncRuntimeStatus
+    let roomFingerprint: String
+    let onCopyFingerprint: () -> Void
+    let onCopyKey: () -> Void
+    let onImportKey: (String) -> Void
+    let onApplyPassphrase: (String) -> Void
+    let onOpenAppSettings: () -> Void
+    let onSave: (IOSSyncPreferences) -> Void
+
+    init(
+        initialPreferences: IOSSyncPreferences,
+        runtimeStatus: SyncRuntimeStatus,
+        roomFingerprint: String,
+        onCopyFingerprint: @escaping () -> Void,
+        onCopyKey: @escaping () -> Void,
+        onImportKey: @escaping (String) -> Void,
+        onApplyPassphrase: @escaping (String) -> Void,
+        onOpenAppSettings: @escaping () -> Void,
+        onSave: @escaping (IOSSyncPreferences) -> Void
+    ) {
+        _draft = State(initialValue: initialPreferences)
+        self.runtimeStatus = runtimeStatus
+        self.roomFingerprint = roomFingerprint
+        self.onCopyFingerprint = onCopyFingerprint
+        self.onCopyKey = onCopyKey
+        self.onImportKey = onImportKey
+        self.onApplyPassphrase = onApplyPassphrase
+        self.onOpenAppSettings = onOpenAppSettings
+        self.onSave = onSave
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section("实时连接状态") {
+                    HStack(spacing: 12) {
+                        StatusBadge(label: "LAN", active: runtimeStatus.lanConnected)
+                        StatusBadge(label: "Relay", active: runtimeStatus.relayConnected)
+                        StatusBadge(label: "iCloud", active: runtimeStatus.cloudKitAvailable)
+                        Spacer()
+                    }
+                    .padding(.vertical, 2)
+
+                    Button {
+                        onCopyFingerprint()
+                    } label: {
+                        LabeledContent("房间指纹") {
+                            HStack(spacing: 6) {
+                                Text(roomFingerprint)
+                                    .font(.callout.monospaced())
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "doc.on.doc")
+                                    .font(.caption)
+                                    .foregroundStyle(.tint)
+                            }
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                }
+
+                Section {
+                    Toggle("打开剪存自动读取剪贴板", isOn: $draft.autoCaptureOnForeground)
+                    Toggle("收到远程内容自动写入剪贴板", isOn: $draft.autoWriteRemoteToPasteboard)
+
+                    Button {
+                        onOpenAppSettings()
+                    } label: {
+                        Label("系统设置：从其他 App 粘贴 → 允许", systemImage: "hand.raised")
+                    }
+                } header: {
+                    Text("自动同步行为")
+                } footer: {
+                    Text("在 iOS 系统设置中将「从其他 App 粘贴」设为「允许」，回到剪存时即可免弹窗自动同步。")
+                }
+
+                Section("同步通道") {
+                    Toggle("局域网直连 (LAN)", isOn: $draft.lanEnabled)
+                    Toggle("加密中继 (Relay)", isOn: $draft.relayEnabled)
+                    Toggle("iCloud 云端归档 (CloudKit)", isOn: $draft.cloudKitEnabled)
+                }
+
+                Section {
+                    TextField(
+                        "wss://clipnest-relay.fawen.workers.dev",
+                        text: $draft.relayURL
+                    )
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.URL)
+                } header: {
+                    Text("中继服务器地址")
+                } footer: {
+                    if draft.relayEnabled && draft.normalizedRelayURL == nil {
+                        Text("请输入有效的 wss:// 或 ws:// 中继地址后生效。")
+                            .foregroundStyle(.orange)
+                    } else {
+                        Text("所有文字、图片与视频均在本机完成 AES-256-GCM 端到端加密后再转发。")
+                    }
+                }
+
+                Section {
+                    HStack {
+                        SecureField("输入与其他设备相同的口令", text: $passphrase)
+                        Button("应用") {
+                            onApplyPassphrase(passphrase)
+                            passphrase = ""
+                        }
+                        .disabled(passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    Button {
+                        onCopyKey()
+                    } label: {
+                        Label("复制同步密钥", systemImage: "key")
+                    }
+
+                    PasteButton(payloadType: String.self) { strings in
+                        if let first = strings.first {
+                            onImportKey(first)
+                        }
+                    }
+                    .labelStyle(.titleAndIcon)
+                } header: {
+                    Text("多设备端到端加密配对")
+                } footer: {
+                    Text("若 Mac 与 iPhone / iPad 的「房间指纹」不一致，在两端输入相同口令，或一端复制密钥、另一端粘贴导入即可立即互通。")
+                }
+            }
+            .navigationTitle("同步设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") {
+                        onSave(draft)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+        }
+    }
+}
+
+private struct StatusBadge: View {
+    let label: String
+    let active: Bool
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Circle()
+                .fill(active ? Color.green : Color.secondary.opacity(0.35))
+                .frame(width: 7, height: 7)
+            Text(label)
+                .font(.caption.weight(.medium))
+                .foregroundStyle(active ? .primary : .secondary)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Color(.tertiarySystemFill), in: Capsule())
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label) \(active ? "已连接" : "未连接")")
+    }
+}
