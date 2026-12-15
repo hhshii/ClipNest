@@ -5,6 +5,7 @@ struct IOSSyncSettingsSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: IOSSyncPreferences
     @State private var passphrase = ""
+    @State private var inlineFeedback: String?
 
     let runtimeStatus: SyncRuntimeStatus
     let roomFingerprint: String
@@ -51,6 +52,7 @@ struct IOSSyncSettingsSheet: View {
 
                     Button {
                         onCopyFingerprint()
+                        showInlineFeedback("已复制房间指纹 \(roomFingerprint)")
                     } label: {
                         LabeledContent("房间指纹") {
                             HStack(spacing: 6) {
@@ -107,31 +109,64 @@ struct IOSSyncSettingsSheet: View {
                 }
 
                 Section {
-                    HStack {
+                    HStack(spacing: 12) {
                         SecureField("输入与其他设备相同的口令", text: $passphrase)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                applyPassphraseIfValid()
+                            }
+
                         Button("应用") {
-                            onApplyPassphrase(passphrase)
-                            passphrase = ""
+                            applyPassphraseIfValid()
                         }
+                        .buttonStyle(.borderless)
+                        .fontWeight(.semibold)
                         .disabled(passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                    .alignmentGuide(.listRowSeparatorLeading) { dimensions in
+                        dimensions[.leading]
                     }
 
                     Button {
                         onCopyKey()
+                        showInlineFeedback("已复制同步密钥到剪贴板")
                     } label: {
                         Label("复制同步密钥", systemImage: "key")
                     }
-
-                    PasteButton(payloadType: String.self) { strings in
-                        if let first = strings.first {
-                            onImportKey(first)
-                        }
+                    .alignmentGuide(.listRowSeparatorLeading) { dimensions in
+                        dimensions[.leading]
                     }
-                    .labelStyle(.titleAndIcon)
+
+                    HStack(spacing: 12) {
+                        Label("从剪贴板导入密钥", systemImage: "square.and.arrow.down")
+                            .foregroundStyle(.primary)
+
+                        Spacer()
+
+                        PasteButton(payloadType: String.self) { strings in
+                            if let first = strings.first {
+                                onImportKey(first)
+                                showInlineFeedback("已尝试导入剪贴板中的密钥")
+                            }
+                        }
+                        .labelStyle(.titleAndIcon)
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.small)
+                    }
+                    .alignmentGuide(.listRowSeparatorLeading) { dimensions in
+                        dimensions[.leading]
+                    }
                 } header: {
                     Text("多设备端到端加密配对")
                 } footer: {
-                    Text("若 Mac 与 iPhone / iPad 的「房间指纹」不一致，在两端输入相同口令，或一端复制密钥、另一端粘贴导入即可立即互通。")
+                    VStack(alignment: .leading, spacing: 6) {
+                        if let inlineFeedback {
+                            Label(inlineFeedback, systemImage: "checkmark.circle.fill")
+                                .font(.footnote.weight(.medium))
+                                .foregroundStyle(.green)
+                        }
+                        Text("若 Mac 与 iPhone / iPad 的「房间指纹」不一致，在两端输入相同口令，或一端复制密钥、另一端点击粘贴导入即可立即互通。")
+                    }
                 }
             }
             .navigationTitle("同步设置")
@@ -148,6 +183,20 @@ struct IOSSyncSettingsSheet: View {
                     .fontWeight(.semibold)
                 }
             }
+        }
+    }
+
+    private func applyPassphraseIfValid() {
+        let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        onApplyPassphrase(trimmed)
+        passphrase = ""
+        showInlineFeedback("已应用同步口令")
+    }
+
+    private func showInlineFeedback(_ message: String) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            inlineFeedback = message
         }
     }
 }
