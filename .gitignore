@@ -3,6 +3,7 @@
 *.xcuserstate
 xcuserdata/
 DerivedData/
+build/
 .build/
 .swiftpm/
 *.moved-aside

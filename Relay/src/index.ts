@@ -112,6 +112,20 @@ export default {
       return stub.fetch(request);
     }
 
+    if (url.pathname === "/recent") {
+      if (request.method !== "GET") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      const room = url.searchParams.get("room")?.trim().toLowerCase();
+      const device = url.searchParams.get("device")?.trim();
+      if (!room || !ROOM_PATTERN.test(room) || !device || !DEVICE_PATTERN.test(device)) {
+        return new Response("Missing or invalid room/device parameter", { status: 400 });
+      }
+      const id = env.CLIP_ROOM.idFromName(room);
+      const stub = env.CLIP_ROOM.get(id);
+      return stub.fetch(request);
+    }
+
     if (url.pathname.startsWith("/blob/")) {
       const segments = url.pathname.split("/").filter(Boolean);
       // Expected: ["blob", "<room>", "<blobID>"]
@@ -187,6 +201,32 @@ export class ClipRoom implements DurableObject {
       }
       const delivered = this.cacheAndBroadcast(body, deviceID);
       return Response.json({ ok: true, delivered });
+    }
+
+    if (url.pathname === "/recent") {
+      if (request.method !== "GET") {
+        return new Response("Method Not Allowed", { status: 405 });
+      }
+      const deviceID = url.searchParams.get("device")?.trim();
+      if (!deviceID) {
+        return new Response("Missing device parameter", { status: 400 });
+      }
+      this.pruneRecent();
+      const envelopes = this.recent
+        .filter((item) => item.senderDeviceID !== deviceID)
+        .map((item) => {
+          const text =
+            typeof item.payload === "string"
+              ? item.payload
+              : textDecoder.decode(new Uint8Array(item.payload));
+          try {
+            return JSON.parse(text);
+          } catch {
+            return null;
+          }
+        })
+        .filter((v) => v !== null);
+      return Response.json({ ok: true, envelopes });
     }
 
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {

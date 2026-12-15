@@ -5,6 +5,7 @@ import PhotosUI
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
+import WidgetKit
 
 private struct PickedMovieTransferable: Transferable {
     let url: URL
@@ -63,12 +64,15 @@ struct IOSSyncPreferences: Equatable {
     }
 
     func save(to defaults: UserDefaults = .standard) {
-        defaults.set(lanEnabled, forKey: Keys.lanEnabled)
-        defaults.set(relayEnabled, forKey: Keys.relayEnabled)
-        defaults.set(relayURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.relayURL)
-        defaults.set(cloudKitEnabled, forKey: Keys.cloudKitEnabled)
-        defaults.set(autoCaptureOnForeground, forKey: Keys.autoCaptureOnForeground)
-        defaults.set(autoWriteRemoteToPasteboard, forKey: Keys.autoWriteRemoteToPasteboard)
+        let trimmedURL = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        for target in [defaults, UserDefaults(suiteName: AppGroupConfig.appGroupID)].compactMap({ $0 }) {
+            target.set(lanEnabled, forKey: Keys.lanEnabled)
+            target.set(relayEnabled, forKey: Keys.relayEnabled)
+            target.set(trimmedURL, forKey: Keys.relayURL)
+            target.set(cloudKitEnabled, forKey: Keys.cloudKitEnabled)
+            target.set(autoCaptureOnForeground, forKey: Keys.autoCaptureOnForeground)
+            target.set(autoWriteRemoteToPasteboard, forKey: Keys.autoWriteRemoteToPasteboard)
+        }
     }
 
     var normalizedRelayURL: URL? {
@@ -355,6 +359,7 @@ final class IOSClipViewModel {
             query: searchText.isEmpty ? nil : searchText,
             pinnedOnly: pinnedOnly
         )) ?? []
+        WidgetCenter.shared.reloadAllTimelines()
     }
 
     func refresh() async {
@@ -648,10 +653,14 @@ final class IOSClipViewModel {
 
     private static func loadOrCreateDeviceID() -> String {
         let key = "clipnest.device.id"
-        if let existing = UserDefaults.standard.string(forKey: key) {
+        let shared = UserDefaults(suiteName: AppGroupConfig.appGroupID)
+        if let existing = shared?.string(forKey: key) ?? UserDefaults.standard.string(forKey: key) {
+            shared?.set(existing, forKey: key)
+            UserDefaults.standard.set(existing, forKey: key)
             return existing
         }
         let fresh = UUID().uuidString
+        shared?.set(fresh, forKey: key)
         UserDefaults.standard.set(fresh, forKey: key)
         return fresh
     }

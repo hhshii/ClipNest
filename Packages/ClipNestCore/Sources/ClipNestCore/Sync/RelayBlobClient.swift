@@ -104,4 +104,40 @@ public struct RelayBlobClient: Sendable {
             throw RelayBlobError.httpStatus(http.statusCode)
         }
     }
+
+    /// Fetches hot-cached recent encrypted envelopes over HTTP GET (used by Widgets & App Intents for instant pull).
+    public func fetchRecentEnvelopes(roomID: String, deviceID: String) async throws -> [SyncEnvelope] {
+        guard var components = URLComponents(url: httpBaseURL, resolvingAgainstBaseURL: false) else {
+            throw RelayBlobError.invalidBaseURL
+        }
+        components.path = "/recent"
+        components.queryItems = [
+            URLQueryItem(name: "room", value: roomID),
+            URLQueryItem(name: "device", value: deviceID),
+        ]
+        guard let url = components.url else {
+            throw RelayBlobError.invalidBaseURL
+        }
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 15
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw RelayBlobError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw RelayBlobError.httpStatus(http.statusCode)
+        }
+
+        struct RecentResponse: Decodable {
+            let ok: Bool
+            let envelopes: [SyncEnvelope]
+        }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let decoded = try decoder.decode(RecentResponse.self, from: data)
+        return decoded.envelopes
+    }
 }

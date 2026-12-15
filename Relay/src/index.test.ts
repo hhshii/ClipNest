@@ -537,6 +537,24 @@ describe("clipnest-relay worker & ClipRoom", () => {
 
       const { socket: ipad } = await connectDevice(env, "ipad-1");
       expect(ipad.received).toHaveLength(1);
+
+      // GET /recent returns cached envelopes for another device and skips sender's own frames.
+      const recentForIpad = await worker.fetch(
+        new Request(`https://relay.example/recent?room=${VALID_ROOM}&device=ipad-1`),
+        env
+      );
+      expect(recentForIpad.status).toBe(200);
+      const recentJson = (await recentForIpad.json()) as { ok: boolean; envelopes: Array<{ envelope: string }> };
+      expect(recentJson.ok).toBe(true);
+      expect(recentJson.envelopes).toHaveLength(1);
+      expect(recentJson.envelopes[0].envelope).toBe("encrypted-video-pointer");
+
+      const recentForSender = await worker.fetch(
+        new Request(`https://relay.example/recent?room=${VALID_ROOM}&device=share-ext-1`),
+        env
+      );
+      const senderJson = (await recentForSender.json()) as { ok: boolean; envelopes: unknown[] };
+      expect(senderJson.envelopes).toHaveLength(0);
     });
   });
 });
