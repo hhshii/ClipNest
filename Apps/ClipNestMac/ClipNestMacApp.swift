@@ -2,35 +2,121 @@ import AppKit
 import ClipNestCore
 import SwiftUI
 
+private struct MacSyncPreferences: Equatable {
+    private enum Keys {
+        static let lanEnabled = "clipnest.sync.lan.enabled"
+        static let relayEnabled = "clipnest.sync.relay.enabled"
+        static let relayURL = "clipnest.sync.relay.url"
+        static let cloudKitEnabled = "clipnest.sync.cloudkit.enabled"
+    }
+
+    var lanEnabled: Bool
+    var relayEnabled: Bool
+    var relayURL: String
+    var cloudKitEnabled: Bool
+
+    static func load(from defaults: UserDefaults = .standard) -> MacSyncPreferences {
+        let lan = defaults.object(forKey: Keys.lanEnabled) as? Bool ?? true
+        let relay = defaults.object(forKey: Keys.relayEnabled) as? Bool ?? false
+        let url = defaults.string(forKey: Keys.relayURL) ?? ""
+        let cloudKit = defaults.object(forKey: Keys.cloudKitEnabled) as? Bool ?? false
+        return MacSyncPreferences(
+            lanEnabled: lan,
+            relayEnabled: relay,
+            relayURL: url,
+            cloudKitEnabled: cloudKit
+        )
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(lanEnabled, forKey: Keys.lanEnabled)
+        defaults.set(relayEnabled, forKey: Keys.relayEnabled)
+        defaults.set(relayURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.relayURL)
+        defaults.set(cloudKitEnabled, forKey: Keys.cloudKitEnabled)
+    }
+
+    var normalizedRelayURL: URL? {
+        let trimmed = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              var components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        switch scheme {
+        case "wss", "ws":
+            break
+        case "https":
+            components.scheme = "wss"
+        case "http":
+            components.scheme = "ws"
+        default:
+            return nil
+        }
+        return components.url
+    }
+
+    var activeChannelsSummary: String {
+        var names: [String] = []
+        if lanEnabled { names.append("LAN") }
+        if relayEnabled, normalizedRelayURL != nil { names.append("Relay") }
+        if cloudKitEnabled { names.append("CloudKit") }
+        return names.isEmpty ? "仅本地模式" : names.joined(separator: " · ")
+    }
+}
+
 @MainActor
 @Observable
 final class MacAppViewModel {
     var items: [ClipItem] = []
     var isMonitoring = true
     var statusText = "局域网直连就绪"
+    var showingSettings = false
 
+    var lanEnabled: Bool
+    var relayEnabled: Bool
+    var relayURL: String
+    var cloudKitEnabled: Bool
+
+    private let deviceID: String
+    private let deviceName: String
     private let store = FileClipStore()
-    private let coordinator: SyncCoordinator
+    private let crypto: E2EECrypto
     private let monitor: MacClipboardMonitor
+
+    private var coordinator: SyncCoordinator
+    private var cloudKitTransport: CloudKitTransport?
     private var suppressNextLocalHash: String?
 
     init() {
+        let prefs = MacSyncPreferences.load()
+        self.lanEnabled = prefs.lanEnabled
+        self.relayEnabled = prefs.relayEnabled
+        self.relayURL = prefs.relayURL
+        self.cloudKitEnabled = prefs.cloudKitEnabled
+
         let deviceID = Self.loadOrCreateDeviceID()
         let deviceName = Host.current().localizedName ?? "Mac"
         let crypto = E2EECrypto(keyProvider: KeychainKeyProvider(synchronizable: true))
-        let lan = LANTransport(deviceID: deviceID)
+
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.crypto = crypto
 
         let monitor = MacClipboardMonitor()
         self.monitor = monitor
 
-        let created = SyncCoordinator(
+        let (initialCoordinator, initialCloudKit) = Self.makeCoordinator(
+            preferences: prefs,
             deviceID: deviceID,
             deviceName: deviceName,
             store: store,
-            crypto: crypto,
-            lanTransport: lan
+            crypto: crypto
         )
-        self.coordinator = created
+        self.coordinator = initialCoordinator
+        self.cloudKitTransport = initialCloudKit
+        self.statusText = "同步就绪：\(prefs.activeChannelsSummary)"
 
         monitor.onLocalCopy = { [weak self] text in
             guard let self else { return }
@@ -46,12 +132,57 @@ final class MacAppViewModel {
         }
 
         Task {
-            await created.setOnRemoteItemReceived { [weak self] item, channel in
-                await self?.handleRemoteItem(item, via: channel)
-            }
-            await created.start()
+            await startCurrentCoordinator()
             await reload()
             monitor.start()
+        }
+    }
+
+    var isRelayURLValid: Bool {
+        currentPreferences.normalizedRelayURL != nil
+    }
+
+    var activeChannelsSummary: String {
+        currentPreferences.activeChannelsSummary
+    }
+
+    private var currentPreferences: MacSyncPreferences {
+        MacSyncPreferences(
+            lanEnabled: lanEnabled,
+            relayEnabled: relayEnabled,
+            relayURL: relayURL,
+            cloudKitEnabled: cloudKitEnabled
+        )
+    }
+
+    func applySyncSettings() {
+        let trimmedURL = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        relayURL = trimmedURL
+
+        let prefs = currentPreferences
+        prefs.save()
+
+        let previousCoordinator = coordinator
+        let (nextCoordinator, nextCloudKit) = Self.makeCoordinator(
+            preferences: prefs,
+            deviceID: deviceID,
+            deviceName: deviceName,
+            store: store,
+            crypto: crypto
+        )
+        coordinator = nextCoordinator
+        cloudKitTransport = nextCloudKit
+
+        if prefs.relayEnabled && prefs.normalizedRelayURL == nil {
+            statusText = "Relay 地址无效，请使用 wss:// 开头"
+        } else {
+            statusText = "同步已更新：\(prefs.activeChannelsSummary)"
+        }
+
+        Task {
+            await previousCoordinator.stop()
+            await startCurrentCoordinator()
+            await reload()
         }
     }
 
@@ -59,7 +190,7 @@ final class MacAppViewModel {
         isMonitoring.toggle()
         if isMonitoring {
             monitor.start()
-            statusText = "正在自动监听剪贴板"
+            statusText = "正在自动监听剪贴板 · \(activeChannelsSummary)"
         } else {
             monitor.stop()
             statusText = "已暂停监听"
@@ -67,6 +198,13 @@ final class MacAppViewModel {
     }
 
     func copyToPasteboard(_ item: ClipItem) {
+        if item.kind == .image, let data = item.payloadData, let image = NSImage(data: data) {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects([image])
+            statusText = "已复制图片到剪贴板"
+            return
+        }
         guard let text = item.text else { return }
         suppressNextLocalHash = ClipItem.computeHash(kind: .text, text: text, payloadData: nil)
         let pb = NSPasteboard.general
@@ -85,8 +223,26 @@ final class MacAppViewModel {
         items = (try? await coordinator.recentItems(limit: 50)) ?? []
     }
 
+    private func startCurrentCoordinator() async {
+        let activeCoordinator = coordinator
+        let activeCloudKit = cloudKitTransport
+        await activeCoordinator.setOnRemoteItemReceived { [weak self] item, channel in
+            await self?.handleRemoteItem(item, via: channel)
+        }
+        await activeCoordinator.start()
+        if let activeCloudKit {
+            Task {
+                _ = try? await activeCloudKit.pullRecent(limit: 20)
+            }
+        }
+    }
+
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
-        if let text = item.text {
+        if item.kind == .image, let data = item.payloadData, let image = NSImage(data: data) {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.writeObjects([image])
+        } else if let text = item.text {
             suppressNextLocalHash = ClipItem.computeHash(kind: .text, text: text, payloadData: nil)
             let pb = NSPasteboard.general
             pb.clearContents()
@@ -96,12 +252,57 @@ final class MacAppViewModel {
         await reload()
     }
 
+    private static func makeCoordinator(
+        preferences: MacSyncPreferences,
+        deviceID: String,
+        deviceName: String,
+        store: FileClipStore,
+        crypto: E2EECrypto
+    ) -> (SyncCoordinator, CloudKitTransport?) {
+        let lan: (any SyncTransport)? = preferences.lanEnabled
+            ? LANTransport(deviceID: deviceID)
+            : nil
+
+        let relay: (any SyncTransport)?
+        if preferences.relayEnabled, let relayURL = preferences.normalizedRelayURL {
+            let roomID = (try? crypto.deriveRoomID()) ?? loadOrCreateFallbackRoomID()
+            relay = RelayTransport(baseURL: relayURL, roomID: roomID, deviceID: deviceID)
+        } else {
+            relay = nil
+        }
+
+        let cloudKit: CloudKitTransport? = preferences.cloudKitEnabled
+            ? CloudKitTransport()
+            : nil
+
+        let coordinator = SyncCoordinator(
+            deviceID: deviceID,
+            deviceName: deviceName,
+            store: store,
+            crypto: crypto,
+            lanTransport: lan,
+            relayTransport: relay,
+            cloudKitTransport: cloudKit
+        )
+        return (coordinator, cloudKit)
+    }
+
     private static func loadOrCreateDeviceID() -> String {
         let key = "clipnest.device.id"
         if let existing = UserDefaults.standard.string(forKey: key) {
             return existing
         }
         let fresh = UUID().uuidString
+        UserDefaults.standard.set(fresh, forKey: key)
+        return fresh
+    }
+
+    private static func loadOrCreateFallbackRoomID() -> String {
+        let key = "clipnest.fallback.room.id"
+        if let existing = UserDefaults.standard.string(forKey: key) {
+            return existing
+        }
+        let fresh = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         UserDefaults.standard.set(fresh, forKey: key)
         return fresh
     }
@@ -115,13 +316,23 @@ struct ClipNestMacApp: App {
         MenuBarExtra("剪存", systemImage: "doc.on.clipboard") {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text("剪存 ClipNest")
+                    Text(viewModel.showingSettings ? "同步设置" : "剪存 ClipNest")
                         .font(.headline)
                     Spacer()
-                    Button(viewModel.isMonitoring ? "暂停" : "恢复") {
-                        viewModel.toggleMonitoring()
+                    Button {
+                        viewModel.showingSettings.toggle()
+                    } label: {
+                        Image(systemName: viewModel.showingSettings ? "xmark.circle" : "gearshape")
                     }
                     .buttonStyle(.borderless)
+                    .help("同步设置")
+
+                    if !viewModel.showingSettings {
+                        Button(viewModel.isMonitoring ? "暂停" : "恢复") {
+                            viewModel.toggleMonitoring()
+                        }
+                        .buttonStyle(.borderless)
+                    }
                 }
 
                 Text(viewModel.statusText)
@@ -130,7 +341,9 @@ struct ClipNestMacApp: App {
 
                 Divider()
 
-                if viewModel.items.isEmpty {
+                if viewModel.showingSettings {
+                    MacSyncSettingsView(viewModel: viewModel)
+                } else if viewModel.items.isEmpty {
                     Text("暂无剪贴板记录，复制任意内容即可自动收录。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
@@ -174,6 +387,9 @@ struct ClipNestMacApp: App {
                 Divider()
 
                 HStack {
+                    Text(viewModel.activeChannelsSummary)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     Button("退出剪存") {
                         NSApplication.shared.terminate(nil)
@@ -182,8 +398,59 @@ struct ClipNestMacApp: App {
                 }
             }
             .padding(12)
-            .frame(width: 320)
+            .frame(width: 340)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct MacSyncSettingsView: View {
+    @Bindable var viewModel: MacAppViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Toggle("局域网直连 (LAN)", isOn: $viewModel.lanEnabled)
+            Text("同 Wi-Fi 下通过 Bonjour 毫秒级直连同步")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.top, -6)
+
+            Toggle("加密中继 (Relay)", isOn: $viewModel.relayEnabled)
+            VStack(alignment: .leading, spacing: 4) {
+                TextField("wss://clipnest-relay.<subdomain>.workers.dev", text: $viewModel.relayURL)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption)
+                if viewModel.relayEnabled && !viewModel.isRelayURLValid {
+                    Text("请输入有效的 wss:// 或 ws:// 中继地址")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                } else {
+                    Text("跨网络端到端加密转发，服务器无法解密内容")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Toggle("iCloud 云端同步 (CloudKit)", isOn: $viewModel.cloudKitEnabled)
+            Text("私密数据库归档与历史记录恢复")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .padding(.top, -6)
+
+            HStack {
+                Spacer()
+                Button("返回") {
+                    viewModel.showingSettings = false
+                }
+                .buttonStyle(.bordered)
+
+                Button("保存并应用") {
+                    viewModel.applySyncSettings()
+                    viewModel.showingSettings = false
+                }
+                .buttonStyle(.borderedProminent)
+            }
+            .padding(.top, 4)
+        }
     }
 }
