@@ -86,6 +86,7 @@ final class MacAppViewModel {
     private let deviceID: String
     private let deviceName: String
     private let store = FileClipStore()
+    private let mediaStore = MediaFileStore()
     private let crypto: E2EECrypto
     private let monitor: MacClipboardMonitor
 
@@ -117,6 +118,7 @@ final class MacAppViewModel {
             deviceID: deviceID,
             deviceName: deviceName,
             store: store,
+            mediaStore: mediaStore,
             crypto: crypto
         )
         self.coordinator = initialCoordinator
@@ -126,24 +128,46 @@ final class MacAppViewModel {
         monitor.onLocalCopy = { [weak self] text in
             guard let self else { return }
             Task { @MainActor in
-                if let report = try? await self.coordinator.captureLocalText(text) {
-                    if !report.realtimeChannelsUsed.isEmpty {
-                        let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
-                        self.statusText = "已同步至 \(channels)"
-                    }
+                if let report = try? await self.coordinator.captureLocalText(text),
+                   !report.realtimeChannelsUsed.isEmpty {
+                    let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                    self.statusText = "已同步至 \(channels)"
                 }
                 await self.reload()
                 await self.refreshRuntimeStatus()
             }
         }
 
-        monitor.onLocalImageCopy = { [weak self] data in
+        monitor.onLocalImageCopy = { [weak self] media in
             guard let self else { return }
             Task { @MainActor in
-                if let report = try? await self.coordinator.captureLocalImage(data),
-                   !report.realtimeChannelsUsed.isEmpty {
+                self.statusText = "正在同步图片…"
+                if let report = try? await self.coordinator.captureLocalImage(
+                    media.data,
+                    thumbnailData: media.thumbnailData,
+                    fileName: media.fileName,
+                    mimeType: media.mimeType
+                ), !report.realtimeChannelsUsed.isEmpty {
                     let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
                     self.statusText = "图片已同步至 \(channels)"
+                }
+                await self.reload()
+                await self.refreshRuntimeStatus()
+            }
+        }
+
+        monitor.onLocalVideoCopy = { [weak self] media in
+            guard let self else { return }
+            Task { @MainActor in
+                self.statusText = "正在加密同步视频（\(media.fileName)）…"
+                if let report = try? await self.coordinator.captureLocalVideo(
+                    media.data,
+                    thumbnailData: media.thumbnailData,
+                    fileName: media.fileName,
+                    mimeType: media.mimeType
+                ), !report.realtimeChannelsUsed.isEmpty {
+                    let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                    self.statusText = "视频已同步至 \(channels)"
                 }
                 await self.reload()
                 await self.refreshRuntimeStatus()
@@ -174,6 +198,23 @@ final class MacAppViewModel {
             relayURL: relayURL,
             cloudKitEnabled: cloudKitEnabled
         )
+    }
+
+    func thumbnailImage(for item: ClipItem) -> NSImage? {
+        if let thumb = item.thumbnailData, let img = NSImage(data: thumb) {
+            return img
+        }
+        if item.kind == .image {
+            if let localName = item.localMediaFileName,
+               let data = mediaStore.loadData(fileName: localName),
+               let img = NSImage(data: data) {
+                return img
+            }
+            if let payload = item.payloadData, let img = NSImage(data: payload) {
+                return img
+            }
+        }
+        return nil
     }
 
     func applySyncSettings() {
@@ -243,12 +284,24 @@ final class MacAppViewModel {
     }
 
     func copyToPasteboard(_ item: ClipItem) {
-        if item.kind == .image, let data = item.payloadData, let image = NSImage(data: data) {
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.writeObjects([image])
-            monitor.markCurrentPasteboardHandled()
-            statusText = "已复制图片到剪贴板"
+        if item.kind == .image || item.kind == .video {
+            Task {
+                guard let url = await coordinator.ensureLocalMediaURL(for: item) else {
+                    statusText = "媒体仍在下载中，请稍候"
+                    return
+                }
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                if item.kind == .image, let image = NSImage(contentsOf: url) {
+                    pb.writeObjects([image, url as NSURL])
+                    monitor.markCurrentPasteboardHandled()
+                    statusText = "已复制图片到剪贴板"
+                } else {
+                    pb.writeObjects([url as NSURL])
+                    monitor.markCurrentPasteboardHandled()
+                    statusText = "已复制视频文件，可直接 Cmd+V 粘贴"
+                }
+            }
             return
         }
         guard let text = item.text else { return }
@@ -257,6 +310,16 @@ final class MacAppViewModel {
         pb.setString(text, forType: .string)
         monitor.markCurrentPasteboardHandled()
         statusText = "已复制到剪贴板"
+    }
+
+    func revealMediaInFinder(_ item: ClipItem) {
+        Task {
+            guard let url = await coordinator.ensureLocalMediaURL(for: item) else {
+                statusText = "媒体文件尚未就绪"
+                return
+            }
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        }
     }
 
     func togglePin(_ item: ClipItem) {
@@ -282,6 +345,7 @@ final class MacAppViewModel {
             deviceID: deviceID,
             deviceName: deviceName,
             store: store,
+            mediaStore: mediaStore,
             crypto: crypto
         )
         coordinator = nextCoordinator
@@ -324,26 +388,51 @@ final class MacAppViewModel {
     }
 
     private func handleDiagnosticEvent(_ event: SyncDiagnosticEvent) async {
-        if case .decryptionFailed = event {
+        switch event {
+        case .decryptionFailed:
             keyMismatchWarning = true
             statusText = "收到设备消息但密钥不一致，请在设置中同步口令/密钥"
+        case .mediaReady(_, let localFileName):
+            let url = mediaStore.fileURL(for: localFileName)
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            if let image = NSImage(contentsOf: url) {
+                pb.writeObjects([image, url as NSURL])
+            } else {
+                pb.writeObjects([url as NSURL])
+            }
+            monitor.markCurrentPasteboardHandled()
+            statusText = "远程媒体已下载完成，可直接 Cmd+V 粘贴"
+            await reload()
+        case .mediaTransferFailed(_, let reason):
+            statusText = "媒体传输失败：\(reason)"
         }
     }
 
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
         keyMismatchWarning = false
-        if item.kind == .image, let data = item.payloadData, let image = NSImage(data: data) {
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            pb.writeObjects([image])
-            monitor.markCurrentPasteboardHandled()
+        if item.kind == .image || item.kind == .video {
+            if let localName = item.localMediaFileName {
+                let url = mediaStore.fileURL(for: localName)
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                if item.kind == .image, let image = NSImage(contentsOf: url) {
+                    pb.writeObjects([image, url as NSURL])
+                } else {
+                    pb.writeObjects([url as NSURL])
+                }
+                monitor.markCurrentPasteboardHandled()
+                statusText = "刚经 \(channel.rawValue.uppercased()) 收到\(item.kind == .video ? "视频" : "图片")（来自 \(item.originDeviceName)）"
+            } else {
+                statusText = "收到来自 \(item.originDeviceName) 的\(item.kind == .video ? "视频" : "大图")，正在解密下载…"
+            }
         } else if let text = item.text {
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
             monitor.markCurrentPasteboardHandled()
+            statusText = "刚经 \(channel.rawValue.uppercased()) 收到来自 \(item.originDeviceName)"
         }
-        statusText = "刚经 \(channel.rawValue.uppercased()) 收到来自 \(item.originDeviceName)"
         await reload()
         await refreshRuntimeStatus()
     }
@@ -353,6 +442,7 @@ final class MacAppViewModel {
         deviceID: String,
         deviceName: String,
         store: FileClipStore,
+        mediaStore: MediaFileStore,
         crypto: E2EECrypto
     ) -> (SyncCoordinator, CloudKitTransport?) {
         let lan: (any SyncTransport)? = preferences.lanEnabled
@@ -360,11 +450,14 @@ final class MacAppViewModel {
             : nil
 
         let relay: (any SyncTransport)?
+        let blobClient: RelayBlobClient?
         if preferences.relayEnabled, let relayURL = preferences.normalizedRelayURL {
             let roomID = (try? crypto.deriveRoomID()) ?? loadOrCreateFallbackRoomID()
             relay = RelayTransport(baseURL: relayURL, roomID: roomID, deviceID: deviceID)
+            blobClient = RelayBlobClient(relayBaseURL: relayURL)
         } else {
             relay = nil
+            blobClient = nil
         }
 
         let cloudKit: CloudKitTransport? = preferences.cloudKitEnabled
@@ -375,10 +468,12 @@ final class MacAppViewModel {
             deviceID: deviceID,
             deviceName: deviceName,
             store: store,
+            mediaStore: mediaStore,
             crypto: crypto,
             lanTransport: lan,
             relayTransport: relay,
-            cloudKitTransport: cloudKit
+            cloudKitTransport: cloudKit,
+            blobClient: blobClient
         )
         return (coordinator, cloudKit)
     }
@@ -449,7 +544,7 @@ struct ClipNestMacApp: App {
                 if viewModel.showingSettings {
                     MacSyncSettingsView(viewModel: viewModel)
                 } else if viewModel.items.isEmpty {
-                    Text("暂无剪贴板记录，复制任意内容即可自动收录。")
+                    Text("暂无记录，复制文字、截图或在访达复制视频即可自动同步。")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, minHeight: 80)
@@ -457,21 +552,40 @@ struct ClipNestMacApp: App {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(viewModel.items) { item in
-                                HStack(alignment: .top, spacing: 8) {
+                                HStack(alignment: .center, spacing: 8) {
                                     Button {
                                         viewModel.copyToPasteboard(item)
                                     } label: {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(item.displayPreview)
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
-                                            Text("\(item.originDeviceName) · \(item.createdAt.formatted(date: .omitted, time: .shortened))")
-                                                .font(.caption2)
-                                                .foregroundStyle(.secondary)
+                                        HStack(spacing: 8) {
+                                            if item.kind == .image || item.kind == .video {
+                                                MacMediaThumbnail(
+                                                    image: viewModel.thumbnailImage(for: item),
+                                                    isVideo: item.kind == .video
+                                                )
+                                            }
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(item.displayPreview)
+                                                    .lineLimit(2)
+                                                    .multilineTextAlignment(.leading)
+                                                Text("\(item.originDeviceName) · \(item.createdAt.formatted(date: .omitted, time: .shortened))")
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
                                         }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
                                     }
                                     .buttonStyle(.plain)
+
+                                    if item.kind == .image || item.kind == .video {
+                                        Button {
+                                            viewModel.revealMediaInFinder(item)
+                                        } label: {
+                                            Image(systemName: "folder")
+                                                .foregroundStyle(.secondary)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .help("在访达中显示")
+                                    }
 
                                     Button {
                                         viewModel.togglePin(item)
@@ -486,7 +600,7 @@ struct ClipNestMacApp: App {
                             }
                         }
                     }
-                    .frame(maxHeight: 320)
+                    .frame(maxHeight: 340)
                 }
 
                 Divider()
@@ -503,9 +617,37 @@ struct ClipNestMacApp: App {
                 }
             }
             .padding(12)
-            .frame(width: 350)
+            .frame(width: 360)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct MacMediaThumbnail: View {
+    let image: NSImage?
+    let isVideo: Bool
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Rectangle()
+                    .fill(.quaternary)
+                Image(systemName: isVideo ? "video.fill" : "photo")
+                    .foregroundStyle(.secondary)
+            }
+            if isVideo {
+                Image(systemName: "play.circle.fill")
+                    .font(.title3)
+                    .foregroundStyle(.white)
+                    .shadow(radius: 2)
+            }
+        }
+        .frame(width: 44, height: 44)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -543,7 +685,7 @@ private struct MacSyncSettingsView: View {
 
                 Text("多设备配对（房间指纹：\(viewModel.roomFingerprint)）")
                     .font(.caption.weight(.semibold))
-                Text("确保 Mac 与手机的「房间指纹」一致即可秒传。若两端不一致，输入相同同步口令或复制密钥导入即可。")
+                Text("确保 Mac 与手机/iPad 的「房间指纹」一致即可秒传文字、图片和视频。")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
 

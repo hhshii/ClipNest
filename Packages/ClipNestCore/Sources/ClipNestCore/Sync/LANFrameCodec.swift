@@ -12,8 +12,8 @@ public enum LANFrameCodecError: Error, Equatable, Sendable {
 /// Wire format: 4-byte big-endian UInt32 payload length followed by UTF-8 JSON `SyncEnvelope` bytes.
 public enum LANFrameCodec {
     public static let headerByteCount: Int = 4
-    /// 20 MiB maximum frame payload safety cap.
-    public static let maxFrameSize: Int = 20 * 1024 * 1024
+    /// 100 MiB maximum frame payload safety cap for local Wi-Fi images & videos.
+    public static let maxFrameSize: Int = 100 * 1024 * 1024
 
     public static func encode(
         _ envelope: SyncEnvelope,

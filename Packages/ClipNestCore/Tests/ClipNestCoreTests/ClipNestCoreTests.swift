@@ -182,4 +182,25 @@ struct ClipNestCoreTests {
         let otpResult = ContentClassifier.classify(text: "482910")
         #expect(otpResult.tags.contains("code"))
     }
+
+    @Test("E2EE blob seal/open round-trip and MediaFileStore persistence work cleanly")
+    func blobEncryptionAndMediaStore() throws {
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let sampleVideo = Data((0..<4096).map { UInt8($0 & 0xFF) })
+        let sealed = try crypto.sealBlob(sampleVideo)
+        #expect(sealed != sampleVideo)
+        let opened = try crypto.openBlob(sealed)
+        #expect(opened == sampleVideo)
+
+        let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("clipnest-media-test-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let mediaStore = MediaFileStore(baseDirectory: tempDir)
+        let id = UUID()
+        let savedName = try mediaStore.save(data: sampleVideo, id: id, fileExtension: "mp4")
+        #expect(savedName.hasSuffix(".mp4"))
+        #expect(mediaStore.exists(fileName: savedName))
+        #expect(mediaStore.loadData(fileName: savedName) == sampleVideo)
+        mediaStore.delete(fileName: savedName)
+        #expect(!mediaStore.exists(fileName: savedName))
+    }
 }

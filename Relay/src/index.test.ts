@@ -1,7 +1,9 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import worker, {
+  BLOB_TTL_MS,
   ClipRoom,
   ENVELOPE_TTL_MS,
+  MAX_BLOB_BYTES,
   MAX_PAYLOAD_BYTES,
   MAX_RECENT_ENVELOPES,
   exceedsPayloadLimit,
@@ -459,6 +461,82 @@ describe("clipnest-relay worker & ClipRoom", () => {
       expect(deviceA.received).toHaveLength(0);
       expect(deviceB.received).toHaveLength(1);
       expect((deviceB.received[0] as ArrayBuffer).byteLength).toBe(MAX_PAYLOAD_BYTES);
+    });
+  });
+
+  describe("encrypted media blob storage (/blob) & HTTP /publish", () => {
+    it("uploads, downloads, and expires encrypted media blobs via PUT/GET /blob/:room/:blobID", async () => {
+      const { env } = createTestEnv();
+      const blobID = "12345678-1234-1234-1234-123456789abc";
+      const payload = new Uint8Array(700 * 1024);
+      for (let i = 0; i < payload.length; i++) payload[i] = i & 0xff;
+
+      const putRes = await worker.fetch(
+        new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
+          method: "PUT",
+          body: payload,
+        }),
+        env
+      );
+      expect(putRes.status).toBe(200);
+      const putJson = (await putRes.json()) as { ok: boolean; bytes: number };
+      expect(putJson.ok).toBe(true);
+      expect(putJson.bytes).toBe(payload.byteLength);
+
+      const getRes = await worker.fetch(
+        new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
+          method: "GET",
+        }),
+        env
+      );
+      expect(getRes.status).toBe(200);
+      const downloaded = new Uint8Array(await getRes.arrayBuffer());
+      expect(downloaded.byteLength).toBe(payload.byteLength);
+      expect(downloaded[0]).toBe(payload[0]);
+      expect(downloaded[downloaded.length - 1]).toBe(payload[payload.length - 1]);
+
+      // Advance past BLOB_TTL_MS -> blob expires and returns 404.
+      vi.advanceTimersByTime(BLOB_TTL_MS + 1000);
+      const expiredRes = await worker.fetch(
+        new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
+          method: "GET",
+        }),
+        env
+      );
+      expect(expiredRes.status).toBe(404);
+    });
+
+    it("rejects blobs exceeding MAX_BLOB_BYTES with 413", async () => {
+      const { env } = createTestEnv();
+      const blobID = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+      const res = await worker.fetch(
+        new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
+          method: "PUT",
+          headers: { "content-length": String(MAX_BLOB_BYTES + 1) },
+          body: new Uint8Array(16),
+        }),
+        env
+      );
+      expect(res.status).toBe(413);
+    });
+
+    it("broadcasts HTTP POST /publish frames to connected peers and caches for late joiners", async () => {
+      const { env } = createTestEnv();
+      const { socket: mac } = await connectDevice(env, "mac-1");
+
+      const frame = new TextEncoder().encode(JSON.stringify({ envelope: "encrypted-video-pointer" }));
+      const publishRes = await worker.fetch(
+        new Request(`https://relay.example/publish?room=${VALID_ROOM}&device=share-ext-1`, {
+          method: "POST",
+          body: frame,
+        }),
+        env
+      );
+      expect(publishRes.status).toBe(200);
+      expect(mac.received).toHaveLength(1);
+
+      const { socket: ipad } = await connectDevice(env, "ipad-1");
+      expect(ipad.received).toHaveLength(1);
     });
   });
 });

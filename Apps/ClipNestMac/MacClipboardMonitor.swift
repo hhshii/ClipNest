@@ -1,10 +1,22 @@
 import AppKit
+import AVFoundation
 import Foundation
+import UniformTypeIdentifiers
 
-/// Polls `NSPasteboard.general.changeCount` on macOS while skipping concealed/transient items
-/// written by password managers (e.g. 1Password, iCloud Passwords).
+struct CapturedMacMedia: Sendable {
+    let data: Data
+    let thumbnailData: Data?
+    let fileName: String
+    let mimeType: String
+}
+
+/// Polls `NSPasteboard.general.changeCount` on macOS for text, images, and copied video files,
+/// while skipping concealed/transient items written by password managers.
 @MainActor
 final class MacClipboardMonitor {
+    private static let maxVideoBytes = 50 * 1024 * 1024
+    private static let maxImageBytes = 25 * 1024 * 1024
+
     private static let ignoredTypes: Set<NSPasteboard.PasteboardType> = [
         NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"),
         NSPasteboard.PasteboardType("org.nspasteboard.TransientType"),
@@ -13,7 +25,8 @@ final class MacClipboardMonitor {
     ]
 
     var onLocalCopy: ((String) -> Void)?
-    var onLocalImageCopy: ((Data) -> Void)?
+    var onLocalImageCopy: ((CapturedMacMedia) -> Void)?
+    var onLocalVideoCopy: ((CapturedMacMedia) -> Void)?
 
     private var timer: Timer?
     private var lastChangeCount: Int
@@ -50,29 +63,115 @@ final class MacClipboardMonitor {
             return
         }
 
+        // 1. Check copied file URLs from Finder first (videos or image files).
+        if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let firstURL = urls.first {
+            let ext = firstURL.pathExtension.lowercased()
+            if ["mp4", "mov", "m4v"].contains(ext) {
+                captureVideoFile(at: firstURL)
+                return
+            }
+            if ["png", "jpg", "jpeg", "heic", "webp", "gif"].contains(ext),
+               let image = NSImage(contentsOf: firstURL) {
+                captureImage(image, preferredName: firstURL.lastPathComponent)
+                return
+            }
+        }
+
+        // 2. Check copied text.
         if let text = pasteboard.string(forType: .string),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onLocalCopy?(text)
             return
         }
 
-        if let image = NSImage(pasteboard: pasteboard),
-           let jpegData = Self.compressedJPEGData(from: image) {
-            onLocalImageCopy?(jpegData)
+        // 3. Check copied screenshots / images in pasteboard.
+        if let image = NSImage(pasteboard: pasteboard) {
+            captureImage(image, preferredName: "image.jpg")
         }
     }
 
-    private static func compressedJPEGData(from image: NSImage) -> Data? {
+    private func captureImage(_ image: NSImage, preferredName: String) {
+        guard let jpegData = Self.compressedJPEGData(from: image, maxBytes: Self.maxImageBytes) else {
+            return
+        }
+        let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
+        onLocalImageCopy?(
+            CapturedMacMedia(
+                data: jpegData,
+                thumbnailData: thumb,
+                fileName: preferredName.hasSuffix(".jpg") ? preferredName : "\(URL(fileURLWithPath: preferredName).deletingPathExtension().lastPathComponent).jpg",
+                mimeType: "image/jpeg"
+            )
+        )
+    }
+
+    private func captureVideoFile(at url: URL) {
+        guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
+              let size = values.fileSize,
+              size > 0,
+              size <= Self.maxVideoBytes,
+              let data = try? Data(contentsOf: url) else {
+            return
+        }
+        let fileName = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        let mimeType = ext == "mov" ? "video/quicktime" : "video/mp4"
+
+        Task {
+            let thumb = await Self.generateVideoThumbnail(for: url)
+            await MainActor.run {
+                self.onLocalVideoCopy?(
+                    CapturedMacMedia(
+                        data: data,
+                        thumbnailData: thumb,
+                        fileName: fileName,
+                        mimeType: mimeType
+                    )
+                )
+            }
+        }
+    }
+
+    static func generateVideoThumbnail(for url: URL) async -> Data? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 320, height: 320)
+        guard let cgImage = try? await generator.image(at: CMTime(seconds: 0.2, preferredTimescale: 600)).image else {
+            return nil
+        }
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        return rep.representation(using: .jpeg, properties: [.compressionFactor: 0.65])
+    }
+
+    private static func compressedJPEGData(from image: NSImage, maxBytes: Int) -> Data? {
         guard let tiff = image.tiffRepresentation,
               let bitmap = NSBitmapImageRep(data: tiff) else {
             return nil
         }
-        for quality in [0.78, 0.55, 0.35] {
+        for quality in [0.85, 0.72, 0.55, 0.35] {
             if let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: quality]),
-               data.count <= 4 * 1024 * 1024 {
+               data.count <= maxBytes {
                 return data
             }
         }
         return nil
+    }
+
+    private static func thumbnailJPEGData(from image: NSImage, maxDimension: CGFloat) -> Data? {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let scale = min(1.0, maxDimension / max(size.width, size.height))
+        let targetSize = NSSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
+        let resized = NSImage(size: targetSize)
+        resized.lockFocus()
+        image.draw(in: NSRect(origin: .zero, size: targetSize), from: .zero, operation: .copy, fraction: 1.0)
+        resized.unlockFocus()
+        guard let tiff = resized.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff) else {
+            return nil
+        }
+        return bitmap.representation(using: .jpeg, properties: [.compressionFactor: 0.65])
     }
 }

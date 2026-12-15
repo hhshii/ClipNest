@@ -1,0 +1,107 @@
+import Foundation
+
+public enum RelayBlobError: Error, Sendable, Equatable {
+    case invalidBaseURL
+    case httpStatus(Int)
+    case invalidResponse
+}
+
+/// HTTP client for uploading/downloading E2EE media blobs (`PUT/GET /blob/:room/:blobID`)
+/// and publishing single envelopes (`POST /publish`) from short-lived extensions (Share Extension / App Intents).
+public struct RelayBlobClient: Sendable {
+    public let httpBaseURL: URL
+    private let session: URLSession
+
+    public init?(relayBaseURL: URL, session: URLSession = .shared) {
+        guard var components = URLComponents(url: relayBaseURL, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host,
+              !host.isEmpty else {
+            return nil
+        }
+        switch scheme {
+        case "wss", "https":
+            components.scheme = "https"
+        case "ws", "http":
+            components.scheme = "http"
+        default:
+            return nil
+        }
+        components.path = ""
+        components.query = nil
+        components.fragment = nil
+        guard let normalized = components.url else { return nil }
+        self.httpBaseURL = normalized
+        self.session = session
+    }
+
+    public func uploadEncryptedBlob(_ ciphertext: Data, roomID: String, blobID: String) async throws {
+        let url = httpBaseURL
+            .appendingPathComponent("blob")
+            .appendingPathComponent(roomID)
+            .appendingPathComponent(blobID)
+        var request = URLRequest(url: url)
+        request.httpMethod = "PUT"
+        request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 120
+
+        let (_, response) = try await session.upload(for: request, from: ciphertext)
+        guard let http = response as? HTTPURLResponse else {
+            throw RelayBlobError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw RelayBlobError.httpStatus(http.statusCode)
+        }
+    }
+
+    public func downloadEncryptedBlob(roomID: String, blobID: String) async throws -> Data {
+        let url = httpBaseURL
+            .appendingPathComponent("blob")
+            .appendingPathComponent(roomID)
+            .appendingPathComponent(blobID)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 120
+
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+            throw RelayBlobError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw RelayBlobError.httpStatus(http.statusCode)
+        }
+        return data
+    }
+
+    /// Publishes an encrypted envelope via HTTP POST (ideal for Share Extension / App Intents without a long-lived WebSocket).
+    public func publishEnvelope(_ envelope: SyncEnvelope) async throws {
+        guard var components = URLComponents(url: httpBaseURL, resolvingAgainstBaseURL: false) else {
+            throw RelayBlobError.invalidBaseURL
+        }
+        components.path = "/publish"
+        components.queryItems = [
+            URLQueryItem(name: "room", value: envelope.roomID),
+            URLQueryItem(name: "device", value: envelope.senderDeviceID),
+        ]
+        guard let url = components.url else {
+            throw RelayBlobError.invalidBaseURL
+        }
+
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let body = try encoder.encode(envelope)
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 30
+
+        let (_, response) = try await session.upload(for: request, from: body)
+        guard let http = response as? HTTPURLResponse else {
+            throw RelayBlobError.invalidResponse
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            throw RelayBlobError.httpStatus(http.statusCode)
+        }
+    }
+}

@@ -252,6 +252,27 @@ public struct E2EECrypto: Sendable {
         }
     }
 
+    /// Encrypts an arbitrary media binary (image/video) with AES-256-GCM before uploading to Relay blob storage.
+    public func sealBlob(_ data: Data) throws -> Data {
+        let encKey = try deriveEncryptionKey()
+        let sealedBox = try AES.GCM.seal(data, using: encKey)
+        guard let combined = sealedBox.combined else {
+            throw E2EEError.encryptionFailed
+        }
+        return combined
+    }
+
+    /// Decrypts an AES-256-GCM media binary downloaded from Relay blob storage.
+    public func openBlob(_ ciphertext: Data) throws -> Data {
+        let encKey = try deriveEncryptionKey()
+        do {
+            let sealedBox = try AES.GCM.SealedBox(combined: ciphertext)
+            return try AES.GCM.open(sealedBox, using: encKey)
+        } catch {
+            throw E2EEError.decryptionFailed
+        }
+    }
+
     private func deriveEncryptionKey() throws -> SymmetricKey {
         let masterKey = try keyProvider.loadOrCreateMasterKey()
         return HKDF<SHA256>.deriveKey(

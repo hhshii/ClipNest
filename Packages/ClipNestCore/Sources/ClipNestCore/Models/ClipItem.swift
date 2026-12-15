@@ -5,6 +5,7 @@ public enum ClipContentKind: String, Codable, Hashable, Sendable, CaseIterable {
     case text
     case url
     case image
+    case video
     case color
     case file
 }
@@ -14,6 +15,12 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     public var kind: ClipContentKind
     public var text: String?
     public var payloadData: Data?
+    public var thumbnailData: Data?
+    public var mediaFileName: String?
+    public var mediaMimeType: String?
+    public var mediaByteSize: Int?
+    public var remoteBlobID: String?
+    public var localMediaFileName: String?
     public var contentHash: String
     public var originDeviceID: String
     public var originDeviceName: String
@@ -28,6 +35,12 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
         kind: ClipContentKind,
         text: String? = nil,
         payloadData: Data? = nil,
+        thumbnailData: Data? = nil,
+        mediaFileName: String? = nil,
+        mediaMimeType: String? = nil,
+        mediaByteSize: Int? = nil,
+        remoteBlobID: String? = nil,
+        localMediaFileName: String? = nil,
         contentHash: String? = nil,
         originDeviceID: String,
         originDeviceName: String,
@@ -41,6 +54,12 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
         self.kind = kind
         self.text = text
         self.payloadData = payloadData
+        self.thumbnailData = thumbnailData
+        self.mediaFileName = mediaFileName
+        self.mediaMimeType = mediaMimeType
+        self.mediaByteSize = mediaByteSize ?? payloadData?.count
+        self.remoteBlobID = remoteBlobID
+        self.localMediaFileName = localMediaFileName
         self.contentHash = contentHash ?? Self.computeHash(kind: kind, text: text, payloadData: payloadData)
         self.originDeviceID = originDeviceID
         self.originDeviceName = originDeviceName
@@ -64,16 +83,32 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
+    public var formattedMediaSize: String? {
+        guard let bytes = mediaByteSize ?? payloadData?.count, bytes > 0 else { return nil }
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useKB, .useMB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: Int64(bytes))
+    }
+
     public var displayPreview: String {
         if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return text.trimmingCharacters(in: .whitespacesAndNewlines)
         }
         switch kind {
         case .image:
-            let kb = (payloadData?.count ?? 0) / 1024
-            return kb > 0 ? "[图片 \(kb) KB]" : "[图片]"
+            if let size = formattedMediaSize {
+                return "[图片 · \(size)]"
+            }
+            return "[图片]"
+        case .video:
+            let name = mediaFileName ?? "视频"
+            if let size = formattedMediaSize {
+                return "[\(name) · \(size)]"
+            }
+            return "[\(name)]"
         case .file:
-            return "[文件]"
+            return mediaFileName ?? "[文件]"
         case .color:
             return "[颜色]"
         case .url:

@@ -1,6 +1,32 @@
+import AVFoundation
+import AVKit
 import ClipNestCore
+import PhotosUI
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
+
+private struct PickedMovieTransferable: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { movie in
+            SentTransferredFile(movie.url)
+        } importing: { received in
+            let ext = received.file.pathExtension.isEmpty ? "mp4" : received.file.pathExtension
+            let dest = FileManager.default.temporaryDirectory
+                .appendingPathComponent("clipnest-picked-\(UUID().uuidString).\(ext)")
+            try FileManager.default.copyItem(at: received.file, to: dest)
+            return Self(url: dest)
+        }
+    }
+}
+
+struct MediaPreviewTarget: Identifiable {
+    let id = UUID()
+    let item: ClipItem
+    let fileURL: URL
+}
 
 struct IOSSyncPreferences: Equatable {
     private enum Keys {
@@ -79,6 +105,9 @@ struct IOSSyncPreferences: Equatable {
 @MainActor
 @Observable
 final class IOSClipViewModel {
+    private static let maxVideoBytes = 50 * 1024 * 1024
+    private static let maxImageBytes = 25 * 1024 * 1024
+
     var items: [ClipItem] = []
     var searchText = ""
     var pinnedOnly = false
@@ -87,10 +116,13 @@ final class IOSClipViewModel {
     var roomFingerprint: String
     var runtimeStatus = SyncRuntimeStatus(lanConnected: false, relayConnected: false, cloudKitAvailable: false)
     var keyMismatchWarning = false
+    var previewTarget: MediaPreviewTarget?
+    var isUploadingMedia = false
 
     private let deviceID: String
     private let deviceName: String
     private let store = FileClipStore()
+    private let mediaStore = MediaFileStore()
     private let crypto: E2EECrypto
 
     private var coordinator: SyncCoordinator
@@ -118,6 +150,7 @@ final class IOSClipViewModel {
             deviceID: deviceID,
             deviceName: deviceName,
             store: store,
+            mediaStore: mediaStore,
             crypto: crypto
         )
         self.coordinator = initialCoordinator
@@ -136,11 +169,96 @@ final class IOSClipViewModel {
     func handleSceneBecameActive() {
         guard hasStartedOnce else { return }
         Task {
-            // Re-establish sockets cleanly after iOS background suspension so Relay replays hot-cached Mac clips.
             await reconnectTransports()
             await captureSystemPasteboardIfChanged()
             await reload()
             await refreshRuntimeStatus()
+        }
+    }
+
+    func thumbnailImage(for item: ClipItem) -> UIImage? {
+        if let thumb = item.thumbnailData, let img = UIImage(data: thumb) {
+            return img
+        }
+        if item.kind == .image {
+            if let localName = item.localMediaFileName,
+               let data = mediaStore.loadData(fileName: localName),
+               let img = UIImage(data: data) {
+                return img
+            }
+            if let payload = item.payloadData, let img = UIImage(data: payload) {
+                return img
+            }
+        }
+        return nil
+    }
+
+    func handlePickedPhotoItems(_ pickerItems: [PhotosPickerItem]) {
+        guard !pickerItems.isEmpty else { return }
+        Task {
+            isUploadingMedia = true
+            defer { isUploadingMedia = false }
+
+            for pickerItem in pickerItems {
+                let isVideo = pickerItem.supportedContentTypes.contains(where: { $0.conforms(to: .movie) })
+                if isVideo, let picked = try? await pickerItem.loadTransferable(type: PickedMovieTransferable.self) {
+                    defer { try? FileManager.default.removeItem(at: picked.url) }
+                    guard let data = try? Data(contentsOf: picked.url),
+                          !data.isEmpty,
+                          data.count <= Self.maxVideoBytes else {
+                        showToast("视频超过 50 MB 上限，无法发送")
+                        continue
+                    }
+                    showToast("正在加密同步视频…")
+                    let thumb = await Self.generateVideoThumbnail(for: picked.url)
+                    let ext = picked.url.pathExtension.lowercased()
+                    let mime = ext == "mov" ? "video/quicktime" : "video/mp4"
+                    let report = try? await coordinator.captureLocalVideo(
+                        data,
+                        thumbnailData: thumb,
+                        fileName: "video.\(ext.isEmpty ? "mp4" : ext)",
+                        mimeType: mime
+                    )
+                    if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
+                        let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                        showToast("视频已同步（\(label)）")
+                    } else {
+                        showToast("视频已保存到本地")
+                    }
+                } else if let rawData = try? await pickerItem.loadTransferable(type: Data.self),
+                          let image = UIImage(data: rawData),
+                          let jpeg = Self.compressedJPEGData(from: image, maxBytes: Self.maxImageBytes) {
+                    showToast("正在加密同步图片…")
+                    let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
+                    let report = try? await coordinator.captureLocalImage(
+                        jpeg,
+                        thumbnailData: thumb,
+                        fileName: "photo.jpg",
+                        mimeType: "image/jpeg"
+                    )
+                    if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
+                        let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                        showToast("图片已同步（\(label)）")
+                    } else {
+                        showToast("图片已保存到本地")
+                    }
+                }
+            }
+            await reload()
+            await refreshRuntimeStatus()
+        }
+    }
+
+    func openMediaPreview(_ item: ClipItem) {
+        Task {
+            showToast("正在准备\(item.kind == .video ? "视频" : "图片")…")
+            guard let url = await coordinator.ensureLocalMediaURL(for: item) else {
+                showToast("媒体暂不可用或已过期")
+                return
+            }
+            toastMessage = nil
+            previewTarget = MediaPreviewTarget(item: item, fileURL: url)
+            await reload()
         }
     }
 
@@ -150,7 +268,6 @@ final class IOSClipViewModel {
         let currentCount = pasteboard.changeCount
         guard currentCount != lastHandledPasteboardChangeCount else { return }
 
-        // Only read when pasteboard actually contains supported content (avoids unnecessary paste permission prompts).
         if pasteboard.hasStrings || pasteboard.hasURLs {
             lastHandledPasteboardChangeCount = currentCount
             if let text = pasteboard.string,
@@ -165,8 +282,9 @@ final class IOSClipViewModel {
         } else if pasteboard.hasImages {
             lastHandledPasteboardChangeCount = currentCount
             if let image = pasteboard.image,
-               let data = Self.compressedJPEGData(from: image) {
-                let report = try? await coordinator.captureLocalImage(data)
+               let data = Self.compressedJPEGData(from: image, maxBytes: Self.maxImageBytes) {
+                let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
+                let report = try? await coordinator.captureLocalImage(data, thumbnailData: thumb, fileName: "clipboard.jpg")
                 if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
                     let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
                     showToast("图片已自动收录并经 \(label) 同步")
@@ -273,11 +391,29 @@ final class IOSClipViewModel {
         }
     }
 
+    func handleTap(on item: ClipItem) {
+        if item.kind == .video {
+            openMediaPreview(item)
+        } else if item.kind == .image {
+            copy(item)
+        } else {
+            copy(item)
+        }
+    }
+
     func copy(_ item: ClipItem, cleanURL: Bool = false, localOnly: Bool = false) {
-        if item.kind == .image, let data = item.payloadData, let image = UIImage(data: data) {
-            UIPasteboard.general.image = image
-            lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
-            showToast("已复制图片到剪贴板")
+        if item.kind == .image {
+            Task {
+                if let url = await coordinator.ensureLocalMediaURL(for: item),
+                   let data = try? Data(contentsOf: url),
+                   let image = UIImage(data: data) {
+                    UIPasteboard.general.image = image
+                    lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+                    showToast("已复制图片到剪贴板")
+                } else {
+                    showToast("图片正在下载中，请稍候")
+                }
+            }
             return
         }
         guard var text = item.text else { return }
@@ -306,6 +442,9 @@ final class IOSClipViewModel {
 
     func delete(_ item: ClipItem) {
         Task {
+            if let localName = item.localMediaFileName {
+                mediaStore.delete(fileName: localName)
+            }
             try? await store.delete(id: item.id)
             await reload()
         }
@@ -318,6 +457,7 @@ final class IOSClipViewModel {
             deviceID: deviceID,
             deviceName: deviceName,
             store: store,
+            mediaStore: mediaStore,
             crypto: crypto
         )
         coordinator = next
@@ -333,6 +473,7 @@ final class IOSClipViewModel {
             deviceID: deviceID,
             deviceName: deviceName,
             store: store,
+            mediaStore: mediaStore,
             crypto: crypto
         )
         coordinator = nextCoordinator
@@ -375,22 +516,42 @@ final class IOSClipViewModel {
     }
 
     private func handleDiagnosticEvent(_ event: SyncDiagnosticEvent) async {
-        if case .decryptionFailed = event {
+        switch event {
+        case .decryptionFailed:
             keyMismatchWarning = true
             showToast("收到其他设备消息但密钥不一致，请在设置里统一口令或密钥")
+        case .mediaReady(_, let localFileName):
+            if syncPreferences.autoWriteRemoteToPasteboard,
+               let data = mediaStore.loadData(fileName: localFileName),
+               let image = UIImage(data: data) {
+                UIPasteboard.general.image = image
+                lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+            }
+            showToast("远程媒体已下载完成")
+            await reload()
+        case .mediaTransferFailed(_, let reason):
+            showToast("媒体同步失败：\(reason)")
         }
     }
 
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
         keyMismatchWarning = false
-        if syncPreferences.autoWriteRemoteToPasteboard {
-            if item.kind == .image, let data = item.payloadData, let image = UIImage(data: data) {
+        if item.kind == .video {
+            showToast("收到来自 \(item.originDeviceName) 的视频（\(channel.rawValue.uppercased())）")
+        } else if item.kind == .image {
+            if syncPreferences.autoWriteRemoteToPasteboard,
+               let localName = item.localMediaFileName,
+               let data = mediaStore.loadData(fileName: localName),
+               let image = UIImage(data: data) {
                 UIPasteboard.general.image = image
                 lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
-            } else if let text = item.text {
-                UIPasteboard.general.string = text
-                lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+                showToast("已接收图片并写入剪贴板（\(channel.rawValue.uppercased())）")
+            } else {
+                showToast("收到来自 \(item.originDeviceName) 的图片，正在加载…")
             }
+        } else if syncPreferences.autoWriteRemoteToPasteboard, let text = item.text {
+            UIPasteboard.general.string = text
+            lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
             showToast("已自动接收来自 \(item.originDeviceName) 并写入剪贴板（\(channel.rawValue.uppercased())）")
         } else {
             showToast("经 \(channel.rawValue.uppercased()) 收到来自 \(item.originDeviceName)")
@@ -411,14 +572,37 @@ final class IOSClipViewModel {
         }
     }
 
-    private static func compressedJPEGData(from image: UIImage) -> Data? {
-        for quality in [0.78, 0.55, 0.35] {
+    private static func generateVideoThumbnail(for url: URL) async -> Data? {
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 320, height: 320)
+        guard let cgImage = try? await generator.image(at: CMTime(seconds: 0.2, preferredTimescale: 600)).image else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.65)
+    }
+
+    private static func compressedJPEGData(from image: UIImage, maxBytes: Int) -> Data? {
+        for quality in [0.85, 0.72, 0.55, 0.35] {
             if let data = image.jpegData(compressionQuality: quality),
-               data.count <= 4 * 1024 * 1024 {
+               data.count <= maxBytes {
                 return data
             }
         }
         return nil
+    }
+
+    private static func thumbnailJPEGData(from image: UIImage, maxDimension: CGFloat) -> Data? {
+        let size = image.size
+        guard size.width > 0, size.height > 0 else { return nil }
+        let scale = min(1.0, maxDimension / max(size.width, size.height))
+        let target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
+        let renderer = UIGraphicsImageRenderer(size: target)
+        let resized = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: target))
+        }
+        return resized.jpegData(compressionQuality: 0.65)
     }
 
     private static func makeCoordinator(
@@ -426,6 +610,7 @@ final class IOSClipViewModel {
         deviceID: String,
         deviceName: String,
         store: FileClipStore,
+        mediaStore: MediaFileStore,
         crypto: E2EECrypto
     ) -> (SyncCoordinator, CloudKitTransport?) {
         let lan: (any SyncTransport)? = preferences.lanEnabled
@@ -433,11 +618,14 @@ final class IOSClipViewModel {
             : nil
 
         let relay: (any SyncTransport)?
+        let blobClient: RelayBlobClient?
         if preferences.relayEnabled, let relayURL = preferences.normalizedRelayURL {
             let roomID = (try? crypto.deriveRoomID()) ?? loadOrCreateFallbackRoomID()
             relay = RelayTransport(baseURL: relayURL, roomID: roomID, deviceID: deviceID)
+            blobClient = RelayBlobClient(relayBaseURL: relayURL)
         } else {
             relay = nil
+            blobClient = nil
         }
 
         let cloudKit: CloudKitTransport? = preferences.cloudKitEnabled
@@ -448,10 +636,12 @@ final class IOSClipViewModel {
             deviceID: deviceID,
             deviceName: deviceName,
             store: store,
+            mediaStore: mediaStore,
             crypto: crypto,
             lanTransport: lan,
             relayTransport: relay,
-            cloudKitTransport: cloudKit
+            cloudKitTransport: cloudKit,
+            blobClient: blobClient
         )
         return (coordinator, cloudKit)
     }
@@ -481,6 +671,7 @@ struct ContentView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var viewModel = IOSClipViewModel()
     @State private var showingSettings = false
+    @State private var pickedPhotos: [PhotosPickerItem] = []
 
     var body: some View {
         NavigationStack {
@@ -505,15 +696,19 @@ struct ContentView: View {
                         }
                     }
 
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("切回前台自动同步")
+                    HStack(spacing: 10) {
+                        PhotosPicker(
+                            selection: $pickedPhotos,
+                            maxSelectionCount: 5,
+                            matching: .any(of: [.images, .videos])
+                        ) {
+                            Label(viewModel.isUploadingMedia ? "正在发送…" : "发图片 / 视频", systemImage: "photo.on.rectangle.angled")
                                 .font(.subheadline.weight(.medium))
-                            Text("开启系统「允许粘贴」后自动收录；也可随时点右侧手动粘贴")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
                         }
+                        .disabled(viewModel.isUploadingMedia)
+
                         Spacer()
+
                         PasteButton(payloadType: String.self) { strings in
                             viewModel.savePastedStrings(strings)
                         }
@@ -534,32 +729,56 @@ struct ContentView: View {
                         ContentUnavailableView(
                             "暂无记录",
                             systemImage: "doc.on.clipboard",
-                            description: Text("在 Mac 上复制内容会自动同步到这里，或在手机复制后切回剪存自动收录。")
+                            description: Text("在 Mac 上复制文字、截图或视频会自动同步到这里，也可点上方直接发图片/视频。")
                         )
                     } else {
                         ForEach(viewModel.items) { item in
-                            VStack(alignment: .leading, spacing: 6) {
-                                Text(item.displayPreview)
-                                    .lineLimit(3)
-                                    .font(.body)
-                                HStack(spacing: 8) {
-                                    if item.isPinned {
-                                        Image(systemName: "pin.fill")
-                                            .foregroundStyle(.orange)
-                                    }
-                                    if item.kind == .image {
-                                        Image(systemName: "photo")
-                                    }
-                                    Text(item.originDeviceName)
-                                    Text("·")
-                                    Text(item.createdAt, style: .relative)
+                            HStack(spacing: 12) {
+                                if item.kind == .image || item.kind == .video {
+                                    IOSMediaThumbnail(
+                                        image: viewModel.thumbnailImage(for: item),
+                                        isVideo: item.kind == .video,
+                                        isPendingDownload: item.localMediaFileName == nil && item.remoteBlobID != nil
+                                    )
                                 }
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text(item.displayPreview)
+                                        .lineLimit(3)
+                                        .font(.body)
+                                    HStack(spacing: 8) {
+                                        if item.isPinned {
+                                            Image(systemName: "pin.fill")
+                                                .foregroundStyle(.orange)
+                                        }
+                                        if item.kind == .video {
+                                            Image(systemName: "video.fill")
+                                        } else if item.kind == .image {
+                                            Image(systemName: "photo")
+                                        }
+                                        Text(item.originDeviceName)
+                                        Text("·")
+                                        Text(item.createdAt, style: .relative)
+                                    }
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                if item.kind == .image || item.kind == .video {
+                                    Button {
+                                        viewModel.openMediaPreview(item)
+                                    } label: {
+                                        Image(systemName: item.kind == .video ? "play.circle" : "eye")
+                                            .font(.title3)
+                                            .foregroundStyle(.tint)
+                                    }
+                                    .buttonStyle(.borderless)
+                                }
                             }
                             .contentShape(Rectangle())
                             .onTapGesture {
-                                viewModel.copy(item)
+                                viewModel.handleTap(on: item)
                             }
                             .swipeActions(edge: .leading) {
                                 Button {
@@ -593,6 +812,12 @@ struct ContentView: View {
             }
             .navigationTitle("剪存")
             .searchable(text: $viewModel.searchText, prompt: "搜索历史、标签或设备")
+            .onChange(of: pickedPhotos) { _, newItems in
+                guard !newItems.isEmpty else { return }
+                let batch = newItems
+                pickedPhotos = []
+                viewModel.handlePickedPhotoItems(batch)
+            }
             .onChange(of: scenePhase) { _, newPhase in
                 if newPhase == .active {
                     viewModel.handleSceneBecameActive()
@@ -621,6 +846,11 @@ struct ContentView: View {
                     .accessibilityLabel("同步设置")
                 }
             }
+            .sheet(item: $viewModel.previewTarget) { target in
+                MediaPreviewSheet(target: target) {
+                    viewModel.copy(target.item)
+                }
+            }
             .sheet(isPresented: $showingSettings) {
                 IOSSyncSettingsSheet(
                     initialPreferences: viewModel.syncPreferences,
@@ -645,6 +875,84 @@ struct ContentView: View {
                 }
             }
             .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
+        }
+    }
+}
+
+private struct IOSMediaThumbnail: View {
+    let image: UIImage?
+    let isVideo: Bool
+    let isPendingDownload: Bool
+
+    var body: some View {
+        ZStack {
+            if let image {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Rectangle()
+                    .fill(Color(.secondarySystemBackground))
+                Image(systemName: isVideo ? "video.fill" : "photo")
+                    .foregroundStyle(.secondary)
+            }
+            if isPendingDownload {
+                ProgressView()
+                    .tint(.white)
+                    .padding(6)
+                    .background(.black.opacity(0.45), in: Circle())
+            } else if isVideo {
+                Image(systemName: "play.circle.fill")
+                    .font(.title2)
+                    .foregroundStyle(.white)
+                    .shadow(radius: 2)
+            }
+        }
+        .frame(width: 56, height: 56)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+}
+
+private struct MediaPreviewSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let target: MediaPreviewTarget
+    let onCopyImage: () -> Void
+
+    var body: some View {
+        NavigationStack {
+            Group {
+                if target.item.kind == .video {
+                    VideoPlayer(player: AVPlayer(url: target.fileURL))
+                        .ignoresSafeArea(edges: .bottom)
+                } else if let data = try? Data(contentsOf: target.fileURL),
+                          let uiImage = UIImage(data: data) {
+                    ScrollView([.horizontal, .vertical]) {
+                        Image(uiImage: uiImage)
+                            .resizable()
+                            .scaledToFit()
+                            .padding()
+                    }
+                } else {
+                    ContentUnavailableView("无法预览该媒体", systemImage: "exclamationmark.triangle")
+                }
+            }
+            .navigationTitle(target.item.mediaFileName ?? (target.item.kind == .video ? "视频预览" : "图片预览"))
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .topBarTrailing) {
+                    if target.item.kind == .image {
+                        Button("拷贝") {
+                            onCopyImage()
+                        }
+                    }
+                    ShareLink(item: target.fileURL) {
+                        Image(systemName: "square.and.arrow.up")
+                    }
+                }
+            }
         }
     }
 }
@@ -720,7 +1028,7 @@ private struct IOSSyncSettingsSheet: View {
                         Text("请输入有效的 wss:// 或 ws:// 中继地址后生效。")
                             .foregroundStyle(.orange)
                     } else {
-                        Text("所有数据均在本地完成 AES-256-GCM 加密后转发。")
+                        Text("所有文字、图片与视频均在本地完成 AES-256-GCM 加密后转发。")
                     }
                 }
 
@@ -749,7 +1057,7 @@ private struct IOSSyncSettingsSheet: View {
                 } header: {
                     Text("多设备端到端加密配对")
                 } footer: {
-                    Text("若 Mac 与手机的「房间指纹」不一致，在两端输入同一个自定义口令，或一端复制密钥、另一端点击粘贴导入即可立即互通。")
+                    Text("若 Mac 与手机/iPad 的「房间指纹」不一致，在两端输入同一个自定义口令，或一端复制密钥、另一端点击粘贴导入即可立即互通。")
                 }
             }
             .navigationTitle("同步设置")
