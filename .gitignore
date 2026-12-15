@@ -21,5 +21,6 @@ DerivedData/
 # Node / Cloudflare Relay
 Relay/node_modules/
 Relay/.wrangler/
+Relay/.cloudflare/
 Relay/dist/
 .dev.vars
