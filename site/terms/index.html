@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>使用条款 · Terms of Use — ClipNest 剪存</title>
+    <meta
+      name="description"
+      content="ClipNest 剪存使用条款与服务说明：端到端加密密钥责任、三层同步通道与可选自托管中继、临时密文缓存时效与平台依赖说明。"
+    />
+    <meta property="og:type" content="article" />
+    <meta property="og:title" content="ClipNest 使用条款 · Terms of Use" />
+    <meta name="theme-color" content="#F6F5F0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0B0D12" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        var t = localStorage.getItem("clipnest-theme");
+        var dark =
+          t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        if (dark) document.documentElement.classList.add("dark");
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/entries/terms.tsx"></script>
+  </body>
+</html>

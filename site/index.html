@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>ClipNest 剪存 — 毫秒级端到端加密跨端剪贴板 · macOS ⇄ iOS</title>
+    <meta
+      name="description"
+      content="剪存（ClipNest）是一款面向 Apple 生态（macOS ⇄ iOS）的极速、默认端到端加密跨端剪贴板应用。局域网直连 10~50ms 秒传、Cloudflare 加密中继跨网实时同步、iCloud 持久归档，告别 Handoff 转圈。"
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="ClipNest 剪存 — 毫秒级端到端加密跨端剪贴板" />
+    <meta
+      property="og:description"
+      content="Mac ⇄ iPhone 复制即推送，局域网毫秒级秒传、跨网零知识加密中继，自定义键盘与桌面交互小组件一键秒贴。"
+    />
+    <meta name="theme-color" content="#F6F5F0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0B0D12" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        var t = localStorage.getItem("clipnest-theme");
+        var dark =
+          t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        if (dark) document.documentElement.classList.add("dark");
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/entries/home.tsx"></script>
+  </body>
+</html>

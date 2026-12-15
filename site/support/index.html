@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="zh-Hans">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>帮助与支持 · Support — ClipNest 剪存</title>
+    <meta
+      name="description"
+      content="ClipNest 剪存使用指南与常见问题：Mac ⇄ iPhone 免配对密钥同步、局域网直连、Cloudflare 加密中继自托管、iOS 自定义键盘与控制中心配置。"
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="ClipNest 帮助与支持 · Support" />
+    <meta
+      property="og:description"
+      content="多通道同步配置、iOS 快捷入口设置、常见问题排查与反馈渠道。"
+    />
+    <meta name="theme-color" content="#F6F5F0" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#0B0D12" media="(prefers-color-scheme: dark)" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <script>
+      (function () {
+        var t = localStorage.getItem("clipnest-theme");
+        var dark =
+          t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches);
+        if (dark) document.documentElement.classList.add("dark");
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/entries/support.tsx"></script>
+  </body>
+</html>

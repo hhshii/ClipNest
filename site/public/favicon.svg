@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0.1" y1="0.95" x2="0.92" y2="0.05">
+      <stop offset="0%" stop-color="#192872" />
+      <stop offset="48%" stop-color="#0E55BD" />
+      <stop offset="100%" stop-color="#12A7E8" />
+    </linearGradient>
+    <linearGradient id="backSheet" x1="0.2" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.9" />
+      <stop offset="58%" stop-color="#E4F0FF" stop-opacity="0.82" />
+      <stop offset="100%" stop-color="#BDD4F4" stop-opacity="0.78" />
+    </linearGradient>
+    <linearGradient id="frontSheet" x1="0.12" y1="0.08" x2="0.88" y2="0.95">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88" />
+      <stop offset="52%" stop-color="#D8EAFF" stop-opacity="0.54" />
+      <stop offset="100%" stop-color="#9BC5F5" stop-opacity="0.46" />
+    </linearGradient>
+    <linearGradient id="clipTop" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.94" />
+      <stop offset="100%" stop-color="#C8DCF8" stop-opacity="0.72" />
+    </linearGradient>
+    <radialGradient id="sparkGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#7AFEF2" stop-opacity="0.72" />
+      <stop offset="100%" stop-color="#7AFEF2" stop-opacity="0" />
+    </radialGradient>
+    <filter id="cardShadow" x="-16%" y="-14%" width="134%" height="136%">
+      <feDropShadow dx="0" dy="22" stdDeviation="24" flood-color="#071338" flood-opacity="0.34" />
+    </filter>
+  </defs>
+
+  <rect width="1024" height="1024" rx="228" fill="url(#bg)" />
+
+  <!-- Back clipboard body -->
+  <g filter="url(#cardShadow)">
+    <rect
+      x="266"
+      y="258"
+      width="408"
+      height="498"
+      rx="52"
+      fill="url(#backSheet)"
+      stroke="#FFFFFF"
+      stroke-opacity="0.65"
+      stroke-width="10"
+    />
+    <!-- Clipboard top clasp -->
+    <rect x="416" y="198" width="108" height="60" rx="28" fill="url(#clipTop)" stroke="#FFFFFF" stroke-opacity="0.72" stroke-width="8" />
+    <rect x="352" y="228" width="236" height="64" rx="32" fill="url(#clipTop)" stroke="#FFFFFF" stroke-opacity="0.78" stroke-width="9" />
+  </g>
+
+  <!-- Overlapping foreground frosted glass sheet -->
+  <g filter="url(#cardShadow)">
+    <rect
+      x="350"
+      y="338"
+      width="408"
+      height="488"
+      rx="52"
+      fill="url(#frontSheet)"
+      stroke="#FFFFFF"
+      stroke-opacity="0.78"
+      stroke-width="11"
+    />
+  </g>
+
+  <!-- Mint-cyan sparkle -->
+  <circle cx="750" cy="248" r="96" fill="url(#sparkGlow)" />
+  <path
+    d="M750 190 C754 226 772 244 808 248 C772 252 754 270 750 306 C746 270 728 252 692 248 C728 244 746 226 750 190 Z"
+    fill="#9CFFF6"
+  />
+</svg>
