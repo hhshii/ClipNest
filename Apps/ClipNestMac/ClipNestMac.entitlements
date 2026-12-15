@@ -4,15 +4,17 @@
 <dict>
 	<key>com.apple.developer.icloud-container-identifiers</key>
 	<array>
-		<string>iCloud.com.clipnest.app</string>
+		<string>iCloud.app.fawen.clipnest</string>
 	</array>
 	<key>com.apple.developer.icloud-services</key>
 	<array>
 		<string>CloudKit</string>
 	</array>
+	<key>com.apple.security.app-sandbox</key>
+	<true/>
 	<key>com.apple.security.application-groups</key>
 	<array>
-		<string>group.com.clipnest.shared</string>
+		<string>$(TeamIdentifierPrefix)group.app.fawen.clipnest.shared</string>
 	</array>
 	<key>com.apple.security.network.client</key>
 	<true/>
@@ -20,7 +22,7 @@
 	<true/>
 	<key>keychain-access-groups</key>
 	<array>
-		<string>$(AppIdentifierPrefix)com.clipnest.e2ee</string>
+		<string>$(AppIdentifierPrefix)app.fawen.clipnest.e2ee</string>
 	</array>
 </dict>
 </plist>

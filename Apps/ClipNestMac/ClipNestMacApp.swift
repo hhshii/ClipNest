@@ -17,8 +17,8 @@ private struct MacSyncPreferences: Equatable {
 
     static func load(from defaults: UserDefaults = .standard) -> MacSyncPreferences {
         let lan = defaults.object(forKey: Keys.lanEnabled) as? Bool ?? true
-        let relay = defaults.object(forKey: Keys.relayEnabled) as? Bool ?? false
-        let url = defaults.string(forKey: Keys.relayURL) ?? ""
+        let relay = defaults.object(forKey: Keys.relayEnabled) as? Bool ?? true
+        let url = defaults.string(forKey: Keys.relayURL) ?? AppGroupConfig.defaultRelayURLString
         let cloudKit = defaults.object(forKey: Keys.cloudKitEnabled) as? Bool ?? false
         return MacSyncPreferences(
             lanEnabled: lan,

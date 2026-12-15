@@ -68,6 +68,7 @@ public struct KeychainKeyProvider: MasterKeyProvider, Sendable {
             kSecAttrAccount as String: account,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
+            kSecUseDataProtectionKeychain as String: true,
         ]
         if synchronizable {
             query[kSecAttrSynchronizable as String] = kSecAttrSynchronizableAny
@@ -95,6 +96,7 @@ public struct KeychainKeyProvider: MasterKeyProvider, Sendable {
             kSecAttrAccount as String: account,
             kSecValueData as String: keyData,
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+            kSecUseDataProtectionKeychain as String: true,
         ]
         if synchronizable {
             query[kSecAttrSynchronizable as String] = kCFBooleanTrue as Any
