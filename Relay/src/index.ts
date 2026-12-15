@@ -73,9 +73,16 @@ function isPingFrame(data: ArrayBuffer | string): boolean {
   }
 }
 
+function getClipRoom(env: Env, ctx?: ExecutionContext): DurableObjectNamespace {
+  const fromExports = (ctx as unknown as { exports?: { ClipRoom?: DurableObjectNamespace } } | undefined)
+    ?.exports?.ClipRoom;
+  return fromExports ?? env.CLIP_ROOM;
+}
+
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const clipRoom = getClipRoom(env, ctx);
 
     if (url.pathname === "/health") {
       if (request.method !== "GET") {
@@ -93,8 +100,8 @@ export default {
       if (!room || !ROOM_PATTERN.test(room) || !device || !DEVICE_PATTERN.test(device)) {
         return new Response("Missing or invalid room/device parameter", { status: 400 });
       }
-      const id = env.CLIP_ROOM.idFromName(room);
-      const stub = env.CLIP_ROOM.get(id);
+      const id = clipRoom.idFromName(room);
+      const stub = clipRoom.get(id);
       return stub.fetch(request);
     }
 
@@ -107,8 +114,8 @@ export default {
       if (!room || !ROOM_PATTERN.test(room) || !device || !DEVICE_PATTERN.test(device)) {
         return new Response("Missing or invalid room/device parameter", { status: 400 });
       }
-      const id = env.CLIP_ROOM.idFromName(room);
-      const stub = env.CLIP_ROOM.get(id);
+      const id = clipRoom.idFromName(room);
+      const stub = clipRoom.get(id);
       return stub.fetch(request);
     }
 
@@ -121,8 +128,8 @@ export default {
       if (!room || !ROOM_PATTERN.test(room) || !device || !DEVICE_PATTERN.test(device)) {
         return new Response("Missing or invalid room/device parameter", { status: 400 });
       }
-      const id = env.CLIP_ROOM.idFromName(room);
-      const stub = env.CLIP_ROOM.get(id);
+      const id = clipRoom.idFromName(room);
+      const stub = clipRoom.get(id);
       return stub.fetch(request);
     }
 
@@ -140,8 +147,8 @@ export default {
       if (request.method !== "PUT" && request.method !== "GET") {
         return new Response("Method Not Allowed", { status: 405 });
       }
-      const id = env.CLIP_ROOM.idFromName(room);
-      const stub = env.CLIP_ROOM.get(id);
+      const id = clipRoom.idFromName(room);
+      const stub = clipRoom.get(id);
       return stub.fetch(request);
     }
 
