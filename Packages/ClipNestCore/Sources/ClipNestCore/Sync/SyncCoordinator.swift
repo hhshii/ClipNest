@@ -427,24 +427,41 @@ public actor SyncCoordinator {
         item.localMediaFileName = nil
 
         // Persist inline binary payloads into MediaFileStore so clips-v1.json stays lightweight.
+        var freshlySavedFileName: String?
         if let rawData = item.payloadData, (item.kind == .image || item.kind == .video || item.kind == .file) {
             let ext = MediaFileStore.fileExtension(for: item.kind, mimeType: item.mediaMimeType, fileName: item.mediaFileName)
             if let savedName = try? mediaStore.save(data: rawData, id: item.id, fileExtension: ext) {
                 item.localMediaFileName = savedName
                 item.mediaByteSize = item.mediaByteSize ?? rawData.count
                 item.payloadData = nil
+                freshlySavedFileName = savedName
             }
         }
 
         guard let outcome = try? await store.upsert(item) else {
-            if let savedName = item.localMediaFileName {
+            if let savedName = freshlySavedFileName {
                 mediaStore.delete(fileName: savedName)
             }
             return
         }
 
-        if case .ignoredDuplicate = outcome {
-            if let savedName = item.localMediaFileName {
+        if case .ignoredDuplicate(let existing) = outcome {
+            // If Relay pointer arrived first (without local file) and LAN arrived second with the full payload,
+            // attach the LAN-delivered file immediately instead of discarding it!
+            if existing.localMediaFileName == nil, let savedName = freshlySavedFileName {
+                cancelMediaDownload(for: existing.id)
+                let byteSize = item.mediaByteSize ?? existing.mediaByteSize ?? 0
+                if let updated = try? await store.updateLocalMedia(
+                    id: existing.id,
+                    localMediaFileName: savedName,
+                    mediaByteSize: byteSize
+                ), updated.localMediaFileName == savedName {
+                    await onDiagnosticEvent?(.mediaReady(itemID: existing.id, localFileName: savedName))
+                } else {
+                    mediaStore.delete(fileName: savedName)
+                }
+            } else if let savedName = freshlySavedFileName, existing.localMediaFileName != savedName {
+                // Only delete if it is a genuinely different file from what the existing record points to.
                 mediaStore.delete(fileName: savedName)
             }
             return

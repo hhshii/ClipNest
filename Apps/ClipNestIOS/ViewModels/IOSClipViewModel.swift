@@ -42,6 +42,7 @@ final class IOSClipViewModel {
     private var lastHandledPasteboardChangeCount: Int
     private var isCapturingPasteboard = false
     private var hasStartedOnce = false
+    private var didEnterBackground = false
 
     var filteredItems: [ClipItem] {
         items.filter { selectedCategory.matches($0) }
@@ -100,10 +101,21 @@ final class IOSClipViewModel {
         startStatusPolling()
     }
 
-    func handleSceneBecameActive() {
-        guard hasStartedOnce else { return }
+    func handleScenePhaseChange(to newPhase: ScenePhase) {
+        if newPhase == .background {
+            didEnterBackground = true
+            return
+        }
+        guard newPhase == .active, hasStartedOnce else { return }
+        let returningFromBackground = didEnterBackground
+        didEnterBackground = false
+
         Task {
-            await reconnectTransports()
+            // Only tear down & rebuild transports after a real background suspension (NOT when dismissing
+            // PhotosPicker / system paste sheet / Control Center, which only transitions through `.inactive`).
+            if returningFromBackground && !isUploadingMedia {
+                await reconnectTransports()
+            }
             await captureSystemPasteboardIfChanged()
             await reload()
             await refreshRuntimeStatus()

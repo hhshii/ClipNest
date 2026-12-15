@@ -165,9 +165,7 @@ struct ContentView: View {
                 viewModel.handlePickedPhotoItems(batch)
             }
             .onChange(of: scenePhase) { _, newPhase in
-                if newPhase == .active {
-                    viewModel.handleSceneBecameActive()
-                }
+                viewModel.handleScenePhaseChange(to: newPhase)
             }
             .onChange(of: viewModel.searchText) {
                 Task { await viewModel.reload() }

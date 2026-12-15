@@ -412,4 +412,79 @@ struct ClipNestCoreTests {
         let req = RelayTransport.makeWebSocketRequest(wsURL: wsURL, roomAuthToken: "deadbeef0123456789abcdef01234567")
         #expect(req.value(forHTTPHeaderField: "X-ClipNest-Room-Auth") == "deadbeef0123456789abcdef01234567")
     }
+
+    @Test("Duplicate multi-channel media arrival preserves LAN file and upgrades Relay-first pointer")
+    func duplicateMediaArrivalPreservesFile() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipnest-dup-media-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let store = FileClipStore(fileURL: tempDir.appendingPathComponent("clips.json"))
+        let mediaStore = MediaFileStore(baseDirectory: tempDir.appendingPathComponent("Media", isDirectory: true))
+        let coordinator = SyncCoordinator(
+            deviceID: "mac-1",
+            deviceName: "Mac",
+            store: store,
+            mediaStore: mediaStore,
+            crypto: crypto
+        )
+
+        // Case 1: LAN delivers inline image first, then duplicate inline frame arrives with same UUID.
+        let imageBytes = Data(repeating: 0xAB, count: 4096)
+        let id1 = UUID()
+        let item1 = ClipItem(
+            id: id1,
+            kind: .image,
+            payloadData: imageBytes,
+            mediaFileName: "photo.jpg",
+            mediaMimeType: "image/jpeg",
+            originDeviceID: "iphone-1",
+            originDeviceName: "iPhone"
+        )
+        let env1 = try crypto.seal(item: item1, senderDeviceID: "iphone-1")
+        await coordinator.handleIncoming(envelope: env1, via: .lan)
+        await coordinator.handleIncoming(envelope: env1, via: .relay)
+
+        let stored1 = try #require(try await store.list(limit: 10).first(where: { $0.id == id1 }))
+        let url1 = await coordinator.ensureLocalMediaURL(for: stored1)
+        #expect(url1 != nil)
+        #expect(try Data(contentsOf: try #require(url1)) == imageBytes)
+
+        // Case 2: Relay lightweight pointer arrives first (no payloadData), then LAN arrives with full payloadData.
+        let imageBytes2 = Data(repeating: 0xCD, count: 4096)
+        let id2 = UUID()
+        let hash2 = ClipItem.computeHash(kind: .image, text: nil, payloadData: imageBytes2)
+        let relayPointer = ClipItem(
+            id: id2,
+            kind: .image,
+            payloadData: nil,
+            mediaFileName: "photo2.jpg",
+            mediaMimeType: "image/jpeg",
+            mediaByteSize: imageBytes2.count,
+            remoteBlobID: id2.uuidString.lowercased(),
+            contentHash: hash2,
+            originDeviceID: "iphone-1",
+            originDeviceName: "iPhone"
+        )
+        let lanFull = ClipItem(
+            id: id2,
+            kind: .image,
+            payloadData: imageBytes2,
+            mediaFileName: "photo2.jpg",
+            mediaMimeType: "image/jpeg",
+            mediaByteSize: imageBytes2.count,
+            contentHash: hash2,
+            originDeviceID: "iphone-1",
+            originDeviceName: "iPhone"
+        )
+        await coordinator.handleIncoming(envelope: try crypto.seal(item: relayPointer, senderDeviceID: "iphone-1"), via: .relay)
+        await coordinator.handleIncoming(envelope: try crypto.seal(item: lanFull, senderDeviceID: "iphone-1"), via: .lan)
+
+        let stored2 = try #require(try await store.list(limit: 10).first(where: { $0.id == id2 }))
+        #expect(stored2.localMediaFileName != nil)
+        let url2 = await coordinator.ensureLocalMediaURL(for: stored2)
+        #expect(url2 != nil)
+        #expect(try Data(contentsOf: try #require(url2)) == imageBytes2)
+    }
 }
