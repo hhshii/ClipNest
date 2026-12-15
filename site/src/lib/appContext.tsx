@@ -72,7 +72,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [lang]);
 
   useEffect(() => {
-    const color = theme === "dark" ? "#0B0D12" : "#F6F5F0";
+    const color = theme === "dark" ? "#000000" : "#FAFAFA";
     let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])');
     if (!meta) {
       meta = document.createElement("meta");

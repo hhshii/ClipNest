@@ -18,65 +18,61 @@ interface RouteLeg {
 
 interface Scenario {
   id: string;
-  tabZh: string;
-  tabEn: string;
-  badgeZh: string;
-  badgeEn: string;
-  titleZh: string;
-  titleEn: string;
-  descZh: string;
-  descEn: string;
   origin: SourceId;
   originActionZh: string;
   originActionEn: string;
-  payloadKind: "code" | "url" | "video" | "secret" | "color";
-  payloadText: string;
-  payloadMetaZh: string;
-  payloadMetaEn: string;
-  cipherPreview: string;
-  swatch?: string;
   blocked?: boolean;
   blockReasonZh?: string;
   blockReasonEn?: string;
-  protocolLabel: string;
   legs: RouteLeg[];
   targetReceipts: Partial<Record<TargetId, { zh: string; en: string; ms: string; tone: Tone }>>;
 }
 
 const SCENARIO_DURATION_MS = 4600;
 
-const TONE_HEX: Record<Tone, { light: string; dark: string; glow: string }> = {
-  mint: { light: "#0e9f6e", dark: "#34d399", glow: "rgba(14, 159, 110, 0.35)" },
-  cobalt: { light: "#185adb", dark: "#4da3ff", glow: "rgba(24, 90, 219, 0.38)" },
-  amber: { light: "#d97706", dark: "#fbbf24", glow: "rgba(217, 119, 6, 0.35)" },
-  crimson: { light: "#dc2626", dark: "#f87171", glow: "rgba(220, 38, 38, 0.35)" },
-};
+/* Vercel DESIGN.md semantic status accents */
+const TONE_HEX: Record<Tone, { light: string; dark: string; glowLight: string; glowDark: string }> =
+  {
+    mint: {
+      light: "#067a6e",
+      dark: "#50e3c2",
+      glowLight: "rgba(6, 122, 110, 0.24)",
+      glowDark: "rgba(80, 227, 194, 0.28)",
+    },
+    cobalt: {
+      light: "#0072f5",
+      dark: "#52aeff",
+      glowLight: "rgba(0, 114, 245, 0.26)",
+      glowDark: "rgba(82, 174, 255, 0.3)",
+    },
+    amber: {
+      light: "#ab570a",
+      dark: "#f5a623",
+      glowLight: "rgba(171, 87, 10, 0.24)",
+      glowDark: "rgba(245, 166, 35, 0.28)",
+    },
+    crimson: {
+      light: "#e5484d",
+      dark: "#ff6166",
+      glowLight: "rgba(229, 72, 77, 0.24)",
+      glowDark: "rgba(255, 97, 102, 0.28)",
+    },
+  };
 
 function getToneColor(tone: Tone, isDark: boolean): string {
   return isDark ? TONE_HEX[tone].dark : TONE_HEX[tone].light;
 }
 
+function getToneGlow(tone: Tone, isDark: boolean): string {
+  return isDark ? TONE_HEX[tone].glowDark : TONE_HEX[tone].glowLight;
+}
+
 const SCENARIOS: Scenario[] = [
   {
     id: "lan-mesh",
-    tabZh: "LAN 局域网秒传",
-    tabEn: "LAN Direct",
-    badgeZh: "策略 01 · 同网直连",
-    badgeEn: "Strategy 01 · Local Mesh",
-    titleZh: "同 Wi-Fi 下 Bonjour 点对点直推，18ms 同步所有设备",
-    titleEn: "Bonjour peer-to-peer over Wi-Fi delivers to every device in 18ms",
-    descZh: "流量完全不出局域网，自动发现同网 Mac / iPhone / iPad，按下 ⌘C 瞬间写回对端剪贴板。",
-    descEn:
-      "Zero external traffic. Auto-discovers local devices and warms pasteboards the instant you press ⌘C.",
     origin: "mac-pro",
     originActionZh: "⌘C 自动捕获",
     originActionEn: "⌘C Captured",
-    payloadKind: "code",
-    payloadText: "swift test --package-path Packages/ClipNestCore",
-    payloadMetaZh: "代码片段 · 47 B",
-    payloadMetaEn: "Code · 47 B",
-    cipherPreview: "AES-GCM · 9fA2c81e…kQ8v==",
-    protocolLabel: "_clipnest._tcp · TLS 1.3 · 18 ms",
     legs: [
       {
         source: "mac-pro",
@@ -95,25 +91,9 @@ const SCENARIOS: Scenario[] = [
   },
   {
     id: "hybrid-fanout",
-    tabZh: "多端双路并发",
-    tabEn: "Hybrid Fan-Out",
-    badgeZh: "策略 02 · 混合网络并发",
-    badgeEn: "Strategy 02 · Dual-Path Fan-Out",
-    titleZh: "局域网电脑走 LAN，外出 5G 手机同步走加密中继",
-    titleEn: "Local Macs take LAN while 5G iPhone receives via E2EE Relay simultaneously",
-    descZh:
-      "SyncCoordinator 并行向 LAN 与 Cloudflare DO 扇出密文，每条自带 UUID 幂等去重，哪条先到谁生效。",
-    descEn:
-      "SyncCoordinator fans out in parallel across LAN and Cloudflare DO with UUID deduplication.",
     origin: "mac-pro",
     originActionZh: "⌘C 复制链接",
     originActionEn: "⌘C Link Copied",
-    payloadKind: "url",
-    payloadText: "https://github.com/hhshii/clip-nest",
-    payloadMetaZh: "URL · 追踪参数净化",
-    payloadMetaEn: "URL · Clean link",
-    cipherPreview: "UUID dedup · 7bE1f09a…mR2p==",
-    protocolLabel: "LAN (16 ms) + CF Relay (112 ms) · UUID Dedup",
     legs: [
       {
         source: "mac-pro",
@@ -140,25 +120,9 @@ const SCENARIOS: Scenario[] = [
   },
   {
     id: "media-blob",
-    tabZh: "大图视频分片",
-    tabEn: "Encrypted Media",
-    badgeZh: "策略 03 · 媒体分片加密",
-    badgeEn: "Strategy 03 · Chunked Blob E2EE",
-    titleZh: "手机发 18MB 视频：缩略图秒达，密文块 1 小时自动销毁",
-    titleEn: "18MB video from iPhone: instant thumbnail + encrypted chunks auto-expiring in 1h",
-    descZh:
-      "超过 2 MB 的图片/视频自动在端侧 AES-256-GCM 加密后分片存入 DO SQLite，WebSocket 仅发轻量指针。",
-    descEn:
-      "Media over 2 MB is sealed on-device and streamed to SQLite DO blobs while WS delivers a lightweight pointer.",
     origin: "iphone",
-    originActionZh: "分享菜单 / 相册发视频",
-    originActionEn: "Share Sheet / Photos",
-    payloadKind: "video",
-    payloadText: "product_demo_4k.mov · 18.4 MB",
-    payloadMetaZh: "视频分片 · 缩略图优先",
-    payloadMetaEn: "Video chunks · Thumb first",
-    cipherPreview: "PUT /blob/8c4e… · 1h TTL",
-    protocolLabel: "HTTPS Blob Chunks · AES-256-GCM · 1h Auto-Expire",
+    originActionZh: "分享菜单发视频",
+    originActionEn: "Share Video",
     legs: [
       {
         source: "iphone",
@@ -176,27 +140,12 @@ const SCENARIOS: Scenario[] = [
   },
   {
     id: "privacy-shield",
-    tabZh: "密码自动拦截",
-    tabEn: "Password Shield",
-    badgeZh: "策略 04 · 敏感凭据隔离",
-    badgeEn: "Strategy 04 · Pasteboard Hygiene",
-    titleZh: "识别 1Password / 系统隐藏标记，密码在路由入口直接拦截",
-    titleEn: "Detects 1Password & ConcealedType markers and blocks sync before leaving Mac",
-    descZh:
-      "监听层读取 NSPasteboard 敏感类型标记，一旦命中密码管理器凭据，不落库、不进局域网、不触碰中继。",
-    descEn: "Inspects NSPasteboard metadata markers locally—secrets never hit disk, LAN, or Relay.",
     origin: "mac-studio",
-    originActionZh: "1Password 复制密码",
+    originActionZh: "1Password 密码",
     originActionEn: "1Password Copy",
-    payloadKind: "secret",
-    payloadText: "•••••••••••••• (ConcealedType)",
-    payloadMetaZh: "org.nspasteboard.ConcealedType",
-    payloadMetaEn: "org.nspasteboard.ConcealedType",
-    cipherPreview: "BLOCKED LOCALLY · 0 bytes sent",
     blocked: true,
     blockReasonZh: "已本地拦截 · 0 字节离机",
     blockReasonEn: "Blocked locally · 0 B sent",
-    protocolLabel: "NSPasteboard Filter · Zero Network Egress",
     legs: [
       {
         source: "mac-studio",
@@ -211,26 +160,9 @@ const SCENARIOS: Scenario[] = [
   },
   {
     id: "offline-archive",
-    tabZh: "离线补发与归档",
-    tabEn: "Hot Cache + iCloud",
-    badgeZh: "策略 05 · 唤醒补发 + 云归档",
-    badgeEn: "Strategy 05 · Catch-up + Archive",
-    titleZh: "设备休眠也不丢记录：Relay 热缓存补发 + iCloud 持久收藏",
-    titleEn: "Never miss a clip while asleep: Relay hot cache catch-up + iCloud archive",
-    descZh:
-      "iPhone 亮屏点桌面小组件立即拉取近 20 条加密热缓存，置顶色值同步归档至个人私有 CloudKit 数据库。",
-    descEn:
-      "Waking iPhone pulls the last 20 encrypted envelopes via widget while pinned items archive to private CloudKit.",
     origin: "mac-pro",
-    originActionZh: "⌘C 并置顶收藏",
+    originActionZh: "⌘C 置顶收藏",
     originActionEn: "⌘C & Pinned",
-    payloadKind: "color",
-    payloadText: "#185ADB",
-    payloadMetaZh: "Optical Cobalt · 置顶收藏",
-    payloadMetaEn: "Optical Cobalt · Pinned",
-    cipherPreview: "Hot Cache (20) + CKRecord",
-    swatch: "#185ADB",
-    protocolLabel: "Relay /recent (10m) + CloudKit Private DB",
     legs: [
       {
         source: "mac-pro",
@@ -560,7 +492,6 @@ export function SpatialBridgeHero() {
   const isDark = theme === "dark";
 
   const [scenarioIdx, setScenarioIdx] = useState(0);
-  const [paused, setPaused] = useState(false);
   const [phase, setPhase] = useState(0); // 0 -> 1 inside current scenario
   const [reducedMotion, setReducedMotion] = useState(false);
 
@@ -611,13 +542,12 @@ export function SpatialBridgeHero() {
     };
   }, [measurePorts, lang]);
 
-  // Autonomous choreography clock (cycles smoothly across all 5 scenarios)
+  // Autonomous choreography clock (cycles continuously across all 5 scenarios)
   useEffect(() => {
     if (reducedMotion) {
       setPhase(0.92);
       return;
     }
-    if (paused) return;
 
     let rafId = 0;
     let lastNow = performance.now();
@@ -637,18 +567,7 @@ export function SpatialBridgeHero() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [paused, reducedMotion]);
-
-  const selectScenario = (idx: number) => {
-    setScenarioIdx(idx);
-    if (reducedMotion || paused) {
-      elapsedRef.current = SCENARIO_DURATION_MS * 0.88;
-      setPhase(0.88);
-    } else {
-      elapsedRef.current = 0;
-      setPhase(0);
-    }
-  };
+  }, [reducedMotion]);
 
   const registerPort = (key: string) => (el: HTMLSpanElement | null) => {
     portElementsRef.current[key] = el;
@@ -671,6 +590,7 @@ export function SpatialBridgeHero() {
   }, [scenario]);
 
   const toneColor = (tone: Tone) => getToneColor(tone, isDark);
+  const toneGlow = (tone: Tone) => getToneGlow(tone, isDark);
 
   // Static subtle mesh background curves (all source -> strategy & strategy -> target)
   const passiveCurves = useMemo(() => {
@@ -804,147 +724,11 @@ export function SpatialBridgeHero() {
   const primaryHex = toneColor(primaryTone);
 
   return (
-    <div className="workbench-shell relative overflow-hidden rounded-[28px] sm:rounded-[34px] p-4 sm:p-6">
-      {/* Top Scenario Choreography Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--hairline)] pb-3.5 sm:pb-4">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {SCENARIOS.map((item, idx) => {
-            const active = idx === scenarioIdx;
-            const itemHex = toneColor(item.legs[0]?.tone ?? "cobalt");
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => selectScenario(idx)}
-                className={`pressable relative overflow-hidden inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-[11.5px] sm:text-[12px] cursor-pointer ${
-                  active
-                    ? "border-[var(--hairline-strong)] bg-[var(--ink)] text-[var(--bg-canvas)] font-semibold"
-                    : "border-[var(--hairline)] bg-[var(--bg-canvas)] text-[var(--ink-secondary)] hover:text-[var(--ink)] font-medium"
-                }`}
-              >
-                <span
-                  className="h-1.5 w-1.5 shrink-0 rounded-full"
-                  style={{ backgroundColor: itemHex }}
-                />
-                <span>{isZh ? item.tabZh : item.tabEn}</span>
-                {active && !reducedMotion && (
-                  <span
-                    aria-hidden="true"
-                    className="pointer-events-none absolute bottom-0 left-0 h-[2px] opacity-80"
-                    style={{
-                      width: `${Math.round(phase * 100)}%`,
-                      backgroundColor: itemHex,
-                    }}
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
-
-        <div className="flex items-center gap-2">
-          <span className="hidden xl:inline rounded-full bg-[var(--bg-surface-muted)] px-2.5 py-1 font-code text-[11px] text-[var(--ink-secondary)]">
-            {scenario.protocolLabel}
-          </span>
-          <button
-            type="button"
-            onClick={() => setPaused((p) => !p)}
-            aria-label={
-              paused
-                ? isZh
-                  ? "继续演示"
-                  : "Resume animation"
-                : isZh
-                  ? "暂停演示"
-                  : "Pause animation"
-            }
-            className="pressable inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--hairline-strong)] bg-[var(--bg-canvas)] px-3 text-[11.5px] font-medium text-[var(--ink-secondary)] hover:text-[var(--ink)] cursor-pointer"
-          >
-            {paused ? (
-              <svg
-                width="11"
-                height="11"
-                viewBox="0 0 24 24"
-                fill="currentColor"
-                aria-hidden="true"
-              >
-                <polygon points="6 4 20 12 6 20 6 4" />
-              </svg>
-            ) : (
-              <svg
-                width="11"
-                height="11"
-                viewBox="0 0 24 24"
-                fill="currentColor"
-                aria-hidden="true"
-              >
-                <rect x="6" y="4" width="4" height="16" rx="1" />
-                <rect x="14" y="4" width="4" height="16" rx="1" />
-              </svg>
-            )}
-            <span>{paused ? (isZh ? "继续" : "Play") : isZh ? "演示中" : "Live"}</span>
-          </button>
-        </div>
-      </div>
-
-      {/* Live Payload Telemetry Strip */}
-      <div className="mt-4 flex flex-col gap-2.5 rounded-2xl border border-[var(--hairline)] bg-[var(--bg-canvas)]/90 px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between">
-        <div className="flex items-center gap-2.5 min-w-0">
-          {scenario.swatch ? (
-            <span
-              className="h-7 w-7 shrink-0 rounded-lg ring-1 ring-black/15"
-              style={{ backgroundColor: scenario.swatch }}
-              aria-hidden="true"
-            />
-          ) : (
-            <span
-              className="inline-flex h-7 shrink-0 items-center justify-center rounded-lg px-2 font-code text-[10.5px] font-bold"
-              style={{
-                backgroundColor: `${primaryHex}1c`,
-                color: primaryHex,
-              }}
-            >
-              {scenario.payloadKind === "code"
-                ? "⌘C"
-                : scenario.payloadKind === "url"
-                  ? "URL"
-                  : scenario.payloadKind === "video"
-                    ? "MOV"
-                    : "KEY"}
-            </span>
-          )}
-          <div className="min-w-0">
-            <div className="flex items-center gap-2 min-w-0">
-              <span className="font-code text-[12.5px] font-semibold text-[var(--ink)] truncate">
-                {scenario.payloadText}
-              </span>
-              <span className="hidden sm:inline shrink-0 text-[11px] text-[var(--ink-tertiary)]">
-                · {isZh ? scenario.payloadMetaZh : scenario.payloadMetaEn}
-              </span>
-            </div>
-            <div className="mt-0.5 text-[11.5px] text-[var(--ink-secondary)] truncate">
-              {isZh ? scenario.titleZh : scenario.titleEn}
-            </div>
-          </div>
-        </div>
-
-        <span
-          className="shrink-0 self-start sm:self-center inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-code text-[10.5px] font-semibold"
-          style={{
-            borderColor: `${primaryHex}40`,
-            backgroundColor: `${primaryHex}14`,
-            color: primaryHex,
-          }}
-        >
-          <span className="h-1.5 w-1.5 rounded-full" style={{ backgroundColor: primaryHex }} />
-          {scenario.cipherPreview}
-        </span>
-      </div>
-
-      {/* DESKTOP MAGPIE-STYLE 3-COLUMN ROUTING TOPOLOGY STAGE */}
+    <div className="relative">
+      {/* DESKTOP 3-COLUMN ROUTING TOPOLOGY STAGE (blended seamlessly into page background) */}
       <div
         ref={stageRef}
-        className="relative mt-5 hidden lg:grid grid-cols-[248px_1fr_256px] items-center gap-14 py-2 min-h-[344px]"
+        className="relative hidden lg:grid grid-cols-[268px_1fr_268px] items-center gap-10 xl:gap-14 py-2 min-h-[344px]"
       >
         {/* Dynamic Pixel-Exact SVG Routing Mesh + Glowing Packets */}
         {portMap.width > 0 && portMap.height > 0 && (
@@ -971,7 +755,7 @@ export function SpatialBridgeHero() {
                 key={c.key}
                 d={c.d}
                 fill="none"
-                stroke={isDark ? "rgba(242,244,248,0.08)" : "rgba(17,19,26,0.085)"}
+                stroke={isDark ? "rgba(255,255,255,0.09)" : "rgba(0,0,0,0.09)"}
                 strokeWidth="1.35"
               />
             ))}
@@ -983,7 +767,7 @@ export function SpatialBridgeHero() {
                   d={p.d}
                   fill="none"
                   stroke={p.color}
-                  strokeOpacity={isDark ? 0.22 : 0.16}
+                  strokeOpacity={isDark ? 0.2 : 0.14}
                   strokeWidth="6"
                   strokeLinecap="round"
                 />
@@ -1045,7 +829,7 @@ export function SpatialBridgeHero() {
                 )}
                 <circle
                   r="14"
-                  fill={isDark ? "#1a1114" : "#fff5f5"}
+                  fill={isDark ? "#140a0b" : "#fff5f5"}
                   stroke={toneColor("crimson")}
                   strokeWidth="2"
                 />
@@ -1062,7 +846,7 @@ export function SpatialBridgeHero() {
 
         {/* COLUMN 1: Source Devices */}
         <div className="relative z-10 flex flex-col gap-3.5">
-          <div className="px-1 font-code text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--ink-tertiary)]">
+          <div className="px-1 font-code text-[10.5px] font-medium uppercase tracking-[0.08em] text-[var(--ink-tertiary)]">
             {isZh ? "发起端 · ORIGIN" : "ORIGIN DEVICES"}
           </div>
           {SOURCE_NODES.map((node) => {
@@ -1072,10 +856,12 @@ export function SpatialBridgeHero() {
                 key={node.id}
                 className="relative rounded-2xl border px-3.5 py-3 transition-all duration-300"
                 style={{
-                  backgroundColor: isActive ? "var(--bg-surface)" : "var(--bg-canvas)",
+                  backgroundColor: "var(--bg-surface)",
                   borderColor: isActive ? primaryHex : "var(--hairline)",
-                  boxShadow: isActive ? `0 12px 30px -16px ${TONE_HEX[primaryTone].glow}` : "none",
-                  opacity: isActive ? 1 : 0.62,
+                  boxShadow: isActive
+                    ? `0 12px 30px -16px ${toneGlow(primaryTone)}`
+                    : "var(--shadow-card)",
+                  opacity: isActive ? 1 : 0.58,
                 }}
               >
                 <div className="flex items-center gap-2.5">
@@ -1090,12 +876,12 @@ export function SpatialBridgeHero() {
                   </span>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="text-[13px] font-bold text-[var(--ink)] truncate">
+                      <span className="text-[13px] font-semibold text-[var(--ink)] truncate">
                         {isZh ? node.nameZh : node.nameEn}
                       </span>
                       {isActive && (
                         <span
-                          className="shrink-0 rounded-full px-2 py-0.5 font-code text-[9.5px] font-bold"
+                          className="shrink-0 rounded-full px-2 py-0.5 font-code text-[9.5px] font-semibold"
                           style={{
                             backgroundColor: `${primaryHex}1c`,
                             color: primaryHex,
@@ -1116,7 +902,7 @@ export function SpatialBridgeHero() {
                   ref={registerPort(`src-${node.id}`)}
                   className="absolute -right-[5px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-full border-2 transition-colors duration-300"
                   style={{
-                    backgroundColor: isActive ? primaryHex : "var(--bg-surface)",
+                    backgroundColor: isActive ? primaryHex : "var(--bg-canvas)",
                     borderColor: isActive ? primaryHex : "var(--hairline-strong)",
                   }}
                 />
@@ -1126,15 +912,15 @@ export function SpatialBridgeHero() {
         </div>
 
         {/* COLUMN 2: Central ClipNest E2EE Strategy Router */}
-        <div className="relative z-10 mx-auto w-full max-w-[280px] rounded-[24px] border border-[var(--hairline-strong)] bg-[var(--bg-canvas)]/95 p-3.5 shadow-sm">
+        <div className="relative z-10 mx-auto w-full max-w-[280px] rounded-[20px] border border-[var(--hairline-strong)] bg-[var(--bg-surface)]/95 p-3.5 shadow-[var(--shadow-card)] backdrop-blur-sm">
           <div className="mb-3 flex items-center justify-between gap-2 px-1">
             <div className="flex items-center gap-2">
               <BrandMark size={20} variant="mark" />
-              <span className="text-[12px] font-bold tracking-[-0.01em] text-[var(--ink)]">
+              <span className="text-[12px] font-semibold tracking-[-0.01em] text-[var(--ink)]">
                 {isZh ? "剪存策略路由" : "ClipNest Router"}
               </span>
             </div>
-            <span className="rounded-full bg-[var(--bg-surface)] border border-[var(--hairline)] px-2 py-0.5 font-code text-[9.5px] font-semibold text-[var(--ink-secondary)]">
+            <span className="rounded-full bg-[var(--bg-surface-muted)] border border-[var(--hairline)] px-2 py-0.5 font-code text-[9.5px] font-medium text-[var(--ink-secondary)]">
               E2EE
             </span>
           </div>
@@ -1151,10 +937,14 @@ export function SpatialBridgeHero() {
                   key={st.id}
                   className="relative rounded-xl border px-3 py-2.5 transition-all duration-300"
                   style={{
-                    backgroundColor: isUsed ? "var(--bg-surface)" : "transparent",
+                    backgroundColor: isUsed
+                      ? isDark
+                        ? "var(--bg-surface-muted)"
+                        : "var(--bg-canvas)"
+                      : "transparent",
                     borderColor: isLit ? hex : isUsed ? `${hex}66` : "var(--hairline)",
-                    boxShadow: isLit ? `0 8px 22px -12px ${TONE_HEX[st.tone].glow}` : "none",
-                    opacity: isUsed ? 1 : 0.55,
+                    boxShadow: isLit ? `0 8px 22px -12px ${toneGlow(st.tone)}` : "none",
+                    opacity: isUsed ? 1 : 0.52,
                   }}
                 >
                   {/* Left-edge input port */}
@@ -1162,7 +952,7 @@ export function SpatialBridgeHero() {
                     ref={registerPort(`mid-${st.id}-in`)}
                     className="absolute -left-[5px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-full border-2 transition-colors duration-300"
                     style={{
-                      backgroundColor: isLit ? hex : "var(--bg-surface)",
+                      backgroundColor: isLit ? hex : "var(--bg-canvas)",
                       borderColor: isUsed ? hex : "var(--hairline-strong)",
                     }}
                   />
@@ -1178,12 +968,12 @@ export function SpatialBridgeHero() {
                     </span>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center justify-between gap-1">
-                        <span className="text-[12.5px] font-bold text-[var(--ink)] truncate">
+                        <span className="text-[12.5px] font-semibold text-[var(--ink)] truncate">
                           {isZh ? st.nameZh : st.nameEn}
                         </span>
                         {isUsed && leg && (
                           <span
-                            className="shrink-0 rounded-full px-1.5 py-0.5 font-code text-[9.5px] font-bold"
+                            className="shrink-0 rounded-full px-1.5 py-0.5 font-code text-[9.5px] font-semibold"
                             style={{
                               backgroundColor: `${hex}1c`,
                               color: hex,
@@ -1204,7 +994,7 @@ export function SpatialBridgeHero() {
                     ref={registerPort(`mid-${st.id}-out`)}
                     className="absolute -right-[5px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-full border-2 transition-colors duration-300"
                     style={{
-                      backgroundColor: isLit ? hex : "var(--bg-surface)",
+                      backgroundColor: isLit ? hex : "var(--bg-canvas)",
                       borderColor: isUsed ? hex : "var(--hairline-strong)",
                     }}
                   />
@@ -1218,7 +1008,7 @@ export function SpatialBridgeHero() {
             className="mt-3 flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 font-code text-[10px] transition-colors duration-300"
             style={{
               borderColor: shieldTripped ? `${toneColor("crimson")}66` : "var(--hairline)",
-              backgroundColor: shieldTripped ? `${toneColor("crimson")}14` : "var(--bg-surface)",
+              backgroundColor: shieldTripped ? `${toneColor("crimson")}14` : "var(--bg-canvas)",
               color: shieldTripped ? toneColor("crimson") : "var(--ink-secondary)",
             }}
           >
@@ -1231,13 +1021,13 @@ export function SpatialBridgeHero() {
                   ? "UUID 幂等去重 · 零明文中继"
                   : "UUID Dedup · Zero Plaintext"}
             </span>
-            <span className="font-bold">{shieldTripped ? "STOP" : "OK"}</span>
+            <span className="font-semibold">{shieldTripped ? "STOP" : "OK"}</span>
           </div>
         </div>
 
         {/* COLUMN 3: Destination Devices */}
         <div className="relative z-10 flex flex-col gap-3.5">
-          <div className="px-1 font-code text-[10.5px] font-semibold uppercase tracking-[0.08em] text-[var(--ink-tertiary)]">
+          <div className="px-1 font-code text-[10.5px] font-medium uppercase tracking-[0.08em] text-[var(--ink-tertiary)]">
             {isZh ? "接收端 · TARGETS" : "TARGET SURFACES"}
           </div>
           {TARGET_NODES.map((node) => {
@@ -1251,14 +1041,16 @@ export function SpatialBridgeHero() {
                 key={node.id}
                 className="relative rounded-2xl border px-3.5 py-3 transition-all duration-300"
                 style={{
-                  backgroundColor: isHit ? "var(--bg-surface)" : "var(--bg-canvas)",
+                  backgroundColor: "var(--bg-surface)",
                   borderColor: isHit
                     ? receiptHex
                     : isTargeted
                       ? `${receiptHex}55`
                       : "var(--hairline)",
                   boxShadow:
-                    isHit && receipt ? `0 12px 30px -16px ${TONE_HEX[receipt.tone].glow}` : "none",
+                    isHit && receipt
+                      ? `0 12px 30px -16px ${toneGlow(receipt.tone)}`
+                      : "var(--shadow-card)",
                   opacity: isTargeted ? 1 : 0.45,
                 }}
               >
@@ -1267,7 +1059,7 @@ export function SpatialBridgeHero() {
                   ref={registerPort(`dst-${node.id}`)}
                   className="absolute -left-[5px] top-1/2 h-2.5 w-2.5 -translate-y-1/2 rounded-full border-2 transition-colors duration-300"
                   style={{
-                    backgroundColor: isHit ? receiptHex : "var(--bg-surface)",
+                    backgroundColor: isHit ? receiptHex : "var(--bg-canvas)",
                     borderColor: isTargeted ? receiptHex : "var(--hairline-strong)",
                   }}
                 />
@@ -1285,12 +1077,12 @@ export function SpatialBridgeHero() {
 
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="text-[13px] font-bold text-[var(--ink)] truncate">
+                      <span className="text-[13px] font-semibold text-[var(--ink)] truncate">
                         {isZh ? node.nameZh : node.nameEn}
                       </span>
                       {receipt && (
                         <span
-                          className="shrink-0 rounded-full px-2 py-0.5 font-code text-[9.5px] font-bold transition-opacity duration-200"
+                          className="shrink-0 rounded-full px-2 py-0.5 font-code text-[9.5px] font-semibold transition-opacity duration-200"
                           style={{
                             backgroundColor: `${receiptHex}1c`,
                             color: receiptHex,
@@ -1319,24 +1111,24 @@ export function SpatialBridgeHero() {
       </div>
 
       {/* MOBILE / TABLET VERTICAL ANIMATED ROUTING PIPELINE (< lg) */}
-      <div className="mt-4 flex flex-col gap-3 lg:hidden">
+      <div className="flex flex-col gap-3 lg:hidden">
         {/* Origin */}
         {(() => {
           const srcNode = SOURCE_NODES.find((n) => n.id === scenario.origin) ?? SOURCE_NODES[0];
           return (
             <div
-              className="rounded-2xl border bg-[var(--bg-canvas)] p-3.5"
+              className="rounded-2xl border bg-[var(--bg-surface)] p-3.5 shadow-[var(--shadow-card)]"
               style={{ borderColor: primaryHex }}
             >
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <DeviceGlyph kind={srcNode.icon} active />
-                  <span className="text-[13px] font-bold text-[var(--ink)]">
+                  <span className="text-[13px] font-semibold text-[var(--ink)]">
                     {isZh ? srcNode.nameZh : srcNode.nameEn}
                   </span>
                 </div>
                 <span
-                  className="rounded-full px-2 py-0.5 font-code text-[10px] font-bold"
+                  className="rounded-full px-2 py-0.5 font-code text-[10px] font-semibold"
                   style={{ backgroundColor: `${primaryHex}1c`, color: primaryHex }}
                 >
                   {isZh ? scenario.originActionZh : scenario.originActionEn}
@@ -1365,17 +1157,17 @@ export function SpatialBridgeHero() {
         </div>
 
         {/* Active Strategy Pill(s) */}
-        <div className="rounded-2xl border border-[var(--hairline-strong)] bg-[var(--bg-canvas)] p-3">
+        <div className="rounded-2xl border border-[var(--hairline-strong)] bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
               <BrandMark size={18} variant="mark" />
-              <span className="text-[12px] font-bold text-[var(--ink)]">
+              <span className="text-[12px] font-semibold text-[var(--ink)]">
                 {isZh ? "剪存策略路由" : "ClipNest Router"}
               </span>
             </div>
             {scenario.blocked ? (
               <span
-                className="rounded-full px-2.5 py-0.5 font-code text-[10.5px] font-bold"
+                className="rounded-full px-2.5 py-0.5 font-code text-[10.5px] font-semibold"
                 style={{
                   backgroundColor: `${toneColor("crimson")}18`,
                   color: toneColor("crimson"),
@@ -1430,16 +1222,16 @@ export function SpatialBridgeHero() {
                 return (
                   <div
                     key={node.id}
-                    className="rounded-2xl border bg-[var(--bg-canvas)] p-3"
+                    className="rounded-2xl border bg-[var(--bg-surface)] p-3 shadow-[var(--shadow-card)]"
                     style={{ borderColor: arrived ? hex : "var(--hairline)" }}
                   >
                     <div className="flex items-center justify-between gap-1.5">
-                      <span className="text-[12.5px] font-bold text-[var(--ink)]">
+                      <span className="text-[12.5px] font-semibold text-[var(--ink)]">
                         {isZh ? node.nameZh : node.nameEn}
                       </span>
                       {receipt && (
                         <span
-                          className="rounded-full px-2 py-0.5 font-code text-[10px] font-bold"
+                          className="rounded-full px-2 py-0.5 font-code text-[10px] font-semibold"
                           style={{ backgroundColor: `${hex}1a`, color: hex }}
                         >
                           ✓ {receipt.ms}
@@ -1457,21 +1249,6 @@ export function SpatialBridgeHero() {
             </div>
           </>
         )}
-      </div>
-
-      {/* Bottom Narrative Explanation Footer */}
-      <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-[var(--hairline)] pt-3 text-[12px] text-[var(--ink-secondary)]">
-        <span className="flex items-center gap-2 min-w-0">
-          <span className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: primaryHex }} />
-          <span className="font-semibold text-[var(--ink)] shrink-0">
-            {isZh ? scenario.badgeZh : scenario.badgeEn}
-          </span>
-          <span className="hidden sm:inline text-[var(--ink-tertiary)]">·</span>
-          <span className="truncate">{isZh ? scenario.descZh : scenario.descEn}</span>
-        </span>
-        <span className="shrink-0 font-code text-[11px] text-[var(--ink-tertiary)]">
-          {scenarioIdx + 1} / {SCENARIOS.length}
-        </span>
       </div>
     </div>
   );

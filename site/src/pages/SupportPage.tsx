@@ -256,7 +256,7 @@ export function SupportPage() {
             <div className="mt-5 flex flex-wrap gap-2.5">
               <a
                 href={`mailto:${SITE_CONFIG.supportEmail}?subject=ClipNest%20Support`}
-                className="pressable inline-flex h-10 items-center rounded-full bg-[var(--action)] px-4 text-[13px] font-semibold text-white hover:bg-[var(--action-hover)] no-underline"
+                className="pressable inline-flex h-10 items-center rounded-full bg-[var(--ink)] px-4 text-[13px] font-semibold text-[var(--bg-canvas)] hover:opacity-90 no-underline"
               >
                 {SITE_CONFIG.supportEmail}
               </a>

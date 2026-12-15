@@ -148,10 +148,10 @@ export function HomePage() {
       <section className="desk-grid relative overflow-hidden pt-10 pb-14 sm:pt-16 sm:pb-20">
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[560px] opacity-80 dark:opacity-50"
+          className="pointer-events-none absolute inset-x-0 top-0 -z-10 h-[560px] opacity-65 dark:opacity-40"
           style={{
             background:
-              "radial-gradient(60% 52% at 50% 0%, rgba(24, 90, 219, 0.14) 0%, rgba(14, 159, 110, 0.06) 48%, transparent 100%)",
+              "radial-gradient(58% 48% at 50% 0%, rgba(0, 114, 245, 0.1) 0%, rgba(80, 227, 194, 0.05) 45%, transparent 100%)",
           }}
         />
 
@@ -167,18 +167,20 @@ export function HomePage() {
               </span>
             </div>
 
-            <h1 className="hero-lead mt-5 text-[34px] font-bold leading-[1.09] tracking-[-0.035em] text-[var(--ink)] sm:mt-6 sm:text-[50px] lg:text-[60px] lg:leading-[1.05]">
+            <h1 className="hero-lead mt-5 text-[34px] font-semibold leading-[1.08] tracking-[-0.04em] text-[var(--ink)] sm:mt-6 sm:text-[50px] lg:text-[60px] lg:leading-[1.04]">
               {isZh ? (
                 <>
                   把 Mac 与 iPhone 的剪贴板，
                   <br />
-                  <span className="text-[var(--action)]">缝成同一块无缝玻璃。</span>
+                  <span className="text-[var(--ink-secondary)]">缝成同一块无缝玻璃。</span>
                 </>
               ) : (
                 <>
                   Your Mac &amp; iPhone clipboard,
                   <br />
-                  <span className="text-[var(--action)]">fused into one instant surface.</span>
+                  <span className="text-[var(--ink-secondary)]">
+                    fused into one instant surface.
+                  </span>
                 </>
               )}
             </h1>
@@ -449,19 +451,20 @@ export function HomePage() {
               </div>
             </article>
 
-            {/* Bento E (Full 12 cols): Machined Dark Strip — Rich Media + Self-Hostable Relay */}
-            <article className="lg:col-span-12 rounded-[28px] border border-white/10 bg-[#10141f] p-6 sm:p-9 text-[#f2f4f8] shadow-[0_28px_70px_-28px_rgba(11,13,18,0.65)]">
+            {/* Bento E (Full 12 cols): Vercel Polarity-Flipped Obsidian Dark Band — Rich Media + Self-Hostable Relay */}
+            <article className="lg:col-span-12 rounded-[28px] border border-black/10 dark:border-white/12 bg-[#0a0a0a] p-6 sm:p-9 text-[#ededed] shadow-[0_24px_60px_-28px_rgba(0,0,0,0.55)]">
               <div className="grid gap-8 lg:grid-cols-[1.15fr_0.85fr] lg:items-center">
                 <div>
-                  <div className="inline-flex items-center gap-2 rounded-full bg-white/10 px-3 py-1 font-code text-[11px] font-semibold text-[#64b5ff]">
+                  <div className="inline-flex items-center gap-2 rounded-full border border-white/10 bg-white/[0.06] px-3 py-1 font-code text-[11px] font-medium text-[#a1a1a1]">
+                    <span className="h-1.5 w-1.5 rounded-full bg-[#52aeff]" />
                     <span>CLOUDFLARE WORKERS + DURABLE OBJECTS</span>
                   </div>
-                  <h3 className="mt-4 text-[24px] sm:text-[32px] font-bold tracking-[-0.025em] text-white">
+                  <h3 className="mt-4 text-[24px] sm:text-[32px] font-semibold tracking-[-0.035em] text-[#ededed]">
                     {isZh
                       ? "图文视频全类型秒传，中继开源可 1 分钟自托管。"
                       : "Full media support. Self-host your own relay in 60 seconds."}
                   </h3>
-                  <p className="mt-3 text-[14.5px] sm:text-[15.5px] leading-[1.7] text-[#a2aec4]">
+                  <p className="mt-3 text-[14.5px] sm:text-[15.5px] leading-[1.7] text-[#a1a1a1]">
                     {isZh
                       ? "不仅支持文本、链接与色值，更原生支持 25 MB 原图与 50 MB 视频（MP4 / MOV / M4V）端到端分片加密传输。整个中继代码位于仓库 Relay/ 目录，使用 SQLite Durable Object 暂存密文块并在 1 小时后自动销毁——随时可部署到你自己的 Cloudflare 账号。"
                       : "Beyond text, URLs, and color swatches, ClipNest encrypts and streams up to 25 MB images and 50 MB videos (MP4/MOV/M4V) in chunks. The complete Cloudflare Workers + SQLite Durable Objects relay lives in Relay/ and auto-expires blobs after 1 hour."}
@@ -470,13 +473,13 @@ export function HomePage() {
                   <div className="mt-6 flex flex-wrap gap-2.5">
                     <a
                       href="/privacy/"
-                      className="pressable inline-flex h-10 items-center rounded-full bg-[#4da3ff] hover:bg-[#6eb6ff] px-5 text-[13.5px] font-semibold text-[#08101f] no-underline"
+                      className="pressable inline-flex h-10 items-center rounded-full bg-[#ededed] hover:bg-white px-5 text-[13.5px] font-medium text-[#0a0a0a] no-underline"
                     >
                       {isZh ? "阅读完整隐私与加密白皮书" : "Read Privacy & Security Details"}
                     </a>
                     <a
                       href="/terms/"
-                      className="pressable inline-flex h-10 items-center rounded-full border border-white/18 hover:border-white/35 px-5 text-[13.5px] font-medium text-white no-underline"
+                      className="pressable inline-flex h-10 items-center rounded-full border border-white/15 hover:border-white/30 px-5 text-[13.5px] font-medium text-[#ededed] no-underline"
                     >
                       {isZh ? "使用条款" : "Terms of Use"}
                     </a>
@@ -500,22 +503,22 @@ export function HomePage() {
                     ].map((spec) => (
                       <div
                         key={spec.k}
-                        className="rounded-2xl border border-white/10 bg-white/[0.04] p-3.5"
+                        className="rounded-2xl border border-white/10 bg-[#111111] p-3.5"
                       >
-                        <div className="text-[11.5px] text-[#8d9ab5]">{spec.k}</div>
-                        <div className="mt-1 font-code text-[15px] font-bold text-white">
+                        <div className="text-[11.5px] text-[#888888]">{spec.k}</div>
+                        <div className="mt-1 font-code text-[15px] font-semibold text-[#ededed]">
                           {spec.v}
                         </div>
                       </div>
                     ))}
                   </div>
 
-                  <div className="rounded-2xl border border-white/12 bg-black/45 p-4">
-                    <div className="flex items-center justify-between text-[11px] text-[#8d9ab5]">
+                  <div className="rounded-2xl border border-white/10 bg-[#000000] p-4">
+                    <div className="flex items-center justify-between text-[11px] text-[#888888]">
                       <span className="font-code">Relay/ · Self-Host</span>
-                      <span className="font-code text-[#34d399]">Zero Plaintext</span>
+                      <span className="font-code text-[#50e3c2]">Zero Plaintext</span>
                     </div>
-                    <pre className="mt-2 mb-0 overflow-x-auto font-code text-[12px] leading-[1.6] text-[#d6e4ff]">
+                    <pre className="mt-2 mb-0 overflow-x-auto font-code text-[12px] leading-[1.6] text-[#ededed]">
                       {`cd Relay && cf deploy
 # -> wss://clipnest-relay.<you>.workers.dev`}
                     </pre>
@@ -550,7 +553,7 @@ export function HomePage() {
                 href={SITE_CONFIG.appStoreReady ? SITE_CONFIG.appStoreUrl : SITE_CONFIG.githubUrl}
                 target="_blank"
                 rel="noreferrer"
-                className="pressable inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center rounded-full bg-[var(--action)] hover:bg-[var(--action-hover)] px-7 text-[14.5px] font-semibold text-white no-underline"
+                className="pressable inline-flex min-h-[48px] w-full sm:w-auto items-center justify-center rounded-full bg-[var(--ink)] hover:opacity-90 px-7 text-[14.5px] font-semibold text-[var(--bg-canvas)] no-underline"
               >
                 {SITE_CONFIG.appStoreReady
                   ? isZh
