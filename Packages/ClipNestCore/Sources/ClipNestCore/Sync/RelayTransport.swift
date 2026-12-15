@@ -5,14 +5,36 @@ import Foundation
 public actor RelayTransport: SyncTransport {
     public nonisolated let channel: SyncChannelKind = .relay
 
+    public static let pingFrameText = #"{"type":"ping"}"#
+
+    public enum IncomingFrame: Equatable, Sendable {
+        case envelope(SyncEnvelope)
+        case pong
+        case ignored
+    }
+
+    private struct ControlFrame: Decodable {
+        let type: String
+    }
+
     private let baseURL: URL
     private let roomID: String
     private let deviceID: String
     private let session: URLSession
+    private let pingInterval: Duration
+    private let initialReconnectDelay: Duration
+    private let maxReconnectDelay: Duration
 
     private var webSocketTask: URLSessionWebSocketTask?
-    private var receiveTask: Task<Void, Never>?
+    private var connectionTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var isRunning = false
     private var connected = false
+    private var reconnectAttempt = 0
+    private var totalReconnects = 0
+    private var receivedPongCount = 0
+    private var lastPongDate: Date?
+
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
 
@@ -20,12 +42,33 @@ public actor RelayTransport: SyncTransport {
         baseURL: URL,
         roomID: String,
         deviceID: String,
-        session: URLSession = .shared
+        session: URLSession = .shared,
+        pingInterval: Duration = .seconds(25),
+        initialReconnectDelay: Duration = .seconds(1),
+        maxReconnectDelay: Duration = .seconds(30)
     ) {
         self.baseURL = baseURL
         self.roomID = roomID
         self.deviceID = deviceID
         self.session = session
+        self.pingInterval = pingInterval
+        self.initialReconnectDelay = initialReconnectDelay
+        self.maxReconnectDelay = maxReconnectDelay
+    }
+
+    /// Number of keepalive `{"type":"pong"}` frames received since `start()`.
+    public var pongCount: Int {
+        receivedPongCount
+    }
+
+    /// Timestamp of the most recent keepalive pong frame, if any.
+    public var lastPongAt: Date? {
+        lastPongDate
+    }
+
+    /// Number of reconnect attempts initiated after unexpected disconnects.
+    public var reconnectCount: Int {
+        totalReconnects
     }
 
     public func isAvailable() async -> Bool {
@@ -33,35 +76,42 @@ public actor RelayTransport: SyncTransport {
     }
 
     public func start() async throws {
+        let wsURL = try Self.makeWebSocketURL(baseURL: baseURL, roomID: roomID, deviceID: deviceID)
         ensureStream()
-        guard var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false) else {
-            throw SyncTransportError.invalidEndpoint
-        }
-        components.path = "/ws"
-        components.queryItems = [
-            URLQueryItem(name: "room", value: roomID),
-            URLQueryItem(name: "device", value: deviceID),
-        ]
-        guard let wsURL = components.url else {
-            throw SyncTransportError.invalidEndpoint
+        if isRunning {
+            return
         }
 
-        let task = session.webSocketTask(with: wsURL)
-        task.resume()
-        webSocketTask = task
+        isRunning = true
+        reconnectAttempt = 0
+        totalReconnects = 0
+        receivedPongCount = 0
+        lastPongDate = nil
+
+        let initialTask = session.webSocketTask(with: wsURL)
+        initialTask.resume()
+        webSocketTask = initialTask
         connected = true
 
-        receiveTask = Task { [weak self] in
-            await self?.receiveLoop(task: task)
+        connectionTask = Task { [weak self] in
+            await self?.runConnectionSupervisor(wsURL: wsURL, initialTask: initialTask)
         }
     }
 
     public func stop() async {
+        isRunning = false
         connected = false
-        receiveTask?.cancel()
-        receiveTask = nil
+        reconnectAttempt = 0
+
+        pingTask?.cancel()
+        pingTask = nil
+
+        connectionTask?.cancel()
+        connectionTask = nil
+
         webSocketTask?.cancel(with: .goingAway, reason: nil)
         webSocketTask = nil
+
         continuation?.finish()
         continuation = nil
         stream = nil
@@ -74,12 +124,104 @@ public actor RelayTransport: SyncTransport {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(envelope)
-        try await task.send(.data(data))
+        do {
+            try await task.send(.data(data))
+            reconnectAttempt = 0
+        } catch {
+            if webSocketTask === task {
+                connected = false
+            }
+            task.cancel(with: .abnormalClosure, reason: nil)
+            throw error
+        }
     }
 
     public func incomingStream() async -> AsyncStream<SyncEnvelope> {
         ensureStream()
         return stream!
+    }
+
+    public static func makeWebSocketURL(baseURL: URL, roomID: String, deviceID: String) throws -> URL {
+        let trimmedRoom = roomID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDevice = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRoom.isEmpty,
+              !trimmedDevice.isEmpty,
+              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
+              let host = components.host,
+              !host.isEmpty else {
+            throw SyncTransportError.invalidEndpoint
+        }
+
+        switch components.scheme?.lowercased() {
+        case "ws", "wss":
+            break
+        case "http":
+            components.scheme = "ws"
+        case "https":
+            components.scheme = "wss"
+        default:
+            throw SyncTransportError.invalidEndpoint
+        }
+
+        components.path = "/ws"
+        components.queryItems = [
+            URLQueryItem(name: "room", value: trimmedRoom),
+            URLQueryItem(name: "device", value: trimmedDevice),
+        ]
+        guard let wsURL = components.url else {
+            throw SyncTransportError.invalidEndpoint
+        }
+        return wsURL
+    }
+
+    public static func reconnectDelay(
+        attempt: Int,
+        initial: Duration = .seconds(1),
+        max maxDelay: Duration = .seconds(30)
+    ) -> Duration {
+        let clampedAttempt = Swift.max(0, Swift.min(attempt, 16))
+        let multiplier = Double(1 << clampedAttempt)
+        let initialSeconds = Swift.max(0.0, durationToSeconds(initial))
+        let maxSeconds = Swift.max(initialSeconds, durationToSeconds(maxDelay))
+        let delaySeconds = Swift.min(initialSeconds * multiplier, maxSeconds)
+        return .seconds(delaySeconds)
+    }
+
+    public static func parseIncomingMessage(_ message: URLSessionWebSocketTask.Message) -> IncomingFrame {
+        switch message {
+        case .data(let data):
+            return parseIncomingData(data)
+        case .string(let text):
+            return parseIncomingText(text)
+        @unknown default:
+            return .ignored
+        }
+    }
+
+    public static func parseIncomingText(_ text: String) -> IncomingFrame {
+        guard let data = text.data(using: .utf8) else {
+            return .ignored
+        }
+        return parseIncomingData(data)
+    }
+
+    public static func parseIncomingData(_ data: Data) -> IncomingFrame {
+        if let control = try? JSONDecoder().decode(ControlFrame.self, from: data),
+           control.type == "pong" {
+            return .pong
+        }
+
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        if let envelope = try? decoder.decode(SyncEnvelope.self, from: data) {
+            return .envelope(envelope)
+        }
+        return .ignored
+    }
+
+    private static func durationToSeconds(_ duration: Duration) -> Double {
+        let components = duration.components
+        return Double(components.seconds) + (Double(components.attoseconds) / 1_000_000_000_000_000_000.0)
     }
 
     private func ensureStream() {
@@ -90,27 +232,98 @@ public actor RelayTransport: SyncTransport {
         }
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask) async {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
+    private func runConnectionSupervisor(wsURL: URL, initialTask: URLSessionWebSocketTask) async {
+        var currentTask = initialTask
 
+        while isRunning && !Task.isCancelled {
+            pingTask?.cancel()
+            let interval = pingInterval
+            if interval > .zero {
+                let activeTask = currentTask
+                pingTask = Task {
+                    await Self.runPingLoop(for: activeTask, interval: interval)
+                }
+            } else {
+                pingTask = nil
+            }
+
+            await receiveLoop(task: currentTask)
+
+            pingTask?.cancel()
+            pingTask = nil
+
+            if webSocketTask === currentTask {
+                connected = false
+                webSocketTask = nil
+            }
+            currentTask.cancel(with: .abnormalClosure, reason: nil)
+
+            guard isRunning && !Task.isCancelled else {
+                break
+            }
+
+            let delay = Self.reconnectDelay(
+                attempt: reconnectAttempt,
+                initial: initialReconnectDelay,
+                max: maxReconnectDelay
+            )
+            reconnectAttempt += 1
+
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                break
+            }
+
+            guard isRunning && !Task.isCancelled else {
+                break
+            }
+
+            totalReconnects += 1
+            let nextTask = session.webSocketTask(with: wsURL)
+            nextTask.resume()
+            webSocketTask = nextTask
+            connected = true
+            currentTask = nextTask
+        }
+    }
+
+    private static func runPingLoop(for task: URLSessionWebSocketTask, interval: Duration) async {
         while !Task.isCancelled {
             do {
+                try await Task.sleep(for: interval)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            do {
+                try await task.send(.string(RelayTransport.pingFrameText))
+            } catch {
+                task.cancel(with: .abnormalClosure, reason: nil)
+                return
+            }
+        }
+    }
+
+    private func receiveLoop(task: URLSessionWebSocketTask) async {
+        while isRunning && !Task.isCancelled {
+            do {
                 let message = try await task.receive()
-                let data: Data?
-                switch message {
-                case .data(let d):
-                    data = d
-                case .string(let s):
-                    data = s.data(using: .utf8)
-                @unknown default:
-                    data = nil
-                }
-                if let data, let envelope = try? decoder.decode(SyncEnvelope.self, from: data) {
+                switch Self.parseIncomingMessage(message) {
+                case .envelope(let envelope):
+                    reconnectAttempt = 0
                     continuation?.yield(envelope)
+                case .pong:
+                    reconnectAttempt = 0
+                    receivedPongCount += 1
+                    lastPongDate = Date()
+                case .ignored:
+                    break
                 }
             } catch {
-                connected = false
+                if webSocketTask === task {
+                    connected = false
+                }
                 break
             }
         }
