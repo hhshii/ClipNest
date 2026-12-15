@@ -3,7 +3,26 @@ import Foundation
 public struct SyncDeliveryReport: Equatable, Sendable {
     public let item: ClipItem
     public let realtimeChannelUsed: SyncChannelKind?
+    public let realtimeChannelsUsed: Set<SyncChannelKind>
     public let archivedToCloudKit: Bool
+
+    public init(
+        item: ClipItem,
+        realtimeChannelUsed: SyncChannelKind?,
+        realtimeChannelsUsed: Set<SyncChannelKind>? = nil,
+        archivedToCloudKit: Bool
+    ) {
+        self.item = item
+        self.realtimeChannelUsed = realtimeChannelUsed
+        if let realtimeChannelsUsed {
+            self.realtimeChannelsUsed = realtimeChannelsUsed
+        } else if let realtimeChannelUsed {
+            self.realtimeChannelsUsed = [realtimeChannelUsed]
+        } else {
+            self.realtimeChannelsUsed = []
+        }
+        self.archivedToCloudKit = archivedToCloudKit
+    }
 }
 
 /// Orchestrates local persistence, E2EE encryption, multi-transport routing,
@@ -92,27 +111,33 @@ public actor SyncCoordinator {
         }
 
         let envelope = try crypto.seal(item: item, senderDeviceID: deviceID)
-        var realtimeUsed: SyncChannelKind?
+        var channelsUsed: Set<SyncChannelKind> = []
 
-        // 1. Prefer LAN direct (10-50ms) when peer is reachable on the same Wi-Fi.
+        // 1. Send over LAN direct (10-50ms) to all reachable peers on the same Wi-Fi.
         if let lan = lanTransport, await lan.isAvailable() {
             do {
                 try await lan.send(envelope)
-                realtimeUsed = .lan
+                channelsUsed.insert(.lan)
             } catch {
-                realtimeUsed = nil
+                // Continue to relay below.
             }
         }
 
-        // 2. Fallback to E2EE Relay (100-300ms) if LAN was unavailable or failed.
-        if realtimeUsed == nil, let relay = relayTransport, await relay.isAvailable() {
+        // 2. Also fan out over E2EE Relay (100-300ms) when available so remote devices
+        //    on other networks (e.g., 2 Macs on LAN + 1 iPhone on 5G) still get instant push.
+        //    Peers that already received the LAN copy deduplicate cleanly by ClipItem UUID.
+        if let relay = relayTransport, await relay.isAvailable() {
             do {
                 try await relay.send(envelope)
-                realtimeUsed = .relay
+                channelsUsed.insert(.relay)
             } catch {
-                realtimeUsed = nil
+                // Non-fatal if LAN succeeded or offline.
             }
         }
+
+        let primaryRealtime: SyncChannelKind? = channelsUsed.contains(.lan)
+            ? .lan
+            : (channelsUsed.contains(.relay) ? .relay : nil)
 
         // 3. Archive to CloudKit for long-term history & zero-config fallback.
         var archived = false
@@ -127,7 +152,8 @@ public actor SyncCoordinator {
 
         return SyncDeliveryReport(
             item: item,
-            realtimeChannelUsed: realtimeUsed,
+            realtimeChannelUsed: primaryRealtime,
+            realtimeChannelsUsed: channelsUsed,
             archivedToCloudKit: archived
         )
     }

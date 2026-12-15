@@ -76,8 +76,8 @@ struct ClipNestCoreTests {
         }
     }
 
-    @Test("SyncCoordinator prefers LAN over Relay and archives to CloudKit")
-    func coordinatorPrefersLAN() async throws {
+    @Test("SyncCoordinator fans out across LAN and Relay for mixed multi-device networks and archives to CloudKit")
+    func coordinatorFansOutAcrossLANAndRelay() async throws {
         let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
         let store = InMemoryClipStore()
         let lan = MockTransport(channel: .lan, available: true)
@@ -96,10 +96,11 @@ struct ClipNestCoreTests {
 
         let report = try await coordinator.captureLocalText("https://example.com?utm_source=test&id=42")
         #expect(report.realtimeChannelUsed == .lan)
+        #expect(report.realtimeChannelsUsed == [.lan, .relay])
         #expect(report.archivedToCloudKit == true)
         #expect(report.item.kind == .url)
         #expect(await lan.sentEnvelopes.count == 1)
-        #expect(await relay.sentEnvelopes.count == 0)
+        #expect(await relay.sentEnvelopes.count == 1)
         #expect(await cloud.sentEnvelopes.count == 1)
     }
 
