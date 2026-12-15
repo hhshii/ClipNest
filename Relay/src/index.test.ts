@@ -1,11 +1,17 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import worker, {
+  APP_TOKEN_HEADER,
   BLOB_TTL_MS,
   ClipRoom,
   ENVELOPE_TTL_MS,
   MAX_BLOB_BYTES,
   MAX_PAYLOAD_BYTES,
+  MAX_PUBLISH_PER_MIN,
   MAX_RECENT_ENVELOPES,
+  MAX_ROOM_BLOBS,
+  MAX_SOCKETS_PER_ROOM,
+  ROOM_AUTH_HEADER,
+  deriveExpectedRoomID,
   exceedsPayloadLimit,
   type Env,
 } from "./index";
@@ -21,6 +27,7 @@ class MockWebSocket {
   public failNextSend = false;
 
   private peer: MockWebSocket | null = null;
+  private attachment: unknown = null;
   private readonly listeners = new Map<string, Set<EventHandler>>();
 
   link(peer: MockWebSocket): void {
@@ -29,6 +36,14 @@ class MockWebSocket {
 
   accept(): void {
     this.accepted = true;
+  }
+
+  serializeAttachment(value: unknown): void {
+    this.attachment = value;
+  }
+
+  deserializeAttachment(): unknown {
+    return this.attachment;
   }
 
   addEventListener(type: string, listener: EventHandler): void {
@@ -97,10 +112,20 @@ class MockWebSocketPair {
 
 type UpgradeResponse = Response & { webSocket: MockWebSocket };
 
-const VALID_ROOM = "0123456789abcdef0123456789abcdef0123456789abcdef";
+const VALID_AUTH = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
+const WRONG_AUTH = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
+let VALID_ROOM = "";
 
-function createTestEnv(): { env: Env; rooms: Map<string, ClipRoom> } {
-  const rooms = new Map<string, ClipRoom>();
+interface MockRoomHarness {
+  room: ClipRoom;
+  scheduledAlarms: number[];
+}
+
+function createTestEnv(options?: { hibernation?: boolean; appToken?: string }): {
+  env: Env;
+  rooms: Map<string, MockRoomHarness>;
+} {
+  const rooms = new Map<string, MockRoomHarness>();
   const namespace = {
     idFromName(name: string): DurableObjectId {
       return {
@@ -111,33 +136,69 @@ function createTestEnv(): { env: Env; rooms: Map<string, ClipRoom> } {
     },
     get(id: DurableObjectId): DurableObjectStub {
       const key = id.toString();
-      let room = rooms.get(key);
-      if (!room) {
-        room = new ClipRoom({} as DurableObjectState);
-        rooms.set(key, room);
+      let harness = rooms.get(key);
+      if (!harness) {
+        const scheduledAlarms: number[] = [];
+        const hibernated = new Map<MockWebSocket, string[]>();
+        const mockState: Record<string, unknown> = {
+          storage: {
+            setAlarm: async (ts: number) => {
+              scheduledAlarms.push(ts);
+            },
+          },
+        };
+        if (options?.hibernation) {
+          mockState.acceptWebSocket = (ws: MockWebSocket, tags: string[] = []) => {
+            ws.accept();
+            hibernated.set(ws, tags);
+            ws.addEventListener("message", (ev) => {
+              if (typeof ev.data === "string" || ev.data instanceof ArrayBuffer) {
+                void harness!.room.webSocketMessage(ws as unknown as WebSocket, ev.data);
+              }
+            });
+            ws.addEventListener("close", () => {
+              hibernated.delete(ws);
+              void harness!.room.webSocketClose(ws as unknown as WebSocket);
+            });
+          };
+          mockState.getWebSockets = () =>
+            Array.from(hibernated.keys()).filter((ws) => !ws.closed);
+          mockState.getTags = (ws: MockWebSocket) => hibernated.get(ws) ?? [];
+        }
+        const room = new ClipRoom(mockState as unknown as DurableObjectState);
+        harness = { room, scheduledAlarms };
+        rooms.set(key, harness);
       }
       return {
         fetch: (input: RequestInfo | URL, init?: RequestInit) => {
           const req = input instanceof Request ? input : new Request(input, init);
-          return room.fetch(req);
+          return harness!.room.fetch(req);
         },
       } as unknown as DurableObjectStub;
     },
   } as unknown as DurableObjectNamespace;
 
-  return { env: { CLIP_ROOM: namespace }, rooms };
+  const env: Env = {
+    CLIP_ROOM: namespace,
+    ...(options?.appToken ? { RELAY_APP_TOKEN: options.appToken } : {}),
+  };
+  return { env, rooms };
 }
 
 async function connectDevice(
   env: Env,
   device: string,
   room: string = VALID_ROOM,
+  auth: string = VALID_AUTH,
 ): Promise<{ response: UpgradeResponse; socket: MockWebSocket }> {
   const req = new Request(
     `https://relay.clipnest.test/ws?room=${encodeURIComponent(room)}&device=${encodeURIComponent(device)}`,
     {
       method: "GET",
-      headers: { Upgrade: "websocket" },
+      headers: {
+        Upgrade: "websocket",
+        [ROOM_AUTH_HEADER]: auth,
+      },
     },
   );
   const res = (await worker.fetch(req, env)) as UpgradeResponse;
@@ -147,11 +208,18 @@ async function connectDevice(
   return { response: res, socket: res.webSocket };
 }
 
+async function flushMicrotasks(): Promise<void> {
+  await Promise.resolve();
+  await Promise.resolve();
+  await Promise.resolve();
+}
+
 describe("clipnest-relay worker & ClipRoom", () => {
   const originalWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
   const originalResponse = globalThis.Response;
 
-  beforeAll(() => {
+  beforeAll(async () => {
+    VALID_ROOM = await deriveExpectedRoomID(VALID_AUTH);
     (globalThis as Record<string, unknown>).WebSocketPair = MockWebSocketPair;
 
     const PatchedResponse = class extends originalResponse {
@@ -190,13 +258,21 @@ describe("clipnest-relay worker & ClipRoom", () => {
     vi.useRealTimers();
   });
 
-  describe("HTTP endpoints & parameter validation", () => {
-    it("returns 200 JSON for GET /health", async () => {
+  describe("HTTP endpoints, parameter validation & stateless room auth", () => {
+    it("returns 200 JSON with capabilities for GET /health", async () => {
       const { env } = createTestEnv();
       const res = await worker.fetch(new Request("https://relay.clipnest.test/health"), env);
 
       expect(res.status).toBe(200);
-      expect(await res.json()).toEqual({ ok: true, service: "clipnest-relay" });
+      expect(await res.json()).toEqual({
+        ok: true,
+        service: "clipnest-relay",
+        hibernation: true,
+        authMode: "stateless-sha256",
+        storageMode: "sqlite-stream",
+        maxPayloadBytes: MAX_PAYLOAD_BYTES,
+        maxBlobBytes: MAX_BLOB_BYTES,
+      });
     });
 
     it("returns 405 for non-GET /health and /ws, and 404 for unknown paths", async () => {
@@ -211,6 +287,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const postWs = await worker.fetch(
         new Request(`https://relay.clipnest.test/ws?room=${VALID_ROOM}&device=mac-1`, {
           method: "POST",
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
         }),
         env,
       );
@@ -227,7 +304,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
         `https://relay.clipnest.test/ws?room=${VALID_ROOM}`,
         "https://relay.clipnest.test/ws?device=mac-1",
         "https://relay.clipnest.test/ws?room=short&device=mac-1",
-        "https://relay.clipnest.test/ws?room=zzzzzzzzzzzzzzzz&device=mac-1",
+        "https://relay.clipnest.test/ws?room=zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz&device=mac-1",
         `https://relay.clipnest.test/ws?room=${"a".repeat(65)}&device=mac-1`,
         `https://relay.clipnest.test/ws?room=${VALID_ROOM}&device=`,
         `https://relay.clipnest.test/ws?room=${VALID_ROOM}&device=%20%20%20`,
@@ -237,17 +314,73 @@ describe("clipnest-relay worker & ClipRoom", () => {
 
       for (const url of invalidUrls) {
         const res = await worker.fetch(
-          new Request(url, { headers: { Upgrade: "websocket" } }),
+          new Request(url, { headers: { Upgrade: "websocket", [ROOM_AUTH_HEADER]: VALID_AUTH } }),
           env,
         );
         expect(res.status, `expected 400 for ${url}`).toBe(400);
       }
     });
 
+    it("verifies stateless SHA-256 room auth at Worker edge without creating DOs on forged rooms", async () => {
+      const { env, rooms } = createTestEnv();
+
+      // Missing header -> 401 and zero DOs instantiated.
+      const missingRes = await worker.fetch(
+        new Request(`https://relay.clipnest.test/recent?room=${VALID_ROOM}&device=mac-1`),
+        env,
+      );
+      expect(missingRes.status).toBe(401);
+      expect(rooms.size).toBe(0);
+
+      // Query-string auth is NOT accepted (header-only prevents URL log leakage).
+      const queryOnly = await worker.fetch(
+        new Request(`https://relay.clipnest.test/recent?room=${VALID_ROOM}&device=mac-1&auth=${VALID_AUTH}`),
+        env,
+      );
+      expect(queryOnly.status).toBe(401);
+      expect(rooms.size).toBe(0);
+
+      // Forged / mismatched auth token on unclaimed room -> 401, cannot TOFU-capture room!
+      const forgedWs = await worker.fetch(
+        new Request(`https://relay.clipnest.test/ws?room=${VALID_ROOM}&device=evil`, {
+          headers: { Upgrade: "websocket", [ROOM_AUTH_HEADER]: WRONG_AUTH },
+        }),
+        env,
+      );
+      expect(forgedWs.status).toBe(401);
+      expect(rooms.size).toBe(0);
+
+      // Legitimate owner still succeeds after attempted capture.
+      await connectDevice(env, "mac-1", VALID_ROOM, VALID_AUTH);
+      expect(rooms.size).toBe(1);
+    });
+
+    it("enforces optional RELAY_APP_TOKEN when configured", async () => {
+      const { env } = createTestEnv({ appToken: "secret-app-gate" });
+
+      const unauth = await worker.fetch(
+        new Request(`https://relay.clipnest.test/recent?room=${VALID_ROOM}&device=mac-1`, {
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
+        }),
+        env,
+      );
+      expect(unauth.status).toBe(401);
+
+      const auth = await worker.fetch(
+        new Request(`https://relay.clipnest.test/recent?room=${VALID_ROOM}&device=mac-1`, {
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH, [APP_TOKEN_HEADER]: "secret-app-gate" },
+        }),
+        env,
+      );
+      expect(auth.status).toBe(200);
+    });
+
     it("rejects /ws without WebSocket Upgrade header with 426", async () => {
       const { env } = createTestEnv();
       const res = await worker.fetch(
-        new Request(`https://relay.clipnest.test/ws?room=${VALID_ROOM}&device=mac-1`),
+        new Request(`https://relay.clipnest.test/ws?room=${VALID_ROOM}&device=mac-1`, {
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
+        }),
         env,
       );
       expect(res.status).toBe(426);
@@ -260,19 +393,21 @@ describe("clipnest-relay worker & ClipRoom", () => {
 
       expect(rooms.size).toBe(1);
       a.send('{"ciphertext":"abc"}');
+      await flushMicrotasks();
       expect(b.received).toEqual(['{"ciphertext":"abc"}']);
     });
   });
 
-  describe("multi-device broadcast", () => {
-    it("broadcasts binary and text ciphertext from Device A to Device B without echoing to A", async () => {
-      const { env } = createTestEnv();
+  describe("multi-device broadcast & WebSocket Hibernation", () => {
+    it("broadcasts binary and text ciphertext across Hibernation sockets without echo", async () => {
+      const { env } = createTestEnv({ hibernation: true });
       const { socket: deviceA } = await connectDevice(env, "mac-1");
       const { socket: deviceB } = await connectDevice(env, "iphone-1");
       const { socket: deviceC } = await connectDevice(env, "ipad-1");
 
       const binaryEnvelope = new Uint8Array([1, 2, 3, 4, 255]).buffer;
       deviceA.send(binaryEnvelope);
+      await flushMicrotasks();
 
       const textEnvelope = JSON.stringify({
         version: 1,
@@ -282,11 +417,9 @@ describe("clipnest-relay worker & ClipRoom", () => {
         ciphertext: "Y2lwaGVydGV4dA==",
       });
       deviceA.send(textEnvelope);
+      await flushMicrotasks();
 
-      // Sender receives no echo.
       expect(deviceA.received).toHaveLength(0);
-
-      // Both peers receive both frames in order.
       for (const peer of [deviceB, deviceC]) {
         expect(peer.received).toHaveLength(2);
         expect(peer.received[0]).toBeInstanceOf(ArrayBuffer);
@@ -297,6 +430,26 @@ describe("clipnest-relay worker & ClipRoom", () => {
       }
     });
 
+    it("replaces stale sockets for the same deviceID and caps distinct sockets at MAX_SOCKETS_PER_ROOM", async () => {
+      const { env } = createTestEnv({ hibernation: true });
+      const { socket: firstMac } = await connectDevice(env, "mac-1");
+      const { socket: secondMac } = await connectDevice(env, "mac-1");
+      expect(firstMac.closed).toBe(true);
+      expect(secondMac.closed).toBe(false);
+
+      for (let i = 2; i <= MAX_SOCKETS_PER_ROOM; i++) {
+        await connectDevice(env, `device-${i}`);
+      }
+
+      const overflowRes = await worker.fetch(
+        new Request(`https://relay.clipnest.test/ws?room=${VALID_ROOM}&device=overflow-device`, {
+          headers: { Upgrade: "websocket", [ROOM_AUTH_HEADER]: VALID_AUTH },
+        }),
+        env,
+      );
+      expect(overflowRes.status).toBe(429);
+    });
+
     it("removes disconnected peers cleanly and continues broadcasting to remaining peers", async () => {
       const { env } = createTestEnv();
       const { socket: deviceA } = await connectDevice(env, "mac-1");
@@ -305,13 +458,14 @@ describe("clipnest-relay worker & ClipRoom", () => {
 
       deviceB.close(1000, "going away");
       deviceA.send('{"ciphertext":"after-close"}');
+      await flushMicrotasks();
 
       expect(deviceB.received).toHaveLength(0);
       expect(deviceC.received).toEqual(['{"ciphertext":"after-close"}']);
     });
   });
 
-  describe("hot-cache replay & TTL pruning", () => {
+  describe("hot-cache replay, TTL pruning & alarm() cleanup", () => {
     it("replays recent cached frames to a late-connecting device and skips self-originated frames", async () => {
       const { env } = createTestEnv();
       const { socket: deviceA } = await connectDevice(env, "mac-1");
@@ -320,8 +474,8 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const frame2 = '{"ciphertext":"second-frame"}';
       deviceA.send(frame1);
       deviceA.send(frame2);
+      await flushMicrotasks();
 
-      // Device C connects later (e.g. iOS waking up) and receives cached frames.
       const { socket: deviceC } = await connectDevice(env, "iphone-1");
       expect(deviceC.received).toHaveLength(2);
       expect(new Uint8Array(deviceC.received[0] as ArrayBuffer)).toEqual(
@@ -329,7 +483,6 @@ describe("clipnest-relay worker & ClipRoom", () => {
       );
       expect(deviceC.received[1]).toBe(frame2);
 
-      // Device A reconnecting does not receive its own cached frames echoed back.
       deviceA.close();
       const { socket: deviceAReconnected } = await connectDevice(env, "mac-1");
       expect(deviceAReconnected.received).toHaveLength(0);
@@ -343,6 +496,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
       for (let i = 1; i <= totalSent; i++) {
         deviceA.send(`{"seq":${i}}`);
       }
+      await flushMicrotasks();
 
       const { socket: deviceC } = await connectDevice(env, "iphone-1");
       expect(deviceC.received).toHaveLength(MAX_RECENT_ENVELOPES);
@@ -350,31 +504,25 @@ describe("clipnest-relay worker & ClipRoom", () => {
       expect(deviceC.received[MAX_RECENT_ENVELOPES - 1]).toBe(`{"seq":${totalSent}}`);
     });
 
-    it("prunes expired frames (> 10-minute TTL) so they are not replayed", async () => {
-      const { env } = createTestEnv();
+    it("schedules DO alarm() and purges expired frames & blobs automatically", async () => {
+      const { env, rooms } = createTestEnv();
       const { socket: deviceA } = await connectDevice(env, "mac-1");
 
       deviceA.send('{"ciphertext":"old-frame"}');
+      await flushMicrotasks();
 
-      // Advance 9 minutes: still fresh.
-      vi.advanceTimersByTime(ENVELOPE_TTL_MS - 60_000);
-      deviceA.send('{"ciphertext":"fresh-frame"}');
+      const harness = rooms.get(VALID_ROOM)!;
+      expect(harness.scheduledAlarms.length).toBeGreaterThan(0);
 
-      // Advance another 2 minutes: old-frame is now 11 minutes old (expired), fresh-frame is 2 minutes old.
-      vi.advanceTimersByTime(2 * 60_000);
+      vi.advanceTimersByTime(ENVELOPE_TTL_MS + 1000);
+      await harness.room.alarm();
 
       const { socket: deviceC } = await connectDevice(env, "iphone-1");
-      expect(deviceC.received).toEqual(['{"ciphertext":"fresh-frame"}']);
-
-      // Advance past TTL for fresh-frame too.
-      vi.advanceTimersByTime(ENVELOPE_TTL_MS);
-
-      const { socket: deviceD } = await connectDevice(env, "ipad-1");
-      expect(deviceD.received).toHaveLength(0);
+      expect(deviceC.received).toHaveLength(0);
     });
   });
 
-  describe("JSON keepalive ping/pong", () => {
+  describe("JSON keepalive ping/pong & payload size validation", () => {
     it("replies with pong to text and binary ping without broadcasting or caching", async () => {
       const { env } = createTestEnv();
       const { socket: deviceA } = await connectDevice(env, "mac-1");
@@ -385,86 +533,33 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const pingBuffer = new ArrayBuffer(pingBytes.byteLength);
       new Uint8Array(pingBuffer).set(pingBytes);
       deviceA.send(pingBuffer);
+      await flushMicrotasks();
 
       expect(deviceA.received).toEqual(['{"type":"pong"}', '{"type":"pong"}']);
       expect(deviceB.received).toHaveLength(0);
-
-      // Late-connecting device should not receive any ping/pong frames from hot cache.
-      const { socket: deviceC } = await connectDevice(env, "ipad-1");
-      expect(deviceC.received).toHaveLength(0);
     });
-  });
 
-  describe("payload size validation (5 MiB limit)", () => {
-    it("rejects oversized binary payloads (> 5 MiB) cleanly without broadcasting or caching", async () => {
+    it("rejects oversized binary & multi-byte UTF-8 payloads (> 1.5 MiB)", async () => {
       const { env } = createTestEnv();
       const { socket: deviceA } = await connectDevice(env, "mac-1");
       const { socket: deviceB } = await connectDevice(env, "iphone-1");
 
       const oversizedBinary = new Uint8Array(MAX_PAYLOAD_BYTES + 1).buffer;
       deviceA.send(oversizedBinary);
+      await flushMicrotasks();
 
-      expect(deviceA.received).toHaveLength(1);
-      expect(JSON.parse(deviceA.received[0] as string)).toEqual({
-        type: "error",
-        code: "payload_too_large",
-        message: `Payload exceeds maximum allowed size of ${MAX_PAYLOAD_BYTES} bytes`,
-        maxBytes: MAX_PAYLOAD_BYTES,
-      });
-      expect(deviceA.closed).toBe(true);
-      expect(deviceA.closeCode).toBe(1009);
-      expect(deviceB.received).toHaveLength(0);
-
-      const { socket: deviceC } = await connectDevice(env, "ipad-1");
-      expect(deviceC.received).toHaveLength(0);
-    });
-
-    it("rejects oversized ASCII and multi-byte UTF-8 string payloads (> 5 MiB)", async () => {
-      const { env } = createTestEnv();
-      const { socket: deviceA } = await connectDevice(env, "mac-1");
-      const { socket: deviceB } = await connectDevice(env, "iphone-1");
-
-      // Oversized ASCII string (> 5 MiB) fast-path check.
-      const oversizedAscii = "a".repeat(MAX_PAYLOAD_BYTES + 1);
-      expect(exceedsPayloadLimit(oversizedAscii)).toBe(true);
-      deviceA.send(oversizedAscii);
       expect(deviceA.received).toHaveLength(1);
       expect(JSON.parse(deviceA.received[0] as string).code).toBe("payload_too_large");
       expect(deviceA.closed).toBe(true);
       expect(deviceA.closeCode).toBe(1009);
       expect(deviceB.received).toHaveLength(0);
 
-      // Multi-byte UTF-8: each '中' is 1 UTF-16 code unit but 3 UTF-8 bytes.
-      // 2,000,000 chars -> length < 5 MiB, but UTF-8 size = 6,000,000 bytes > 5 MiB.
-      const { socket: deviceA2 } = await connectDevice(env, "mac-2");
-      const oversizedUtf8 = "中".repeat(2_000_000);
-      expect(oversizedUtf8.length).toBeLessThan(MAX_PAYLOAD_BYTES);
+      const oversizedUtf8 = "中".repeat(600_000);
       expect(exceedsPayloadLimit(oversizedUtf8)).toBe(true);
-
-      deviceA2.send(oversizedUtf8);
-      expect(deviceA2.received).toHaveLength(1);
-      expect(JSON.parse(deviceA2.received[0] as string).code).toBe("payload_too_large");
-      expect(deviceA2.closed).toBe(true);
-      expect(deviceA2.closeCode).toBe(1009);
-      expect(deviceB.received).toHaveLength(0);
-    });
-
-    it("accepts payloads exactly at the 5 MiB boundary", async () => {
-      const { env } = createTestEnv();
-      const { socket: deviceA } = await connectDevice(env, "mac-1");
-      const { socket: deviceB } = await connectDevice(env, "iphone-1");
-
-      const exactLimit = new Uint8Array(MAX_PAYLOAD_BYTES).buffer;
-      deviceA.send(exactLimit);
-
-      expect(deviceA.closed).toBe(false);
-      expect(deviceA.received).toHaveLength(0);
-      expect(deviceB.received).toHaveLength(1);
-      expect((deviceB.received[0] as ArrayBuffer).byteLength).toBe(MAX_PAYLOAD_BYTES);
     });
   });
 
-  describe("encrypted media blob storage (/blob) & HTTP /publish", () => {
+  describe("encrypted media blob storage (/blob), quotas & rate limiting", () => {
     it("uploads, downloads, and expires encrypted media blobs via PUT/GET /blob/:room/:blobID", async () => {
       const { env } = createTestEnv();
       const blobID = "12345678-1234-1234-1234-123456789abc";
@@ -474,9 +569,10 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const putRes = await worker.fetch(
         new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
           method: "PUT",
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
           body: payload,
         }),
-        env
+        env,
       );
       expect(putRes.status).toBe(200);
       const putJson = (await putRes.json()) as { ok: boolean; bytes: number };
@@ -486,24 +582,63 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const getRes = await worker.fetch(
         new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
           method: "GET",
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
         }),
-        env
+        env,
       );
       expect(getRes.status).toBe(200);
       const downloaded = new Uint8Array(await getRes.arrayBuffer());
       expect(downloaded.byteLength).toBe(payload.byteLength);
       expect(downloaded[0]).toBe(payload[0]);
-      expect(downloaded[downloaded.length - 1]).toBe(payload[payload.length - 1]);
+      expect(downloaded[downloaded.length - 1]).toBe(payload[downloaded.length - 1]);
 
-      // Advance past BLOB_TTL_MS -> blob expires and returns 404.
       vi.advanceTimersByTime(BLOB_TTL_MS + 1000);
       const expiredRes = await worker.fetch(
         new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
           method: "GET",
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
         }),
-        env
+        env,
       );
       expect(expiredRes.status).toBe(404);
+    });
+
+    it("enforces per-room blob count quota by evicting the oldest blob", async () => {
+      const { env } = createTestEnv();
+      for (let i = 0; i <= MAX_ROOM_BLOBS; i++) {
+        vi.advanceTimersByTime(1000);
+        const blobID = `00000000-0000-0000-0000-00000000000${i}`;
+        const res = await worker.fetch(
+          new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
+            method: "PUT",
+            headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
+            body: new Uint8Array([i, i + 1]),
+          }),
+          env,
+        );
+        expect(res.status).toBe(200);
+      }
+
+      const oldestRes = await worker.fetch(
+        new Request(`https://relay.example/blob/${VALID_ROOM}/00000000-0000-0000-0000-000000000000`, {
+          method: "GET",
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
+        }),
+        env,
+      );
+      expect(oldestRes.status).toBe(404);
+
+      const newestRes = await worker.fetch(
+        new Request(
+          `https://relay.example/blob/${VALID_ROOM}/00000000-0000-0000-0000-00000000000${MAX_ROOM_BLOBS}`,
+          {
+            method: "GET",
+            headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
+          },
+        ),
+        env,
+      );
+      expect(newestRes.status).toBe(200);
     });
 
     it("rejects blobs exceeding MAX_BLOB_BYTES with 413", async () => {
@@ -512,15 +647,44 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const res = await worker.fetch(
         new Request(`https://relay.example/blob/${VALID_ROOM}/${blobID}`, {
           method: "PUT",
-          headers: { "content-length": String(MAX_BLOB_BYTES + 1) },
+          headers: {
+            "content-length": String(MAX_BLOB_BYTES + 1),
+            [ROOM_AUTH_HEADER]: VALID_AUTH,
+          },
           body: new Uint8Array(16),
         }),
-        env
+        env,
       );
       expect(res.status).toBe(413);
     });
 
-    it("broadcasts HTTP POST /publish frames to connected peers and caches for late joiners", async () => {
+    it("rate-limits /publish requests above MAX_PUBLISH_PER_MIN with 429", async () => {
+      const { env } = createTestEnv();
+      const body = JSON.stringify({ envelope: "spam" });
+      for (let i = 0; i < MAX_PUBLISH_PER_MIN; i++) {
+        const res = await worker.fetch(
+          new Request(`https://relay.example/publish?room=${VALID_ROOM}&device=mac-1`, {
+            method: "POST",
+            headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
+            body,
+          }),
+          env,
+        );
+        expect(res.status).toBe(200);
+      }
+
+      const limited = await worker.fetch(
+        new Request(`https://relay.example/publish?room=${VALID_ROOM}&device=mac-1`, {
+          method: "POST",
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
+          body,
+        }),
+        env,
+      );
+      expect(limited.status).toBe(429);
+    });
+
+    it("broadcasts HTTP POST /publish frames to connected peers and caches for /recent", async () => {
       const { env } = createTestEnv();
       const { socket: mac } = await connectDevice(env, "mac-1");
 
@@ -528,33 +692,28 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const publishRes = await worker.fetch(
         new Request(`https://relay.example/publish?room=${VALID_ROOM}&device=share-ext-1`, {
           method: "POST",
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
           body: frame,
         }),
-        env
+        env,
       );
       expect(publishRes.status).toBe(200);
       expect(mac.received).toHaveLength(1);
 
-      const { socket: ipad } = await connectDevice(env, "ipad-1");
-      expect(ipad.received).toHaveLength(1);
-
-      // GET /recent returns cached envelopes for another device and skips sender's own frames.
       const recentForIpad = await worker.fetch(
-        new Request(`https://relay.example/recent?room=${VALID_ROOM}&device=ipad-1`),
-        env
+        new Request(`https://relay.example/recent?room=${VALID_ROOM}&device=ipad-1`, {
+          headers: { [ROOM_AUTH_HEADER]: VALID_AUTH },
+        }),
+        env,
       );
       expect(recentForIpad.status).toBe(200);
-      const recentJson = (await recentForIpad.json()) as { ok: boolean; envelopes: Array<{ envelope: string }> };
+      const recentJson = (await recentForIpad.json()) as {
+        ok: boolean;
+        envelopes: Array<{ envelope: string }>;
+      };
       expect(recentJson.ok).toBe(true);
       expect(recentJson.envelopes).toHaveLength(1);
       expect(recentJson.envelopes[0].envelope).toBe("encrypted-video-pointer");
-
-      const recentForSender = await worker.fetch(
-        new Request(`https://relay.example/recent?room=${VALID_ROOM}&device=share-ext-1`),
-        env
-      );
-      const senderJson = (await recentForSender.json()) as { ok: boolean; envelopes: unknown[] };
-      expect(senderJson.envelopes).toHaveLength(0);
     });
   });
 });

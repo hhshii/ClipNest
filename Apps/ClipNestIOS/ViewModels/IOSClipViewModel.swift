@@ -39,7 +39,8 @@ final class IOSClipViewModel {
     private var cloudKitTransport: CloudKitTransport?
     private var toastTask: Task<Void, Never>?
     private var statusPollTask: Task<Void, Never>?
-    private var lastHandledPasteboardChangeCount: Int = -1
+    private var lastHandledPasteboardChangeCount: Int
+    private var isCapturingPasteboard = false
     private var hasStartedOnce = false
 
     var filteredItems: [ClipItem] {
@@ -75,6 +76,7 @@ final class IOSClipViewModel {
         self.deviceName = deviceName
         self.crypto = crypto
         self.roomFingerprint = crypto.roomFingerprint()
+        self.lastHandledPasteboardChangeCount = ClipNestIntentHelper.lastHandledPasteboardChangeCount() ?? -1
 
         let (initialCoordinator, initialCloudKit) = Self.makeCoordinator(
             preferences: prefs,
@@ -141,9 +143,14 @@ final class IOSClipViewModel {
 
             if syncPreferences.relayEnabled,
                let relayURL = syncPreferences.normalizedRelayURL,
-               let blobClient = RelayBlobClient(relayBaseURL: relayURL),
+               let roomAuth = try? crypto.deriveRoomAuthToken(),
+               let blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth),
                let roomID = try? crypto.deriveRoomID() {
-                if let envelopes = try? await blobClient.fetchRecentEnvelopes(roomID: roomID, deviceID: deviceID) {
+                if let envelopes = try? await blobClient.fetchRecentEnvelopes(
+                    roomID: roomID,
+                    deviceID: deviceID,
+                    roomAuthToken: roomAuth
+                ) {
                     let beforeCount = items.count
                     for envelope in envelopes where envelope.senderDeviceID != deviceID {
                         await coordinator.handleIncoming(envelope: envelope, via: .relay)
@@ -252,16 +259,31 @@ final class IOSClipViewModel {
         }
     }
 
+    private func markPasteboardHandled(_ count: Int = UIPasteboard.general.changeCount) {
+        lastHandledPasteboardChangeCount = count
+        ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
+    }
+
     func captureSystemPasteboardIfChanged() async {
         guard syncPreferences.autoCaptureOnForeground else { return }
+        guard !isCapturingPasteboard else { return }
+        isCapturingPasteboard = true
+        defer { isCapturingPasteboard = false }
+
+        if let persisted = ClipNestIntentHelper.lastHandledPasteboardChangeCount(),
+           persisted > lastHandledPasteboardChangeCount {
+            lastHandledPasteboardChangeCount = persisted
+        }
+
         let pasteboard = UIPasteboard.general
         let currentCount = pasteboard.changeCount
         guard currentCount != lastHandledPasteboardChangeCount else { return }
 
         if pasteboard.hasStrings || pasteboard.hasURLs {
-            lastHandledPasteboardChangeCount = currentCount
-            if let text = pasteboard.string,
-               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            markPasteboardHandled(currentCount)
+            if let text = pasteboard.string {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !trimmed.hasPrefix("clipnest-key:") else { return }
                 let report = try? await coordinator.captureLocalText(text)
                 if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
                     let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
@@ -271,7 +293,7 @@ final class IOSClipViewModel {
                 await reload()
             }
         } else if pasteboard.hasImages {
-            lastHandledPasteboardChangeCount = currentCount
+            markPasteboardHandled(currentCount)
             if let image = pasteboard.image,
                let data = Self.compressedJPEGData(from: image, maxBytes: Self.maxImageBytes) {
                 let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
@@ -311,14 +333,14 @@ final class IOSClipViewModel {
             return
         }
         UIPasteboard.general.string = "clipnest-key:\(keyBase64)"
-        lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+        markPasteboardHandled()
         successFeedbackCount += 1
         showToast("已复制同步密钥，请到其他设备导入", systemImage: "key", tone: .success)
     }
 
     func copyRoomFingerprint() {
         UIPasteboard.general.string = roomFingerprint
-        lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+        markPasteboardHandled()
         successFeedbackCount += 1
         showToast("已复制房间指纹 \(roomFingerprint)", systemImage: "doc.on.doc", tone: .success)
     }
@@ -348,20 +370,38 @@ final class IOSClipViewModel {
     func applyPassphrase(_ passphrase: String) {
         let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        do {
-            try crypto.applyPassphrase(trimmed)
-            roomFingerprint = crypto.roomFingerprint()
-            keyMismatchWarning = false
-            successFeedbackCount += 1
-            restartCoordinator(
-                with: syncPreferences,
-                toast: "口令已生效 · 房间 \(roomFingerprint)",
-                systemImage: "lock",
-                tone: .success
-            )
-        } catch {
+        guard trimmed.count >= E2EECrypto.minimumPassphraseLength else {
             warningFeedbackCount += 1
-            showToast("设置同步口令失败", systemImage: "exclamationmark.triangle", tone: .warning)
+            showToast(
+                "同步口令至少需要 \(E2EECrypto.minimumPassphraseLength) 位字符",
+                systemImage: "exclamationmark.triangle",
+                tone: .warning
+            )
+            return
+        }
+        let activeCrypto = crypto
+        showToast("正在安全派生密钥…", systemImage: "lock", tone: .info)
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try activeCrypto.applyPassphrase(trimmed)
+                }.value
+                roomFingerprint = crypto.roomFingerprint()
+                keyMismatchWarning = false
+                successFeedbackCount += 1
+                restartCoordinator(
+                    with: syncPreferences,
+                    toast: "口令已生效 · 房间 \(roomFingerprint)",
+                    systemImage: "lock",
+                    tone: .success
+                )
+            } catch E2EEError.passphraseTooShort(let minLen) {
+                warningFeedbackCount += 1
+                showToast("同步口令至少需要 \(minLen) 位字符", systemImage: "exclamationmark.triangle", tone: .warning)
+            } catch {
+                warningFeedbackCount += 1
+                showToast("设置同步口令失败", systemImage: "exclamationmark.triangle", tone: .warning)
+            }
         }
     }
 
@@ -383,9 +423,14 @@ final class IOSClipViewModel {
         await reconnectTransports()
         if syncPreferences.relayEnabled,
            let relayURL = syncPreferences.normalizedRelayURL,
-           let blobClient = RelayBlobClient(relayBaseURL: relayURL),
+           let roomAuth = try? crypto.deriveRoomAuthToken(),
+           let blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth),
            let roomID = try? crypto.deriveRoomID(),
-           let envelopes = try? await blobClient.fetchRecentEnvelopes(roomID: roomID, deviceID: deviceID) {
+           let envelopes = try? await blobClient.fetchRecentEnvelopes(
+               roomID: roomID,
+               deviceID: deviceID,
+               roomAuthToken: roomAuth
+           ) {
             for envelope in envelopes where envelope.senderDeviceID != deviceID {
                 await coordinator.handleIncoming(envelope: envelope, via: .relay)
             }
@@ -405,7 +450,9 @@ final class IOSClipViewModel {
 
     func savePastedStrings(_ strings: [String]) {
         Task {
-            for text in strings where !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            for text in strings {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty, !ClipItem.isExcludedSecretText(trimmed) else { continue }
                 let report = try? await coordinator.captureLocalText(text)
                 if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
                     let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
@@ -419,7 +466,7 @@ final class IOSClipViewModel {
                     showToast("已保存到本地历史", systemImage: "checkmark", tone: .info)
                 }
             }
-            lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+            markPasteboardHandled()
             await reload()
             await refreshRuntimeStatus()
         }
@@ -440,7 +487,7 @@ final class IOSClipViewModel {
                    let data = try? Data(contentsOf: url),
                    let image = UIImage(data: data) {
                     UIPasteboard.general.image = image
-                    lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+                    markPasteboardHandled()
                     if !silent {
                         successFeedbackCount += 1
                         showToast("已复制图片", systemImage: "doc.on.doc", tone: .success)
@@ -464,7 +511,7 @@ final class IOSClipViewModel {
         } else {
             UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]], options: options)
         }
-        lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+        markPasteboardHandled()
         if !silent {
             successFeedbackCount += 1
             showToast(cleanURL ? "已复制净化链接" : "已复制到剪贴板", systemImage: "doc.on.doc", tone: .success)
@@ -482,6 +529,7 @@ final class IOSClipViewModel {
     func delete(_ item: ClipItem) {
         selectionFeedbackCount += 1
         Task {
+            await coordinator.cancelMediaDownload(for: item.id)
             if let localName = item.localMediaFileName {
                 mediaStore.delete(fileName: localName)
             }
@@ -568,16 +616,18 @@ final class IOSClipViewModel {
             keyMismatchWarning = true
             warningFeedbackCount += 1
             showToast("设备密钥不一致，请在设置中统一口令", systemImage: "exclamationmark.triangle", tone: .warning)
-        case .mediaReady(_, let localFileName):
+        case .mediaReady(let itemID, let localFileName):
+            await reload()
+            // Only overwrite the system pasteboard if this downloaded media is still the latest item.
             if syncPreferences.autoWriteRemoteToPasteboard,
+               items.first?.id == itemID,
                let data = mediaStore.loadData(fileName: localFileName),
                let image = UIImage(data: data) {
                 UIPasteboard.general.image = image
-                lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+                markPasteboardHandled()
             }
             successFeedbackCount += 1
             showToast("远程媒体已就绪", systemImage: "checkmark", tone: .success)
-            await reload()
         case .mediaTransferFailed(_, let reason):
             warningFeedbackCount += 1
             showToast("媒体同步失败：\(reason)", systemImage: "exclamationmark.triangle", tone: .warning)
@@ -596,7 +646,7 @@ final class IOSClipViewModel {
                let data = mediaStore.loadData(fileName: localName),
                let image = UIImage(data: data) {
                 UIPasteboard.general.image = image
-                lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+                markPasteboardHandled()
                 successFeedbackCount += 1
                 showToast("已接收图片并写入剪贴板（\(ch)）", systemImage: "photo", tone: .success)
             } else {
@@ -604,7 +654,7 @@ final class IOSClipViewModel {
             }
         } else if syncPreferences.autoWriteRemoteToPasteboard, let text = item.text {
             UIPasteboard.general.string = text
-            lastHandledPasteboardChangeCount = UIPasteboard.general.changeCount
+            markPasteboardHandled()
             successFeedbackCount += 1
             showToast("已同步来自 \(item.originDeviceName)（\(ch)）", systemImage: "arrow.down", tone: .success)
         } else {
@@ -668,16 +718,24 @@ final class IOSClipViewModel {
         mediaStore: MediaFileStore,
         crypto: E2EECrypto
     ) -> (SyncCoordinator, CloudKitTransport?) {
+        let creds = try? crypto.sessionCredentials()
+        let roomID = creds?.roomID ?? loadOrCreateFallbackRoomID()
+        let roomAuth = creds?.roomAuthToken
+
         let lan: (any SyncTransport)? = preferences.lanEnabled
-            ? LANTransport(deviceID: deviceID)
+            ? LANTransport(deviceID: deviceID, roomTag: crypto.lanRoomTag(), expectedRoomID: roomID)
             : nil
 
         let relay: (any SyncTransport)?
         let blobClient: RelayBlobClient?
         if preferences.relayEnabled, let relayURL = preferences.normalizedRelayURL {
-            let roomID = (try? crypto.deriveRoomID()) ?? loadOrCreateFallbackRoomID()
-            relay = RelayTransport(baseURL: relayURL, roomID: roomID, deviceID: deviceID)
-            blobClient = RelayBlobClient(relayBaseURL: relayURL)
+            relay = RelayTransport(
+                baseURL: relayURL,
+                roomID: roomID,
+                deviceID: deviceID,
+                roomAuthToken: roomAuth
+            )
+            blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth)
         } else {
             relay = nil
             blobClient = nil

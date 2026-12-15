@@ -20,6 +20,7 @@ public actor RelayTransport: SyncTransport {
     private let baseURL: URL
     private let roomID: String
     private let deviceID: String
+    private let roomAuthToken: String?
     private let session: URLSession
     private let pingInterval: Duration
     private let initialReconnectDelay: Duration
@@ -34,6 +35,7 @@ public actor RelayTransport: SyncTransport {
     private var totalReconnects = 0
     private var receivedPongCount = 0
     private var lastPongDate: Date?
+    private var unansweredPingCount = 0
 
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
@@ -42,6 +44,7 @@ public actor RelayTransport: SyncTransport {
         baseURL: URL,
         roomID: String,
         deviceID: String,
+        roomAuthToken: String? = nil,
         session: URLSession = .shared,
         pingInterval: Duration = .seconds(25),
         initialReconnectDelay: Duration = .seconds(1),
@@ -50,6 +53,7 @@ public actor RelayTransport: SyncTransport {
         self.baseURL = baseURL
         self.roomID = roomID
         self.deviceID = deviceID
+        self.roomAuthToken = roomAuthToken
         self.session = session
         self.pingInterval = pingInterval
         self.initialReconnectDelay = initialReconnectDelay
@@ -77,6 +81,7 @@ public actor RelayTransport: SyncTransport {
 
     public func start() async throws {
         let wsURL = try Self.makeWebSocketURL(baseURL: baseURL, roomID: roomID, deviceID: deviceID)
+        let wsRequest = Self.makeWebSocketRequest(wsURL: wsURL, roomAuthToken: roomAuthToken)
         ensureStream()
         if isRunning {
             return
@@ -87,14 +92,15 @@ public actor RelayTransport: SyncTransport {
         totalReconnects = 0
         receivedPongCount = 0
         lastPongDate = nil
+        unansweredPingCount = 0
 
-        let initialTask = session.webSocketTask(with: wsURL)
+        let initialTask = session.webSocketTask(with: wsRequest)
         initialTask.resume()
         webSocketTask = initialTask
         connected = true
 
         connectionTask = Task { [weak self] in
-            await self?.runConnectionSupervisor(wsURL: wsURL, initialTask: initialTask)
+            await self?.runConnectionSupervisor(wsRequest: wsRequest, initialTask: initialTask)
         }
     }
 
@@ -174,6 +180,14 @@ public actor RelayTransport: SyncTransport {
         return wsURL
     }
 
+    public static func makeWebSocketRequest(wsURL: URL, roomAuthToken: String? = nil) -> URLRequest {
+        var request = URLRequest(url: wsURL)
+        if let token = roomAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "X-ClipNest-Room-Auth")
+        }
+        return request
+    }
+
     public static func reconnectDelay(
         attempt: Int,
         initial: Duration = .seconds(1),
@@ -232,16 +246,17 @@ public actor RelayTransport: SyncTransport {
         }
     }
 
-    private func runConnectionSupervisor(wsURL: URL, initialTask: URLSessionWebSocketTask) async {
+    private func runConnectionSupervisor(wsRequest: URLRequest, initialTask: URLSessionWebSocketTask) async {
         var currentTask = initialTask
 
         while isRunning && !Task.isCancelled {
             pingTask?.cancel()
+            unansweredPingCount = 0
             let interval = pingInterval
             if interval > .zero {
                 let activeTask = currentTask
-                pingTask = Task {
-                    await Self.runPingLoop(for: activeTask, interval: interval)
+                pingTask = Task { [weak self] in
+                    await self?.runPingLoop(for: activeTask, interval: interval)
                 }
             } else {
                 pingTask = nil
@@ -280,7 +295,7 @@ public actor RelayTransport: SyncTransport {
             }
 
             totalReconnects += 1
-            let nextTask = session.webSocketTask(with: wsURL)
+            let nextTask = session.webSocketTask(with: wsRequest)
             nextTask.resume()
             webSocketTask = nextTask
             connected = true
@@ -288,7 +303,17 @@ public actor RelayTransport: SyncTransport {
         }
     }
 
-    private static func runPingLoop(for task: URLSessionWebSocketTask, interval: Duration) async {
+    private func recordPingAndCheckAlive(for task: URLSessionWebSocketTask) -> Bool {
+        guard webSocketTask === task, isRunning else { return false }
+        if unansweredPingCount >= 2 {
+            connected = false
+            return false
+        }
+        unansweredPingCount += 1
+        return true
+    }
+
+    private func runPingLoop(for task: URLSessionWebSocketTask, interval: Duration) async {
         while !Task.isCancelled {
             do {
                 try await Task.sleep(for: interval)
@@ -296,6 +321,10 @@ public actor RelayTransport: SyncTransport {
                 return
             }
             guard !Task.isCancelled else { return }
+            guard recordPingAndCheckAlive(for: task) else {
+                task.cancel(with: .abnormalClosure, reason: nil)
+                return
+            }
             do {
                 try await task.send(.string(RelayTransport.pingFrameText))
             } catch {
@@ -309,6 +338,7 @@ public actor RelayTransport: SyncTransport {
         while isRunning && !Task.isCancelled {
             do {
                 let message = try await task.receive()
+                unansweredPingCount = 0
                 switch Self.parseIncomingMessage(message) {
                 case .envelope(let envelope):
                     reconnectAttempt = 0

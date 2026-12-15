@@ -42,11 +42,13 @@ final class MacClipboardMonitor {
     func start(interval: TimeInterval = 0.4) {
         guard timer == nil else { return }
         lastChangeCount = NSPasteboard.general.changeCount
-        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+        let newTimer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.checkPasteboard()
             }
         }
+        RunLoop.main.add(newTimer, forMode: .common)
+        timer = newTimer
     }
 
     func stop() {
@@ -78,11 +80,16 @@ final class MacClipboardMonitor {
             }
         }
 
-        // 2. Check copied text.
-        if let text = pasteboard.string(forType: .string),
-           !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            onLocalCopy?(text)
-            return
+        // 2. Check copied text (skip internal ClipNest pairing keys).
+        if let text = pasteboard.string(forType: .string) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.hasPrefix("clipnest-key:") {
+                onLocalCopy?(text)
+                return
+            }
+            if trimmed.hasPrefix("clipnest-key:") {
+                return
+            }
         }
 
         // 3. Check copied screenshots / images in pasteboard.

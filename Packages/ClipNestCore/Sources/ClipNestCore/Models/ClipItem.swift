@@ -70,6 +70,11 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
         self.expiresAt = expiresAt
     }
 
+    public static func isExcludedSecretText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.lowercased().hasPrefix("clipnest-key:")
+    }
+
     public static func computeHash(kind: ClipContentKind, text: String?, payloadData: Data?) -> String {
         var hasher = SHA256()
         hasher.update(data: Data(kind.rawValue.utf8))

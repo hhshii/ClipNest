@@ -43,9 +43,13 @@ private final class KeyboardViewModel {
             return
         }
 
-        guard let text = UIPasteboard.general.string,
-              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard let text = UIPasteboard.general.string else {
             showToast("剪贴板暂无可收录文本")
+            return
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("clipnest-key:") else {
+            showToast(trimmed.hasPrefix("clipnest-key:") ? "同步密钥不会收录到历史" : "剪贴板暂无可收录文本")
             return
         }
 

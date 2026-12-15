@@ -4,8 +4,23 @@ import UIKit
 import WidgetKit
 
 enum ClipNestIntentHelper {
+    private static let pasteboardChangeCountKey = "clipnest.pasteboard.lastHandledChangeCount"
+
     static func sharedDefaults() -> UserDefaults {
         UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard
+    }
+
+    static func lastHandledPasteboardChangeCount() -> Int? {
+        let shared = sharedDefaults()
+        if let val = shared.object(forKey: pasteboardChangeCountKey) as? Int {
+            return val
+        }
+        return UserDefaults.standard.object(forKey: pasteboardChangeCountKey) as? Int
+    }
+
+    static func markPasteboardChangeCountHandled(_ count: Int) {
+        sharedDefaults().set(count, forKey: pasteboardChangeCountKey)
+        UserDefaults.standard.set(count, forKey: pasteboardChangeCountKey)
     }
 
     static func deviceID() -> String {
@@ -21,7 +36,19 @@ enum ClipNestIntentHelper {
         return fresh
     }
 
-    static func relayBlobClient() -> RelayBlobClient? {
+    static func isRelayEnabled() -> Bool {
+        let shared = sharedDefaults()
+        if let val = shared.object(forKey: "clipnest.sync.relay.enabled") as? Bool {
+            return val
+        }
+        if let val = UserDefaults.standard.object(forKey: "clipnest.sync.relay.enabled") as? Bool {
+            return val
+        }
+        return true
+    }
+
+    static func relayBlobClient(roomAuthToken: String? = nil) -> RelayBlobClient? {
+        guard isRelayEnabled() else { return nil }
         let shared = sharedDefaults()
         let rawURL = shared.string(forKey: "clipnest.sync.relay.url")
             ?? UserDefaults.standard.string(forKey: "clipnest.sync.relay.url")
@@ -29,13 +56,13 @@ enum ClipNestIntentHelper {
         guard let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
             return nil
         }
-        return RelayBlobClient(relayBaseURL: url)
+        return RelayBlobClient(relayBaseURL: url, roomAuthToken: roomAuthToken)
     }
 
     static func compressedJPEGData(from image: UIImage) -> Data? {
-        for quality in [0.82, 0.65, 0.45] {
+        for quality in [0.85, 0.72, 0.55, 0.35] {
             if let data = image.jpegData(compressionQuality: quality),
-               data.count <= 20 * 1024 * 1024 {
+               data.count <= 25 * 1024 * 1024 {
                 return data
             }
         }
@@ -68,40 +95,54 @@ struct SaveClipboardIntent: AppIntent {
         let crypto = E2EECrypto(keyProvider: KeychainKeyProvider(synchronizable: true))
         let deviceID = ClipNestIntentHelper.deviceID()
         let deviceName = await MainActor.run { UIDevice.current.name }
-        let blobClient = ClipNestIntentHelper.relayBlobClient()
+        let creds = try? crypto.sessionCredentials()
+        let blobClient = ClipNestIntentHelper.relayBlobClient(roomAuthToken: creds?.roomAuthToken)
 
-        let (pasteText, pasteImage): (String?, UIImage?) = await MainActor.run {
+        let (pasteText, pasteImage, changeCount): (String?, UIImage?, Int) = await MainActor.run {
             let pb = UIPasteboard.general
+            let count = pb.changeCount
             if pb.hasStrings || pb.hasURLs {
-                return (pb.string, nil)
+                return (pb.string, nil, count)
             }
             if pb.hasImages {
-                return (nil, pb.image)
+                return (nil, pb.image, count)
             }
-            return (pb.string, nil)
+            return (pb.string, nil, count)
         }
 
-        if let text = pasteText, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let classified = ContentClassifier.classify(text: text)
-            let item = ClipItem(
-                kind: classified.kind,
-                text: text,
-                originDeviceID: deviceID,
-                originDeviceName: deviceName,
-                tags: classified.tags
-            )
-            _ = try await store.upsert(item)
-            var synced = false
-            if let blobClient, let envelope = try? crypto.seal(item: item, senderDeviceID: deviceID) {
-                if (try? await blobClient.publishEnvelope(envelope)) != nil {
-                    synced = true
-                }
+        if let text = pasteText {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("clipnest-key:") {
+                ClipNestIntentHelper.markPasteboardChangeCountHandled(changeCount)
+                return .result(dialog: "同步密钥不会自动收录到剪贴板历史。")
             }
-            WidgetCenter.shared.reloadAllTimelines()
-            return .result(dialog: synced ? "已保存并同步到其他设备。" : "已保存到本地剪贴板历史。")
+            if !trimmed.isEmpty {
+                ClipNestIntentHelper.markPasteboardChangeCountHandled(changeCount)
+                let classified = ContentClassifier.classify(text: text)
+                let item = ClipItem(
+                    kind: classified.kind,
+                    text: text,
+                    originDeviceID: deviceID,
+                    originDeviceName: deviceName,
+                    tags: classified.tags
+                )
+                let outcome = try await store.upsert(item)
+                if case .ignoredDuplicate = outcome {
+                    return .result(dialog: "当前内容已是最新，无需重复同步。")
+                }
+                var synced = false
+                if let blobClient, let envelope = try? crypto.seal(item: item, senderDeviceID: deviceID) {
+                    if (try? await blobClient.publishEnvelope(envelope)) != nil {
+                        synced = true
+                    }
+                }
+                WidgetCenter.shared.reloadAllTimelines()
+                return .result(dialog: synced ? "已保存并同步到其他设备。" : "已保存到本地剪贴板历史。")
+            }
         }
 
         if let image = pasteImage, let jpeg = ClipNestIntentHelper.compressedJPEGData(from: image) {
+            ClipNestIntentHelper.markPasteboardChangeCountHandled(changeCount)
             let itemID = UUID()
             let localName = try mediaStore.save(data: jpeg, id: itemID, fileExtension: "jpg")
             let thumb = ClipNestIntentHelper.thumbnailJPEGData(from: image)
@@ -119,21 +160,38 @@ struct SaveClipboardIntent: AppIntent {
                 originDeviceName: deviceName,
                 tags: ["image"]
             )
-            _ = try await store.upsert(localItem)
+            let outcome = try await store.upsert(localItem)
+            if case .ignoredDuplicate = outcome {
+                mediaStore.delete(fileName: localName)
+                return .result(dialog: "该图片已同步，无需重复上传。")
+            }
 
             var synced = false
-            if let blobClient, let roomID = try? crypto.deriveRoomID() {
+            if let blobClient, let creds {
                 var wireItem = localItem
                 wireItem.localMediaFileName = nil
+                var uploadReady = true
                 if jpeg.count <= SyncCoordinator.inlineRelayThresholdBytes {
                     wireItem.payloadData = jpeg
-                } else if let encryptedBlob = try? crypto.sealBlob(jpeg) {
+                } else {
                     let blobID = itemID.uuidString.lowercased()
-                    try? await blobClient.uploadEncryptedBlob(encryptedBlob, roomID: roomID, blobID: blobID)
-                    wireItem.remoteBlobID = blobID
+                    let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
+                    do {
+                        let encryptedBlob = try crypto.sealBlob(jpeg, authenticating: aad)
+                        try await blobClient.uploadEncryptedBlob(
+                            encryptedBlob,
+                            roomID: creds.roomID,
+                            blobID: blobID,
+                            roomAuthToken: creds.roomAuthToken
+                        )
+                        wireItem.remoteBlobID = blobID
+                    } catch {
+                        uploadReady = false
+                    }
                 }
-                if let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID),
-                   (try? await blobClient.publishEnvelope(envelope)) != nil {
+                if uploadReady,
+                   let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID),
+                   (try? await blobClient.publishEnvelope(envelope, roomAuthToken: creds.roomAuthToken)) != nil {
                     synced = true
                 }
             }
@@ -158,20 +216,26 @@ struct PullLatestClipIntent: AppIntent {
         let crypto = E2EECrypto(keyProvider: KeychainKeyProvider(synchronizable: true))
         let deviceID = ClipNestIntentHelper.deviceID()
 
-        guard let blobClient = ClipNestIntentHelper.relayBlobClient(),
-              let roomID = try? crypto.deriveRoomID() else {
-            return .result(dialog: "同步中继尚未配置。")
+        guard let creds = try? crypto.sessionCredentials(),
+              let blobClient = ClipNestIntentHelper.relayBlobClient(roomAuthToken: creds.roomAuthToken) else {
+            return .result(dialog: "同步中继尚未启用或配置。")
         }
 
-        let envelopes = (try? await blobClient.fetchRecentEnvelopes(roomID: roomID, deviceID: deviceID)) ?? []
+        let envelopes = (try? await blobClient.fetchRecentEnvelopes(
+            roomID: creds.roomID,
+            deviceID: deviceID,
+            roomAuthToken: creds.roomAuthToken
+        )) ?? []
         var latestItem: ClipItem?
 
         for envelope in envelopes {
             guard envelope.senderDeviceID != deviceID,
+                  envelope.roomID.lowercased() == creds.roomID.lowercased(),
                   var item = try? crypto.open(envelope: envelope),
                   item.originDeviceID != deviceID else {
                 continue
             }
+            item.localMediaFileName = nil
             if let raw = item.payloadData, (item.kind == .image || item.kind == .video || item.kind == .file) {
                 let ext = MediaFileStore.fileExtension(for: item.kind, mimeType: item.mediaMimeType, fileName: item.mediaFileName)
                 if let savedName = try? mediaStore.save(data: raw, id: item.id, fileExtension: ext) {
@@ -193,17 +257,26 @@ struct PullLatestClipIntent: AppIntent {
 
         // Download encrypted blob on demand if it's an image stored remotely.
         if newest.kind == .image, newest.localMediaFileName == nil, let blobID = newest.remoteBlobID {
-            if let encrypted = try? await blobClient.downloadEncryptedBlob(roomID: roomID, blobID: blobID),
-               let plain = try? crypto.openBlob(encrypted),
+            let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
+            if let encrypted = try? await blobClient.downloadEncryptedBlob(
+                roomID: creds.roomID,
+                blobID: blobID,
+                roomAuthToken: creds.roomAuthToken
+            ),
+               let plain = try? crypto.openBlob(encrypted, authenticating: aad),
+               ClipItem.computeHash(kind: newest.kind, text: nil, payloadData: plain) == newest.contentHash,
                let savedName = try? mediaStore.save(data: plain, id: newest.id, fileExtension: "jpg") {
                 newest.localMediaFileName = savedName
-                newest.updatedAt = Date()
-                _ = try? await store.upsert(newest)
+                _ = try? await store.updateLocalMedia(id: newest.id, localMediaFileName: savedName, mediaByteSize: plain.count)
             }
         }
 
         if let text = newest.text {
-            await MainActor.run { UIPasteboard.general.string = text }
+            let count = await MainActor.run {
+                UIPasteboard.general.string = text
+                return UIPasteboard.general.changeCount
+            }
+            ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
             WidgetCenter.shared.reloadAllTimelines()
             return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的文本，可直接粘贴。")
         }
@@ -212,7 +285,11 @@ struct PullLatestClipIntent: AppIntent {
            let localName = newest.localMediaFileName,
            let data = mediaStore.loadData(fileName: localName),
            let image = UIImage(data: data) {
-            await MainActor.run { UIPasteboard.general.image = image }
+            let count = await MainActor.run {
+                UIPasteboard.general.image = image
+                return UIPasteboard.general.changeCount
+            }
+            ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
             WidgetCenter.shared.reloadAllTimelines()
             return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的图片，可直接粘贴。")
         }
@@ -251,12 +328,20 @@ struct CopyClipByIDIntent: AppIntent {
         }
 
         if let text = item.text {
-            await MainActor.run { UIPasteboard.general.string = text }
+            let count = await MainActor.run {
+                UIPasteboard.general.string = text
+                return UIPasteboard.general.changeCount
+            }
+            ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
         } else if item.kind == .image,
                   let localName = item.localMediaFileName,
                   let data = mediaStore.loadData(fileName: localName),
                   let image = UIImage(data: data) {
-            await MainActor.run { UIPasteboard.general.image = image }
+            let count = await MainActor.run {
+                UIPasteboard.general.image = image
+                return UIPasteboard.general.changeCount
+            }
+            ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
         }
         return .result()
     }

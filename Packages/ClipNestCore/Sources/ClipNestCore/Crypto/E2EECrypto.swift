@@ -1,9 +1,11 @@
+import CommonCrypto
 import CryptoKit
 import Foundation
 import Security
 
 public enum E2EEError: Error, Equatable, Sendable {
     case invalidMasterKey
+    case passphraseTooShort(minimumLength: Int)
     case encryptionFailed
     case decryptionFailed
     case unsupportedEnvelopeVersion(Int)
@@ -81,8 +83,32 @@ public struct KeychainKeyProvider: MutableMasterKeyProvider, Sendable {
 
     public func replaceMasterKey(_ rawData: Data) throws {
         guard rawData.count == 32 else { throw E2EEError.invalidMasterKey }
-        deleteExistingKeys()
-        try saveKey(SymmetricKey(data: rawData))
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+        if synchronizable {
+            query[kSecAttrSynchronizable as String] = kSecAttrSynchronizableAny
+        }
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+
+        let attributesToUpdate: [String: Any] = [
+            kSecValueData as String: rawData,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlock,
+        ]
+        let updateStatus = SecItemUpdate(query as CFDictionary, attributesToUpdate as CFDictionary)
+        if updateStatus == errSecSuccess {
+            return
+        }
+        if updateStatus == errSecItemNotFound {
+            try saveKey(SymmetricKey(data: rawData))
+            return
+        }
+        throw E2EEError.keychainFailure(updateStatus)
     }
 
     private func loadKey() throws -> SymmetricKey? {
@@ -153,23 +179,51 @@ public struct KeychainKeyProvider: MutableMasterKeyProvider, Sendable {
 }
 
 public struct E2EECrypto: Sendable {
+    public static let minimumPassphraseLength = 8
+    public static let passphrasePBKDF2Iterations: UInt32 = 600_000
+
     private let keyProvider: any MasterKeyProvider
 
     public init(keyProvider: any MasterKeyProvider) {
         self.keyProvider = keyProvider
     }
 
-    /// Derives a 256-bit master key deterministically from a user-chosen sync passphrase.
-    public static func deriveMasterKeyData(fromPassphrase passphrase: String) -> Data {
+    /// Derives a 256-bit master key deterministically from a user-chosen sync passphrase
+    /// using PBKDF2-HMAC-SHA256 (600,000 iterations) to resist offline brute-force attacks.
+    /// Fails closed if CommonCrypto returns an error.
+    public static func deriveMasterKeyData(
+        fromPassphrase passphrase: String,
+        iterations: UInt32 = passphrasePBKDF2Iterations
+    ) throws -> Data {
         let normalized = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        let inputKey = SymmetricKey(data: Data(normalized.utf8))
-        let derived = HKDF<SHA256>.deriveKey(
-            inputKeyMaterial: inputKey,
-            salt: Data("clipnest.passphrase.salt.v1".utf8),
-            info: Data("clipnest.master.key".utf8),
-            outputByteCount: 32
-        )
-        return derived.withUnsafeBytes { Data($0) }
+        guard !normalized.isEmpty else {
+            throw E2EEError.invalidMasterKey
+        }
+        let passwordData = Data(normalized.utf8)
+        let saltData = Data("clipnest.passphrase.pbkdf2.salt.v2".utf8)
+        let derivedCount = 32
+        var derivedBytes = [UInt8](repeating: 0, count: derivedCount)
+
+        let status = passwordData.withUnsafeBytes { passwordRaw in
+            saltData.withUnsafeBytes { saltRaw in
+                CCKeyDerivationPBKDF(
+                    CCPBKDFAlgorithm(kCCPBKDF2),
+                    passwordRaw.bindMemory(to: Int8.self).baseAddress,
+                    passwordData.count,
+                    saltRaw.bindMemory(to: UInt8.self).baseAddress,
+                    saltData.count,
+                    CCPseudoRandomAlgorithm(kCCPRFHmacAlgSHA256),
+                    iterations,
+                    &derivedBytes,
+                    derivedCount
+                )
+            }
+        }
+
+        guard status == kCCSuccess else {
+            throw E2EEError.encryptionFailed
+        }
+        return Data(derivedBytes)
     }
 
     public func exportMasterKeyBase64() throws -> String {
@@ -190,21 +244,38 @@ public struct E2EECrypto: Sendable {
 
     public func applyPassphrase(_ passphrase: String) throws {
         let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { throw E2EEError.invalidMasterKey }
+        guard trimmed.count >= Self.minimumPassphraseLength else {
+            throw E2EEError.passphraseTooShort(minimumLength: Self.minimumPassphraseLength)
+        }
         guard let mutable = keyProvider as? any MutableMasterKeyProvider else {
             throw E2EEError.invalidMasterKey
         }
-        try mutable.replaceMasterKey(Self.deriveMasterKeyData(fromPassphrase: trimmed))
+        try mutable.replaceMasterKey(try Self.deriveMasterKeyData(fromPassphrase: trimmed))
     }
 
-    /// Derives a privacy-preserving room identifier for relay routing without exposing the key.
+    /// Derives a self-verifying room identifier: first 48 hex chars of `SHA256(roomAuthToken)`.
+    /// Relay verifies `SHA256(X-ClipNest-Room-Auth).prefix(48) == roomID` statelessly at the edge,
+    /// preventing room capture without exposing `encKey` or requiring TOFU state.
     public func deriveRoomID() throws -> String {
         let masterKey = try keyProvider.loadOrCreateMasterKey()
+        return Self.deriveRoomID(from: masterKey)
+    }
+
+    /// Derives an independent 256-bit authentication token for Relay room access control.
+    /// Cryptographically separated from `encKey` and `blobKey` via HKDF domain separation.
+    public func deriveRoomAuthToken() throws -> String {
+        let masterKey = try keyProvider.loadOrCreateMasterKey()
+        return Self.deriveRoomAuthToken(from: masterKey)
+    }
+
+    /// Separate Bonjour discovery tag derived via HKDF so LAN TXT records never leak a `roomID` prefix.
+    public func lanRoomTag() -> String? {
+        guard let masterKey = try? keyProvider.loadOrCreateMasterKey() else { return nil }
         let derived = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: masterKey,
-            salt: Data("clipnest.room.salt.v1".utf8),
-            info: Data("clipnest.room.id".utf8),
-            outputByteCount: 24
+            salt: Data("clipnest.lan.tag.salt.v1".utf8),
+            info: Data("clipnest.lan.tag".utf8),
+            outputByteCount: 6
         )
         return derived.withUnsafeBytes { bytes in
             bytes.map { String(format: "%02x", $0) }.joined()
@@ -216,9 +287,16 @@ public struct E2EECrypto: Sendable {
         return String(roomID.prefix(8)).uppercased()
     }
 
+    /// Derives a consistent credential bundle from a single master-key snapshot to avoid split generations during key rotation.
+    public func sessionCredentials() throws -> (roomID: String, roomAuthToken: String) {
+        let masterKey = try keyProvider.loadOrCreateMasterKey()
+        return (Self.deriveRoomID(from: masterKey), Self.deriveRoomAuthToken(from: masterKey))
+    }
+
     public func seal(item: ClipItem, senderDeviceID: String) throws -> SyncEnvelope {
-        let encKey = try deriveEncryptionKey()
-        let roomID = try deriveRoomID()
+        let masterKey = try keyProvider.loadOrCreateMasterKey()
+        let encKey = Self.deriveEncryptionKey(from: masterKey)
+        let roomID = Self.deriveRoomID(from: masterKey)
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let plaintext = try encoder.encode(item)
@@ -240,7 +318,8 @@ public struct E2EECrypto: Sendable {
         guard envelope.version == SyncEnvelope.currentVersion else {
             throw E2EEError.unsupportedEnvelopeVersion(envelope.version)
         }
-        let encKey = try deriveEncryptionKey()
+        let masterKey = try keyProvider.loadOrCreateMasterKey()
+        let encKey = Self.deriveEncryptionKey(from: masterKey)
         do {
             let sealedBox = try AES.GCM.SealedBox(combined: envelope.ciphertext)
             let plaintext = try AES.GCM.open(sealedBox, using: encKey)
@@ -252,33 +331,74 @@ public struct E2EECrypto: Sendable {
         }
     }
 
-    /// Encrypts an arbitrary media binary (image/video) with AES-256-GCM before uploading to Relay blob storage.
-    public func sealBlob(_ data: Data) throws -> Data {
-        let encKey = try deriveEncryptionKey()
-        let sealedBox = try AES.GCM.seal(data, using: encKey)
+    /// Encrypts an arbitrary media binary (image/video) with a domain-separated AES-256-GCM blob key
+    /// and optional AAD context (e.g., `roomID:blobID`) to prevent blob substitution attacks.
+    public func sealBlob(_ data: Data, authenticating aad: Data? = nil) throws -> Data {
+        let masterKey = try keyProvider.loadOrCreateMasterKey()
+        let blobKey = Self.deriveBlobKey(from: masterKey)
+        let sealedBox: AES.GCM.SealedBox
+        if let aad, !aad.isEmpty {
+            sealedBox = try AES.GCM.seal(data, using: blobKey, authenticating: aad)
+        } else {
+            sealedBox = try AES.GCM.seal(data, using: blobKey)
+        }
         guard let combined = sealedBox.combined else {
             throw E2EEError.encryptionFailed
         }
         return combined
     }
 
-    /// Decrypts an AES-256-GCM media binary downloaded from Relay blob storage.
-    public func openBlob(_ ciphertext: Data) throws -> Data {
-        let encKey = try deriveEncryptionKey()
+    /// Decrypts a domain-separated AES-256-GCM media binary downloaded from Relay blob storage.
+    public func openBlob(_ ciphertext: Data, authenticating aad: Data? = nil) throws -> Data {
+        let masterKey = try keyProvider.loadOrCreateMasterKey()
+        let blobKey = Self.deriveBlobKey(from: masterKey)
         do {
             let sealedBox = try AES.GCM.SealedBox(combined: ciphertext)
-            return try AES.GCM.open(sealedBox, using: encKey)
+            if let aad, !aad.isEmpty {
+                return try AES.GCM.open(sealedBox, using: blobKey, authenticating: aad)
+            }
+            return try AES.GCM.open(sealedBox, using: blobKey)
         } catch {
             throw E2EEError.decryptionFailed
         }
     }
 
-    private func deriveEncryptionKey() throws -> SymmetricKey {
-        let masterKey = try keyProvider.loadOrCreateMasterKey()
-        return HKDF<SHA256>.deriveKey(
+    public static func blobAAD(roomID: String, blobID: String) -> Data {
+        Data("clipnest.blob:\(roomID.lowercased()):\(blobID.lowercased())".utf8)
+    }
+
+    private static func deriveRoomAuthToken(from masterKey: SymmetricKey) -> String {
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: masterKey,
+            salt: Data("clipnest.room.auth.salt.v1".utf8),
+            info: Data("clipnest.room.auth".utf8),
+            outputByteCount: 32
+        )
+        return derived.withUnsafeBytes { bytes in
+            bytes.map { String(format: "%02x", $0) }.joined()
+        }
+    }
+
+    private static func deriveRoomID(from masterKey: SymmetricKey) -> String {
+        let authToken = deriveRoomAuthToken(from: masterKey)
+        let digest = SHA256.hash(data: Data(authToken.utf8))
+        return digest.prefix(24).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func deriveEncryptionKey(from masterKey: SymmetricKey) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
             inputKeyMaterial: masterKey,
             salt: Data("clipnest.e2ee.salt.v1".utf8),
             info: Data("clipnest.aesgcm.v1".utf8),
+            outputByteCount: 32
+        )
+    }
+
+    private static func deriveBlobKey(from masterKey: SymmetricKey) -> SymmetricKey {
+        HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: masterKey,
+            salt: Data("clipnest.blob.salt.v1".utf8),
+            info: Data("clipnest.blob.aes256gcm".utf8),
             outputByteCount: 32
         )
     }

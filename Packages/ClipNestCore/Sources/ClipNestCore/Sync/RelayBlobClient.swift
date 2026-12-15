@@ -10,9 +10,10 @@ public enum RelayBlobError: Error, Sendable, Equatable {
 /// and publishing single envelopes (`POST /publish`) from short-lived extensions (Share Extension / App Intents).
 public struct RelayBlobClient: Sendable {
     public let httpBaseURL: URL
+    private let roomAuthToken: String?
     private let session: URLSession
 
-    public init?(relayBaseURL: URL, session: URLSession = .shared) {
+    public init?(relayBaseURL: URL, roomAuthToken: String? = nil, session: URLSession = .shared) {
         guard var components = URLComponents(url: relayBaseURL, resolvingAgainstBaseURL: false),
               let scheme = components.scheme?.lowercased(),
               let host = components.host,
@@ -32,10 +33,23 @@ public struct RelayBlobClient: Sendable {
         components.fragment = nil
         guard let normalized = components.url else { return nil }
         self.httpBaseURL = normalized
+        self.roomAuthToken = roomAuthToken
         self.session = session
     }
 
-    public func uploadEncryptedBlob(_ ciphertext: Data, roomID: String, blobID: String) async throws {
+    private func applyAuthHeader(to request: inout URLRequest, overrideToken: String?) {
+        let token = (overrideToken ?? roomAuthToken)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let token, !token.isEmpty {
+            request.setValue(token, forHTTPHeaderField: "X-ClipNest-Room-Auth")
+        }
+    }
+
+    public func uploadEncryptedBlob(
+        _ ciphertext: Data,
+        roomID: String,
+        blobID: String,
+        roomAuthToken overrideToken: String? = nil
+    ) async throws {
         let url = httpBaseURL
             .appendingPathComponent("blob")
             .appendingPathComponent(roomID)
@@ -43,6 +57,7 @@ public struct RelayBlobClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "PUT"
         request.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(to: &request, overrideToken: overrideToken)
         request.timeoutInterval = 120
 
         let (_, response) = try await session.upload(for: request, from: ciphertext)
@@ -54,13 +69,18 @@ public struct RelayBlobClient: Sendable {
         }
     }
 
-    public func downloadEncryptedBlob(roomID: String, blobID: String) async throws -> Data {
+    public func downloadEncryptedBlob(
+        roomID: String,
+        blobID: String,
+        roomAuthToken overrideToken: String? = nil
+    ) async throws -> Data {
         let url = httpBaseURL
             .appendingPathComponent("blob")
             .appendingPathComponent(roomID)
             .appendingPathComponent(blobID)
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        applyAuthHeader(to: &request, overrideToken: overrideToken)
         request.timeoutInterval = 120
 
         let (data, response) = try await session.data(for: request)
@@ -74,7 +94,7 @@ public struct RelayBlobClient: Sendable {
     }
 
     /// Publishes an encrypted envelope via HTTP POST (ideal for Share Extension / App Intents without a long-lived WebSocket).
-    public func publishEnvelope(_ envelope: SyncEnvelope) async throws {
+    public func publishEnvelope(_ envelope: SyncEnvelope, roomAuthToken overrideToken: String? = nil) async throws {
         guard var components = URLComponents(url: httpBaseURL, resolvingAgainstBaseURL: false) else {
             throw RelayBlobError.invalidBaseURL
         }
@@ -94,6 +114,7 @@ public struct RelayBlobClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyAuthHeader(to: &request, overrideToken: overrideToken)
         request.timeoutInterval = 30
 
         let (_, response) = try await session.upload(for: request, from: body)
@@ -106,7 +127,11 @@ public struct RelayBlobClient: Sendable {
     }
 
     /// Fetches hot-cached recent encrypted envelopes over HTTP GET (used by Widgets & App Intents for instant pull).
-    public func fetchRecentEnvelopes(roomID: String, deviceID: String) async throws -> [SyncEnvelope] {
+    public func fetchRecentEnvelopes(
+        roomID: String,
+        deviceID: String,
+        roomAuthToken overrideToken: String? = nil
+    ) async throws -> [SyncEnvelope] {
         guard var components = URLComponents(url: httpBaseURL, resolvingAgainstBaseURL: false) else {
             throw RelayBlobError.invalidBaseURL
         }
@@ -121,6 +146,7 @@ public struct RelayBlobClient: Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
+        applyAuthHeader(to: &request, overrideToken: overrideToken)
         request.timeoutInterval = 15
 
         let (data, response) = try await session.data(for: request)

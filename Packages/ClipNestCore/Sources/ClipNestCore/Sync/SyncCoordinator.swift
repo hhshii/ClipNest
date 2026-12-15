@@ -46,8 +46,9 @@ public struct SyncDeliveryReport: Equatable, Sendable {
 /// Orchestrates local persistence, E2EE encryption, multi-transport routing (LAN + Relay + CloudKit + Encrypted Media Blobs),
 /// and UUID-based deduplication across all devices.
 public actor SyncCoordinator {
-    /// Payloads larger than 2 MiB are offloaded to encrypted Relay blob storage instead of inline WebSocket JSON.
-    public static let inlineRelayThresholdBytes = 2 * 1024 * 1024
+    /// Payloads larger than 384 KiB are offloaded to encrypted Relay blob storage so nested Base64 + AES-GCM
+    /// envelopes always stay safely below Cloudflare Workers' 1 MiB WebSocket message cap.
+    public static let inlineRelayThresholdBytes = 384 * 1024
 
     public let deviceID: String
     public let deviceName: String
@@ -63,6 +64,8 @@ public actor SyncCoordinator {
     private var onDiagnosticEvent: (@Sendable (SyncDiagnosticEvent) async -> Void)?
 
     private var listenerTasks: [Task<Void, Never>] = []
+    private var inFlightBlobDownloads: [UUID: Task<URL?, Never>] = [:]
+    private var isStopped = false
 
     public init(
         deviceID: String,
@@ -104,6 +107,7 @@ public actor SyncCoordinator {
     }
 
     public func start() async {
+        isStopped = false
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
         for transport in allTransports {
             try? await transport.start()
@@ -119,10 +123,15 @@ public actor SyncCoordinator {
     }
 
     public func stop() async {
+        isStopped = true
         for task in listenerTasks {
             task.cancel()
         }
         listenerTasks.removeAll()
+        for task in inFlightBlobDownloads.values {
+            task.cancel()
+        }
+        inFlightBlobDownloads.removeAll()
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
         for transport in allTransports {
             await transport.stop()
@@ -131,6 +140,16 @@ public actor SyncCoordinator {
 
     /// Captures a new local text item, saves it locally, and routes it through available transports.
     public func captureLocalText(_ text: String, expiresAt: Date? = nil) async throws -> SyncDeliveryReport {
+        if ClipItem.isExcludedSecretText(text) {
+            let skipped = ClipItem(
+                kind: .text,
+                text: nil,
+                originDeviceID: deviceID,
+                originDeviceName: deviceName,
+                expiresAt: expiresAt
+            )
+            return SyncDeliveryReport(item: skipped, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
         let classification = ContentClassifier.classify(text: text)
         let item = ClipItem(
             kind: classification.kind,
@@ -217,53 +236,91 @@ public actor SyncCoordinator {
             return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
 
-        var channelsUsed: Set<SyncChannelKind> = []
+        // Dispatch LAN and Relay concurrently so a slow peer on one transport never blocks the other.
+        let lan = lanTransport
+        let relay = relayTransport
+        let activeBlobClient = blobClient
+        let activeCrypto = crypto
+        let senderID = deviceID
 
-        // 1. LAN direct: embed full media bytes directly (up to 100 MiB over local Wi-Fi).
-        if let lan = lanTransport, await lan.isAvailable() {
+        async let lanSucceeded: Bool = {
+            guard let lan, await lan.isAvailable() else { return false }
             var lanItem = storedItem
             lanItem.payloadData = data
             lanItem.localMediaFileName = nil
-            if let lanEnvelope = try? crypto.seal(item: lanItem, senderDeviceID: deviceID) {
-                do {
-                    try await lan.send(lanEnvelope)
-                    channelsUsed.insert(.lan)
-                } catch {
-                    // Continue to relay below.
-                }
+            guard let lanEnvelope = try? activeCrypto.seal(item: lanItem, senderDeviceID: senderID) else {
+                return false
             }
-        }
+            do {
+                try await lan.send(lanEnvelope)
+                return true
+            } catch {
+                return false
+            }
+        }()
 
-        // 2. Relay: inline if <= 2 MiB; otherwise upload E2EE ciphertext blob & send lightweight thumbnail pointer.
-        if let relay = relayTransport, await relay.isAvailable() {
+        async let relayResult: (Bool, String?) = {
+            let wsAvailable = if let relay { await relay.isAvailable() } else { false }
+            guard wsAvailable || activeBlobClient != nil else { return (false, nil) }
             do {
                 var relayItem = storedItem
                 relayItem.localMediaFileName = nil
+                let creds = try activeCrypto.sessionCredentials()
 
                 if data.count <= Self.inlineRelayThresholdBytes {
                     relayItem.payloadData = data
-                } else if let blobClient {
-                    let roomID = try crypto.deriveRoomID()
+                } else if let activeBlobClient {
                     let blobID = itemID.uuidString.lowercased()
-                    let encryptedBlob = try crypto.sealBlob(data)
-                    try await blobClient.uploadEncryptedBlob(encryptedBlob, roomID: roomID, blobID: blobID)
+                    let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
+                    let encryptedBlob = try activeCrypto.sealBlob(data, authenticating: aad)
+                    try await activeBlobClient.uploadEncryptedBlob(
+                        encryptedBlob,
+                        roomID: creds.roomID,
+                        blobID: blobID,
+                        roomAuthToken: creds.roomAuthToken
+                    )
                     relayItem.payloadData = nil
                     relayItem.remoteBlobID = blobID
                 } else {
                     throw SyncTransportError.sendFailed("Relay blob client not configured for large media")
                 }
 
-                let relayEnvelope = try crypto.seal(item: relayItem, senderDeviceID: deviceID)
-                try await relay.send(relayEnvelope)
-                channelsUsed.insert(.relay)
+                let relayEnvelope = try activeCrypto.seal(item: relayItem, senderDeviceID: senderID)
+                if let relay, wsAvailable {
+                    do {
+                        try await relay.send(relayEnvelope)
+                        return (true, nil)
+                    } catch {
+                        // Fall through to HTTPS /publish below if WebSocket failed mid-flight.
+                    }
+                }
+                if let activeBlobClient {
+                    try await activeBlobClient.publishEnvelope(relayEnvelope, roomAuthToken: creds.roomAuthToken)
+                    return (true, nil)
+                }
+                return (false, "Relay 未连接")
+            } catch RelayBlobError.httpStatus(413) {
+                return (false, "媒体超过公网中继单文件上限，同 Wi-Fi 下可走局域网直传")
+            } catch RelayBlobError.httpStatus(429) {
+                return (false, "同步过于频繁，请稍后再试")
             } catch {
-                await onDiagnosticEvent?(.mediaTransferFailed(itemID: itemID, reason: error.localizedDescription))
+                return (false, error.localizedDescription)
             }
+        }()
+
+        let (didLAN, (didRelay, relayErrorReason)) = await (lanSucceeded, relayResult)
+        var channelsUsed: Set<SyncChannelKind> = []
+        if didLAN { channelsUsed.insert(.lan) }
+        if didRelay { channelsUsed.insert(.relay) }
+        if !didRelay, let relayErrorReason {
+            await onDiagnosticEvent?(.mediaTransferFailed(itemID: itemID, reason: relayErrorReason))
         }
 
         let primaryRealtime: SyncChannelKind? = channelsUsed.contains(.lan)
             ? .lan
             : (channelsUsed.contains(.relay) ? .relay : nil)
+
+        await pruneOrphanMediaFiles()
 
         return SyncDeliveryReport(
             item: storedItem,
@@ -274,45 +331,73 @@ public actor SyncCoordinator {
     }
 
     public func captureLocalItem(_ item: ClipItem) async throws -> SyncDeliveryReport {
+        if let text = item.text, ClipItem.isExcludedSecretText(text) {
+            return SyncDeliveryReport(item: item, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
         let outcome = try await store.upsert(item)
         if case .ignoredDuplicate(let existing) = outcome {
             return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
 
-        let envelope = try crypto.seal(item: item, senderDeviceID: deviceID)
-        var channelsUsed: Set<SyncChannelKind> = []
+        var wireItem = item
+        wireItem.localMediaFileName = nil
+        let envelope = try crypto.seal(item: wireItem, senderDeviceID: deviceID)
 
-        if let lan = lanTransport, await lan.isAvailable() {
+        let lan = lanTransport
+        let relay = relayTransport
+        let activeBlobClient = blobClient
+        let activeCrypto = crypto
+        let cloud = cloudKitTransport
+
+        async let didLAN: Bool = {
+            guard let lan, await lan.isAvailable() else { return false }
             do {
                 try await lan.send(envelope)
-                channelsUsed.insert(.lan)
+                return true
             } catch {
-                // Continue to relay below.
+                return false
             }
-        }
+        }()
 
-        if let relay = relayTransport, await relay.isAvailable() {
-            do {
-                try await relay.send(envelope)
-                channelsUsed.insert(.relay)
-            } catch {
-                // Non-fatal if LAN succeeded or offline.
+        async let didRelay: Bool = {
+            if let relay, await relay.isAvailable() {
+                do {
+                    try await relay.send(envelope)
+                    return true
+                } catch {
+                    // Fall back to HTTPS POST /publish if WebSocket send fails or is half-open.
+                }
             }
-        }
+            if let activeBlobClient {
+                let roomAuth = try? activeCrypto.deriveRoomAuthToken()
+                do {
+                    try await activeBlobClient.publishEnvelope(envelope, roomAuthToken: roomAuth)
+                    return true
+                } catch {
+                    return false
+                }
+            }
+            return false
+        }()
+
+        async let didCloud: Bool = {
+            guard let cloud, await cloud.isAvailable() else { return false }
+            do {
+                try await cloud.send(envelope)
+                return true
+            } catch {
+                return false
+            }
+        }()
+
+        let (lanOK, relayOK, archived) = await (didLAN, didRelay, didCloud)
+        var channelsUsed: Set<SyncChannelKind> = []
+        if lanOK { channelsUsed.insert(.lan) }
+        if relayOK { channelsUsed.insert(.relay) }
 
         let primaryRealtime: SyncChannelKind? = channelsUsed.contains(.lan)
             ? .lan
             : (channelsUsed.contains(.relay) ? .relay : nil)
-
-        var archived = false
-        if let cloud = cloudKitTransport, await cloud.isAvailable() {
-            do {
-                try await cloud.send(envelope)
-                archived = true
-            } catch {
-                archived = false
-            }
-        }
 
         return SyncDeliveryReport(
             item: item,
@@ -326,11 +411,20 @@ public actor SyncCoordinator {
         // Ignore self-originated echoes.
         guard envelope.senderDeviceID != deviceID else { return }
 
+        // Silently ignore envelopes destined for another room (e.g., strangers on shared Wi-Fi).
+        if let expectedRoomID = try? crypto.deriveRoomID(),
+           envelope.roomID.lowercased() != expectedRoomID.lowercased() {
+            return
+        }
+
         guard var item = try? crypto.open(envelope: envelope) else {
             await onDiagnosticEvent?(.decryptionFailed(senderDeviceID: envelope.senderDeviceID, channel: channel))
             return
         }
         guard item.originDeviceID != deviceID else { return }
+
+        // Strip local-only filesystem references supplied by remote peers to prevent local path injection.
+        item.localMediaFileName = nil
 
         // Persist inline binary payloads into MediaFileStore so clips-v1.json stays lightweight.
         if let rawData = item.payloadData, (item.kind == .image || item.kind == .video || item.kind == .file) {
@@ -343,6 +437,16 @@ public actor SyncCoordinator {
         }
 
         guard let outcome = try? await store.upsert(item) else {
+            if let savedName = item.localMediaFileName {
+                mediaStore.delete(fileName: savedName)
+            }
+            return
+        }
+
+        if case .ignoredDuplicate = outcome {
+            if let savedName = item.localMediaFileName {
+                mediaStore.delete(fileName: savedName)
+            }
             return
         }
 
@@ -350,9 +454,7 @@ public actor SyncCoordinator {
             await onRemoteItemReceived?(saved, channel)
             // If full media lives in remote encrypted blob storage, eagerly download & decrypt in background.
             if saved.localMediaFileName == nil, let blobID = saved.remoteBlobID {
-                Task { [weak self] in
-                    await self?.downloadAndAttachBlob(for: saved, blobID: blobID)
-                }
+                startCoalescedBlobDownload(for: saved, blobID: blobID)
             }
         }
     }
@@ -368,31 +470,91 @@ public actor SyncCoordinator {
             }
         }
         if let blobID = item.remoteBlobID {
-            return await downloadAndAttachBlob(for: item, blobID: blobID)
+            let task = startCoalescedBlobDownload(for: item, blobID: blobID)
+            return await task.value
         }
         return nil
     }
 
+    public func cancelMediaDownload(for itemID: UUID) {
+        inFlightBlobDownloads[itemID]?.cancel()
+        inFlightBlobDownloads.removeValue(forKey: itemID)
+    }
+
+    @discardableResult
+    private func startCoalescedBlobDownload(for item: ClipItem, blobID: String) -> Task<URL?, Never> {
+        if let existing = inFlightBlobDownloads[item.id] {
+            return existing
+        }
+        let task = Task<URL?, Never> { [weak self] in
+            guard let self else { return nil }
+            let url = await self.downloadAndAttachBlob(for: item, blobID: blobID)
+            await self.clearInFlightDownload(for: item.id)
+            return url
+        }
+        inFlightBlobDownloads[item.id] = task
+        return task
+    }
+
+    private func clearInFlightDownload(for itemID: UUID) {
+        inFlightBlobDownloads.removeValue(forKey: itemID)
+    }
+
     @discardableResult
     private func downloadAndAttachBlob(for item: ClipItem, blobID: String) async -> URL? {
-        guard let blobClient, let roomID = try? crypto.deriveRoomID() else { return nil }
+        guard !isStopped, !Task.isCancelled else { return nil }
+        guard let blobClient,
+              let creds = try? crypto.sessionCredentials() else {
+            return nil
+        }
         do {
-            let encrypted = try await blobClient.downloadEncryptedBlob(roomID: roomID, blobID: blobID)
-            let plaintext = try crypto.openBlob(encrypted)
+            let encrypted = try await blobClient.downloadEncryptedBlob(
+                roomID: creds.roomID,
+                blobID: blobID,
+                roomAuthToken: creds.roomAuthToken
+            )
+            guard !isStopped, !Task.isCancelled else { return nil }
+
+            let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
+            let plaintext = try crypto.openBlob(encrypted, authenticating: aad)
+
+            // Verify blob integrity against the authenticated ClipItem's contentHash.
+            let actualHash = ClipItem.computeHash(kind: item.kind, text: nil, payloadData: plaintext)
+            guard actualHash == item.contentHash else {
+                await onDiagnosticEvent?(.mediaTransferFailed(itemID: item.id, reason: "媒体哈希校验失败，已拒绝写入"))
+                return nil
+            }
+
             let ext = MediaFileStore.fileExtension(for: item.kind, mimeType: item.mediaMimeType, fileName: item.mediaFileName)
             let savedName = try mediaStore.save(data: plaintext, id: item.id, fileExtension: ext)
 
-            var updated = item
-            updated.localMediaFileName = savedName
-            updated.mediaByteSize = plaintext.count
-            updated.updatedAt = Date()
-            _ = try? await store.upsert(updated)
+            // Update existing record only — never resurrect an item deleted while downloading.
+            guard let updated = try? await store.updateLocalMedia(
+                id: item.id,
+                localMediaFileName: savedName,
+                mediaByteSize: plaintext.count
+            ), updated.localMediaFileName == savedName else {
+                mediaStore.delete(fileName: savedName)
+                return nil
+            }
+
+            guard !isStopped, !Task.isCancelled else { return nil }
             await onDiagnosticEvent?(.mediaReady(itemID: item.id, localFileName: savedName))
             return mediaStore.fileURL(for: savedName)
         } catch {
-            await onDiagnosticEvent?(.mediaTransferFailed(itemID: item.id, reason: error.localizedDescription))
+            if !Task.isCancelled && !isStopped {
+                await onDiagnosticEvent?(.mediaTransferFailed(itemID: item.id, reason: error.localizedDescription))
+            }
             return nil
         }
+    }
+
+    public func pruneOrphanMediaFiles() async {
+        guard let items = try? await store.list(limit: nil, query: nil, pinnedOnly: false) else {
+            return
+        }
+        let referenced = Set(items.compactMap(\.localMediaFileName))
+        mediaStore.pruneOrphans(keeping: referenced)
     }
 
     public func recentItems(limit: Int = 50, query: String? = nil, pinnedOnly: Bool = false) async throws -> [ClipItem] {

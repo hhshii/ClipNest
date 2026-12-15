@@ -6,7 +6,7 @@ public struct MediaFileStore: Sendable {
     public let baseDirectory: URL
 
     public init(baseDirectory: URL = MediaFileStore.defaultDirectory()) {
-        self.baseDirectory = baseDirectory
+        self.baseDirectory = baseDirectory.standardizedFileURL
     }
 
     public static func defaultDirectory() -> URL {
@@ -18,29 +18,71 @@ public struct MediaFileStore: Sendable {
         let cleanedExt = fileExtension
             .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
             .lowercased()
+            .filter { $0.isASCII && ($0.isLetter || $0.isNumber) }
         let ext = cleanedExt.isEmpty ? "bin" : cleanedExt
         let fileName = "\(id.uuidString).\(ext)"
         try FileManager.default.createDirectory(at: baseDirectory, withIntermediateDirectories: true)
-        let targetURL = baseDirectory.appendingPathComponent(fileName)
+        guard let targetURL = validatedURL(for: fileName) else {
+            throw CocoaError(.fileWriteInvalidFileName)
+        }
         try data.write(to: targetURL, options: .atomic)
         return fileName
     }
 
+    /// Returns a validated URL strictly contained within `baseDirectory` (blocks path traversal).
+    public func validatedURL(for fileName: String) -> URL? {
+        let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("/"),
+              !trimmed.contains("\\"),
+              trimmed != ".",
+              trimmed != ".." else {
+            return nil
+        }
+        let candidate = baseDirectory.appendingPathComponent(trimmed, isDirectory: false).standardizedFileURL
+        let basePath = baseDirectory.path.hasSuffix("/") ? baseDirectory.path : baseDirectory.path + "/"
+        guard candidate.path.hasPrefix(basePath) else {
+            return nil
+        }
+        return candidate
+    }
+
     public func fileURL(for fileName: String) -> URL {
-        baseDirectory.appendingPathComponent(fileName)
+        if let safe = validatedURL(for: fileName) {
+            return safe
+        }
+        return baseDirectory.appendingPathComponent("invalid-\(UUID().uuidString).bin", isDirectory: false)
     }
 
     public func loadData(fileName: String) -> Data? {
-        let url = fileURL(for: fileName)
+        guard let url = validatedURL(for: fileName) else { return nil }
         return try? Data(contentsOf: url)
     }
 
     public func exists(fileName: String) -> Bool {
-        FileManager.default.fileExists(atPath: fileURL(for: fileName).path)
+        guard let url = validatedURL(for: fileName) else { return false }
+        return FileManager.default.fileExists(atPath: url.path)
     }
 
     public func delete(fileName: String) {
-        try? FileManager.default.removeItem(at: fileURL(for: fileName))
+        guard let url = validatedURL(for: fileName) else { return }
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    /// Garbage-collects orphaned media files not referenced by any retained ClipItem.
+    public func pruneOrphans(keeping referencedFileNames: Set<String>) {
+        guard let entries = try? FileManager.default.contentsOfDirectory(
+            at: baseDirectory,
+            includingPropertiesForKeys: nil
+        ) else {
+            return
+        }
+        for url in entries {
+            let name = url.lastPathComponent
+            if !referencedFileNames.contains(name) {
+                try? FileManager.default.removeItem(at: url)
+            }
+        }
     }
 
     public static func fileExtension(for kind: ClipContentKind, mimeType: String?, fileName: String?) -> String {

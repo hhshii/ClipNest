@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useApp } from "../lib/appContext.tsx";
 
 interface RaceTrack {
@@ -15,13 +15,18 @@ interface RaceTrack {
   phaseDoneEn: string;
 }
 
+const MAX_MS = 2800;
+const RACE_DURATION_MS = 6400;
+const TIME_CURVE_EXPONENT = 1.55;
+const AUTO_PLAY_DELAY_MS = 160;
+
 const TRACKS: RaceTrack[] = [
   {
     id: "lan",
     nameZh: "剪存 · LAN 局域网直连（Bonjour）",
     nameEn: "ClipNest · Bonjour LAN Direct",
     targetMs: 18,
-    maxMs: 2800,
+    maxMs: MAX_MS,
     barClass: "bg-[var(--mint)]",
     badgeClass: "bg-[var(--mint-soft)] text-[var(--mint)]",
     phaseRunningZh: "复制瞬间局域网直推…",
@@ -34,7 +39,7 @@ const TRACKS: RaceTrack[] = [
     nameZh: "剪存 · 5G 零知识加密中继（Cloudflare DO）",
     nameEn: "ClipNest · 5G E2EE Relay (Cloudflare DO)",
     targetMs: 118,
-    maxMs: 2800,
+    maxMs: MAX_MS,
     barClass: "bg-[var(--action)]",
     badgeClass: "bg-[var(--soft)] text-[var(--action)]",
     phaseRunningZh: "AES-256-GCM 密文直达边缘节点…",
@@ -46,8 +51,8 @@ const TRACKS: RaceTrack[] = [
     id: "handoff",
     nameZh: "传统通用剪贴板（Apple Handoff）",
     nameEn: "Standard Universal Clipboard (Handoff)",
-    targetMs: 2800,
-    maxMs: 2800,
+    targetMs: MAX_MS,
+    maxMs: MAX_MS,
     barClass: "bg-[var(--ink-tertiary)]/55",
     badgeClass: "bg-[var(--bg-surface-muted)] text-[var(--ink-secondary)]",
     phaseRunningZh: "粘贴时蓝牙发现 → AWDL 握手转圈中…",
@@ -61,25 +66,29 @@ export function LatencyRace() {
   const { lang } = useApp();
   const isZh = lang === "zh";
 
-  const [elapsedMs, setElapsedMs] = useState(2800);
+  const [elapsedMs, setElapsedMs] = useState(0);
   const [running, setRunning] = useState(false);
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const rafRef = useRef<number | null>(null);
+  const startDelayRef = useRef<number | null>(null);
+  const hasTriggeredInViewRef = useRef(false);
 
-  useEffect(() => {
-    return () => {
-      if (rafRef.current !== null) {
-        cancelAnimationFrame(rafRef.current);
-      }
-    };
-  }, []);
-
-  const startRace = () => {
+  const clearScheduled = useCallback(() => {
+    if (startDelayRef.current !== null) {
+      window.clearTimeout(startDelayRef.current);
+      startDelayRef.current = null;
+    }
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
+      rafRef.current = null;
     }
+  }, []);
+
+  const startRace = useCallback(() => {
+    clearScheduled();
 
     if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      setElapsedMs(2800);
+      setElapsedMs(MAX_MS);
       setRunning(false);
       return;
     }
@@ -89,9 +98,13 @@ export function LatencyRace() {
     const start = performance.now();
 
     const tick = (now: number) => {
-      const diff = Math.min(2800, Math.round(now - start));
-      setElapsedMs(diff);
-      if (diff < 2800) {
+      const progress = Math.min(1, (now - start) / RACE_DURATION_MS);
+      const simulatedMs =
+        progress >= 1 ? MAX_MS : Math.round(MAX_MS * Math.pow(progress, TIME_CURVE_EXPONENT));
+
+      setElapsedMs(simulatedMs);
+
+      if (progress < 1) {
         rafRef.current = requestAnimationFrame(tick);
       } else {
         setRunning(false);
@@ -100,10 +113,55 @@ export function LatencyRace() {
     };
 
     rafRef.current = requestAnimationFrame(tick);
-  };
+  }, [clearScheduled]);
+
+  useEffect(() => {
+    const node = containerRef.current;
+    if (!node) return;
+
+    if (
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches ||
+      typeof IntersectionObserver === "undefined"
+    ) {
+      setElapsedMs(MAX_MS);
+      setRunning(false);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const entry = entries[0];
+        if (!entry) return;
+
+        if (entry.intersectionRatio >= 0.3) {
+          if (!hasTriggeredInViewRef.current) {
+            hasTriggeredInViewRef.current = true;
+            clearScheduled();
+            startDelayRef.current = window.setTimeout(() => {
+              startDelayRef.current = null;
+              startRace();
+            }, AUTO_PLAY_DELAY_MS);
+          }
+        } else if (!entry.isIntersecting) {
+          hasTriggeredInViewRef.current = false;
+          clearScheduled();
+          setRunning(false);
+          setElapsedMs(0);
+        }
+      },
+      { threshold: [0, 0.3] },
+    );
+
+    observer.observe(node);
+
+    return () => {
+      observer.disconnect();
+      clearScheduled();
+    };
+  }, [clearScheduled, startRace]);
 
   return (
-    <div className="surface-card rounded-[26px] sm:rounded-[30px] p-5 sm:p-8">
+    <div ref={containerRef} className="surface-card rounded-[26px] sm:rounded-[30px] p-5 sm:p-8">
       <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
         <div className="max-w-xl">
           <p className="m-0 font-code text-[12px] font-semibold uppercase tracking-[0.08em] text-[var(--action)]">
@@ -143,10 +201,12 @@ export function LatencyRace() {
         {TRACKS.map((track) => {
           const current = Math.min(elapsedMs, track.targetMs);
           const done = elapsedMs >= track.targetMs;
+          const idle = !running && elapsedMs === 0;
           // Visual width emphasizes real speed difference while keeping fast bars clearly readable
           const visualMaxPct = track.id === "lan" ? 14 : track.id === "relay" ? 28 : 100;
           const progressRatio = track.targetMs > 0 ? current / track.targetMs : 1;
-          const barWidth = Math.max(done ? visualMaxPct : 2, visualMaxPct * progressRatio);
+          const barWidth =
+            current === 0 ? 0 : Math.max(done ? visualMaxPct : 1.5, visualMaxPct * progressRatio);
 
           return (
             <div key={track.id}>
@@ -155,14 +215,40 @@ export function LatencyRace() {
                   {isZh ? track.nameZh : track.nameEn}
                 </span>
                 <div className="flex items-center gap-2">
-                  <span className="text-[12px] text-[var(--ink-secondary)]">
-                    {done
+                  <span className="inline-flex items-center gap-1.5 text-[12px] text-[var(--ink-secondary)]">
+                    {track.id === "handoff" && running && !done ? (
+                      <svg
+                        className="h-3 w-3 shrink-0 motion-safe:animate-spin text-[var(--ink-tertiary)]"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        aria-hidden="true"
+                      >
+                        <circle
+                          className="opacity-25"
+                          cx="12"
+                          cy="12"
+                          r="10"
+                          stroke="currentColor"
+                          strokeWidth="3"
+                        />
+                        <path
+                          className="opacity-85"
+                          fill="currentColor"
+                          d="M4 12a8 8 0 018-8V1C5.925 1 1 5.925 1 12h3z"
+                        />
+                      </svg>
+                    ) : null}
+                    {idle
                       ? isZh
-                        ? track.phaseDoneZh
-                        : track.phaseDoneEn
-                      : isZh
-                        ? track.phaseRunningZh
-                        : track.phaseRunningEn}
+                        ? "准备对比…"
+                        : "Ready…"
+                      : done
+                        ? isZh
+                          ? track.phaseDoneZh
+                          : track.phaseDoneEn
+                        : isZh
+                          ? track.phaseRunningZh
+                          : track.phaseRunningEn}
                   </span>
                   <span
                     className={`rounded-full px-2.5 py-0.5 font-code text-[11.5px] font-bold ${track.badgeClass}`}

@@ -1,6 +1,9 @@
 import AppKit
 import ClipNestCore
+import OSLog
 import SwiftUI
+
+private let syncLogger = Logger(subsystem: "app.fawen.clipnest", category: "mac-sync")
 
 private struct MacSyncPreferences: Equatable {
     private enum Keys {
@@ -93,6 +96,7 @@ final class MacAppViewModel {
     private var coordinator: SyncCoordinator
     private var cloudKitTransport: CloudKitTransport?
     private var statusPollTask: Task<Void, Never>?
+    private var wakeObserver: NSObjectProtocol?
 
     init() {
         let prefs = MacSyncPreferences.load()
@@ -128,10 +132,19 @@ final class MacAppViewModel {
         monitor.onLocalCopy = { [weak self] text in
             guard let self else { return }
             Task { @MainActor in
-                if let report = try? await self.coordinator.captureLocalText(text),
-                   !report.realtimeChannelsUsed.isEmpty {
-                    let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
-                    self.statusText = "已同步至 \(channels)"
+                do {
+                    let report = try await self.coordinator.captureLocalText(text)
+                    if !report.realtimeChannelsUsed.isEmpty {
+                        let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                        self.statusText = "已同步至 \(channels)"
+                        syncLogger.info("Synced local text via \(channels, privacy: .public) (room=\(self.roomFingerprint, privacy: .public))")
+                    } else {
+                        self.statusText = "已保存到本地（等待通道连接）"
+                        syncLogger.warning("Captured local text locally only; no realtime channel succeeded (room=\(self.roomFingerprint, privacy: .public))")
+                    }
+                } catch {
+                    self.statusText = "同步失败：\(error.localizedDescription)"
+                    syncLogger.error("Failed to capture/sync local text: \(error.localizedDescription, privacy: .public)")
                 }
                 await self.reload()
                 await self.refreshRuntimeStatus()
@@ -142,14 +155,24 @@ final class MacAppViewModel {
             guard let self else { return }
             Task { @MainActor in
                 self.statusText = "正在同步图片…"
-                if let report = try? await self.coordinator.captureLocalImage(
-                    media.data,
-                    thumbnailData: media.thumbnailData,
-                    fileName: media.fileName,
-                    mimeType: media.mimeType
-                ), !report.realtimeChannelsUsed.isEmpty {
-                    let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
-                    self.statusText = "图片已同步至 \(channels)"
+                do {
+                    let report = try await self.coordinator.captureLocalImage(
+                        media.data,
+                        thumbnailData: media.thumbnailData,
+                        fileName: media.fileName,
+                        mimeType: media.mimeType
+                    )
+                    if !report.realtimeChannelsUsed.isEmpty {
+                        let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                        self.statusText = "图片已同步至 \(channels)"
+                        syncLogger.info("Synced local image (\(media.data.count) B) via \(channels, privacy: .public)")
+                    } else {
+                        self.statusText = "图片已保存到本地（等待通道连接）"
+                        syncLogger.warning("Saved local image (\(media.data.count) B) locally only")
+                    }
+                } catch {
+                    self.statusText = "图片同步失败：\(error.localizedDescription)"
+                    syncLogger.error("Failed to capture/sync local image: \(error.localizedDescription, privacy: .public)")
                 }
                 await self.reload()
                 await self.refreshRuntimeStatus()
@@ -160,17 +183,39 @@ final class MacAppViewModel {
             guard let self else { return }
             Task { @MainActor in
                 self.statusText = "正在加密同步视频（\(media.fileName)）…"
-                if let report = try? await self.coordinator.captureLocalVideo(
-                    media.data,
-                    thumbnailData: media.thumbnailData,
-                    fileName: media.fileName,
-                    mimeType: media.mimeType
-                ), !report.realtimeChannelsUsed.isEmpty {
-                    let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
-                    self.statusText = "视频已同步至 \(channels)"
+                do {
+                    let report = try await self.coordinator.captureLocalVideo(
+                        media.data,
+                        thumbnailData: media.thumbnailData,
+                        fileName: media.fileName,
+                        mimeType: media.mimeType
+                    )
+                    if !report.realtimeChannelsUsed.isEmpty {
+                        let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                        self.statusText = "视频已同步至 \(channels)"
+                        syncLogger.info("Synced local video (\(media.data.count) B) via \(channels, privacy: .public)")
+                    } else {
+                        self.statusText = "视频已保存到本地（等待通道连接）"
+                        syncLogger.warning("Saved local video (\(media.data.count) B) locally only")
+                    }
+                } catch {
+                    self.statusText = "视频同步失败：\(error.localizedDescription)"
+                    syncLogger.error("Failed to capture/sync local video: \(error.localizedDescription, privacy: .public)")
                 }
                 await self.reload()
                 await self.refreshRuntimeStatus()
+            }
+        }
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                syncLogger.info("Mac woke from sleep; restarting sync coordinator")
+                self.restartCoordinator(with: self.currentPreferences, statusMessage: "唤醒重连同步通道…")
             }
         }
 
@@ -261,14 +306,26 @@ final class MacAppViewModel {
     func applyPassphrase() {
         let trimmed = passphraseInput.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        do {
-            try crypto.applyPassphrase(trimmed)
-            passphraseInput = ""
-            roomFingerprint = crypto.roomFingerprint()
-            keyMismatchWarning = false
-            restartCoordinator(with: currentPreferences, statusMessage: "口令已生效 · 房间 \(roomFingerprint)")
-        } catch {
-            statusText = "设置同步口令失败"
+        guard trimmed.count >= E2EECrypto.minimumPassphraseLength else {
+            statusText = "同步口令至少需要 \(E2EECrypto.minimumPassphraseLength) 位字符"
+            return
+        }
+        let activeCrypto = crypto
+        statusText = "正在安全派生密钥…"
+        Task {
+            do {
+                try await Task.detached(priority: .userInitiated) {
+                    try activeCrypto.applyPassphrase(trimmed)
+                }.value
+                passphraseInput = ""
+                roomFingerprint = crypto.roomFingerprint()
+                keyMismatchWarning = false
+                restartCoordinator(with: currentPreferences, statusMessage: "口令已生效 · 房间 \(roomFingerprint)")
+            } catch E2EEError.passphraseTooShort(let minLen) {
+                statusText = "同步口令至少需要 \(minLen) 位字符"
+            } catch {
+                statusText = "设置同步口令失败"
+            }
         }
     }
 
@@ -392,18 +449,22 @@ final class MacAppViewModel {
         case .decryptionFailed:
             keyMismatchWarning = true
             statusText = "收到设备消息但密钥不一致，请在设置中同步口令/密钥"
-        case .mediaReady(_, let localFileName):
-            let url = mediaStore.fileURL(for: localFileName)
-            let pb = NSPasteboard.general
-            pb.clearContents()
-            if let image = NSImage(contentsOf: url) {
-                pb.writeObjects([image, url as NSURL])
-            } else {
-                pb.writeObjects([url as NSURL])
-            }
-            monitor.markCurrentPasteboardHandled()
-            statusText = "远程媒体已下载完成，可直接 Cmd+V 粘贴"
+        case .mediaReady(let itemID, let localFileName):
             await reload()
+            if items.first?.id == itemID {
+                let url = mediaStore.fileURL(for: localFileName)
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                if let image = NSImage(contentsOf: url) {
+                    pb.writeObjects([image, url as NSURL])
+                } else {
+                    pb.writeObjects([url as NSURL])
+                }
+                monitor.markCurrentPasteboardHandled()
+                statusText = "远程媒体已下载完成，可直接 Cmd+V 粘贴"
+            } else {
+                statusText = "远程媒体已缓存到本地历史"
+            }
         case .mediaTransferFailed(_, let reason):
             statusText = "媒体传输失败：\(reason)"
         }
@@ -445,16 +506,24 @@ final class MacAppViewModel {
         mediaStore: MediaFileStore,
         crypto: E2EECrypto
     ) -> (SyncCoordinator, CloudKitTransport?) {
+        let creds = try? crypto.sessionCredentials()
+        let roomID = creds?.roomID ?? loadOrCreateFallbackRoomID()
+        let roomAuth = creds?.roomAuthToken
+
         let lan: (any SyncTransport)? = preferences.lanEnabled
-            ? LANTransport(deviceID: deviceID)
+            ? LANTransport(deviceID: deviceID, roomTag: crypto.lanRoomTag(), expectedRoomID: roomID)
             : nil
 
         let relay: (any SyncTransport)?
         let blobClient: RelayBlobClient?
         if preferences.relayEnabled, let relayURL = preferences.normalizedRelayURL {
-            let roomID = (try? crypto.deriveRoomID()) ?? loadOrCreateFallbackRoomID()
-            relay = RelayTransport(baseURL: relayURL, roomID: roomID, deviceID: deviceID)
-            blobClient = RelayBlobClient(relayBaseURL: relayURL)
+            relay = RelayTransport(
+                baseURL: relayURL,
+                roomID: roomID,
+                deviceID: deviceID,
+                roomAuthToken: roomAuth
+            )
+            blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth)
         } else {
             relay = nil
             blobClient = nil
@@ -550,7 +619,7 @@ struct ClipNestMacApp: App {
                         .frame(maxWidth: .infinity, minHeight: 80)
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 6) {
                             ForEach(viewModel.items) { item in
                                 HStack(alignment: .center, spacing: 8) {
                                     Button {
@@ -595,12 +664,13 @@ struct ClipNestMacApp: App {
                                     }
                                     .buttonStyle(.borderless)
                                 }
-                                .padding(6)
-                                .background(.quaternary.opacity(0.4), in: RoundedRectangle(cornerRadius: 6))
+                                .padding(8)
+                                .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
                             }
                         }
+                        .padding(.vertical, 2)
                     }
-                    .frame(maxHeight: 340)
+                    .frame(height: min(max(CGFloat(viewModel.items.count) * 58 + 8, 96), 340))
                 }
 
                 Divider()
@@ -727,6 +797,6 @@ private struct MacSyncSettingsView: View {
                 .padding(.top, 4)
             }
         }
-        .frame(maxHeight: 340)
+        .frame(height: 310)
     }
 }
