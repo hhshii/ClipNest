@@ -13,12 +13,17 @@ final class MacClipboardMonitor {
     ]
 
     var onLocalCopy: ((String) -> Void)?
+    var onLocalImageCopy: ((Data) -> Void)?
 
     private var timer: Timer?
     private var lastChangeCount: Int
 
     init() {
         self.lastChangeCount = NSPasteboard.general.changeCount
+    }
+
+    func markCurrentPasteboardHandled() {
+        lastChangeCount = NSPasteboard.general.changeCount
     }
 
     func start(interval: TimeInterval = 0.4) {
@@ -48,6 +53,26 @@ final class MacClipboardMonitor {
         if let text = pasteboard.string(forType: .string),
            !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             onLocalCopy?(text)
+            return
         }
+
+        if let image = NSImage(pasteboard: pasteboard),
+           let jpegData = Self.compressedJPEGData(from: image) {
+            onLocalImageCopy?(jpegData)
+        }
+    }
+
+    private static func compressedJPEGData(from image: NSImage) -> Data? {
+        guard let tiff = image.tiffRepresentation,
+              let bitmap = NSBitmapImageRep(data: tiff) else {
+            return nil
+        }
+        for quality in [0.78, 0.55, 0.35] {
+            if let data = bitmap.representation(using: .jpeg, properties: [.compressionFactor: quality]),
+               data.count <= 4 * 1024 * 1024 {
+                return data
+            }
+        }
+        return nil
     }
 }

@@ -20,6 +20,8 @@
 		A10000060000000000000007 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000000D /* ShareViewController.swift */; };
 		A100000C0000000000000001 /* ClipNestKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000003 /* ClipNestKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A100000C0000000000000002 /* ClipNestShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000004 /* ClipNestShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A100000F0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000010 /* Assets.xcassets */; };
+		A100000F0000000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000010 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -70,6 +72,7 @@
 		A1000005000000000000000D /* ShareViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		A1000005000000000000000E /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		A1000005000000000000000F /* ClipNestShare.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ClipNestShare.entitlements; sourceTree = "<group>"; };
+		A10000050000000000000010 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000070000000000000001 /* ClipNestMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000002 /* ClipNestIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000003 /* ClipNestKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ClipNestKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -137,8 +140,17 @@
 				A10000020000000000000004 /* ClipNestMac */,
 				A10000020000000000000005 /* ClipNestIOS */,
 				A10000020000000000000006 /* Extensions */,
+				A10000020000000000000009 /* SharedAssets */,
 			);
 			path = Apps;
+			sourceTree = "<group>";
+		};
+		A10000020000000000000009 /* SharedAssets */ = {
+			isa = PBXGroup;
+			children = (
+				A10000050000000000000010 /* Assets.xcassets */,
+			);
+			path = SharedAssets;
 			sourceTree = "<group>";
 		};
 		A10000020000000000000004 /* ClipNestMac */ = {
@@ -319,6 +331,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A100000F0000000000000001 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -326,6 +339,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				A100000F0000000000000002 /* Assets.xcassets in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -432,6 +446,7 @@
 		A100000B0000000000000003 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/ClipNestMac/ClipNestMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -452,6 +467,7 @@
 		A100000B0000000000000004 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/ClipNestMac/ClipNestMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
@@ -472,6 +488,7 @@
 		A100000B0000000000000005 /* Debug */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/ClipNestIOS/ClipNestIOS.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;
@@ -493,6 +510,7 @@
 		A100000B0000000000000006 /* Release */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/ClipNestIOS/ClipNestIOS.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				CURRENT_PROJECT_VERSION = 1;

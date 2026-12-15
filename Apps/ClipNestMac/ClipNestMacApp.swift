@@ -71,13 +71,17 @@ private struct MacSyncPreferences: Equatable {
 final class MacAppViewModel {
     var items: [ClipItem] = []
     var isMonitoring = true
-    var statusText = "局域网直连就绪"
+    var statusText = "正在连接同步通道…"
     var showingSettings = false
+    var roomFingerprint: String
+    var runtimeStatus = SyncRuntimeStatus(lanConnected: false, relayConnected: false, cloudKitAvailable: false)
+    var keyMismatchWarning = false
 
     var lanEnabled: Bool
     var relayEnabled: Bool
     var relayURL: String
     var cloudKitEnabled: Bool
+    var passphraseInput = ""
 
     private let deviceID: String
     private let deviceName: String
@@ -87,7 +91,7 @@ final class MacAppViewModel {
 
     private var coordinator: SyncCoordinator
     private var cloudKitTransport: CloudKitTransport?
-    private var suppressNextLocalHash: String?
+    private var statusPollTask: Task<Void, Never>?
 
     init() {
         let prefs = MacSyncPreferences.load()
@@ -103,6 +107,7 @@ final class MacAppViewModel {
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.crypto = crypto
+        self.roomFingerprint = crypto.roomFingerprint()
 
         let monitor = MacClipboardMonitor()
         self.monitor = monitor
@@ -121,20 +126,36 @@ final class MacAppViewModel {
         monitor.onLocalCopy = { [weak self] text in
             guard let self else { return }
             Task { @MainActor in
-                let hash = ClipItem.computeHash(kind: .text, text: text, payloadData: nil)
-                if self.suppressNextLocalHash == hash {
-                    self.suppressNextLocalHash = nil
-                    return
+                if let report = try? await self.coordinator.captureLocalText(text) {
+                    if !report.realtimeChannelsUsed.isEmpty {
+                        let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                        self.statusText = "已同步至 \(channels)"
+                    }
                 }
-                _ = try? await self.coordinator.captureLocalText(text)
                 await self.reload()
+                await self.refreshRuntimeStatus()
+            }
+        }
+
+        monitor.onLocalImageCopy = { [weak self] data in
+            guard let self else { return }
+            Task { @MainActor in
+                if let report = try? await self.coordinator.captureLocalImage(data),
+                   !report.realtimeChannelsUsed.isEmpty {
+                    let channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                    self.statusText = "图片已同步至 \(channels)"
+                }
+                await self.reload()
+                await self.refreshRuntimeStatus()
             }
         }
 
         Task {
             await startCurrentCoordinator()
             await reload()
+            await refreshRuntimeStatus()
             monitor.start()
+            startStatusPolling()
         }
     }
 
@@ -162,27 +183,51 @@ final class MacAppViewModel {
         let prefs = currentPreferences
         prefs.save()
 
-        let previousCoordinator = coordinator
-        let (nextCoordinator, nextCloudKit) = Self.makeCoordinator(
-            preferences: prefs,
-            deviceID: deviceID,
-            deviceName: deviceName,
-            store: store,
-            crypto: crypto
-        )
-        coordinator = nextCoordinator
-        cloudKitTransport = nextCloudKit
+        restartCoordinator(with: prefs, statusMessage: (prefs.relayEnabled && prefs.normalizedRelayURL == nil)
+            ? "Relay 地址无效，请使用 wss:// 开头"
+            : "同步已更新：\(prefs.activeChannelsSummary)")
+    }
 
-        if prefs.relayEnabled && prefs.normalizedRelayURL == nil {
-            statusText = "Relay 地址无效，请使用 wss:// 开头"
-        } else {
-            statusText = "同步已更新：\(prefs.activeChannelsSummary)"
+    func copySyncKeyToPasteboard() {
+        guard let keyBase64 = try? crypto.exportMasterKeyBase64() else {
+            statusText = "导出同步密钥失败"
+            return
         }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString("clipnest-key:\(keyBase64)", forType: .string)
+        monitor.markCurrentPasteboardHandled()
+        statusText = "已复制同步密钥，请到手机设置中点「粘贴导入」"
+    }
 
-        Task {
-            await previousCoordinator.stop()
-            await startCurrentCoordinator()
-            await reload()
+    func importSyncKeyFromPasteboard() {
+        guard let raw = NSPasteboard.general.string(forType: .string)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else {
+            statusText = "剪贴板里没有同步密钥"
+            return
+        }
+        let payload = raw.hasPrefix("clipnest-key:") ? String(raw.dropFirst("clipnest-key:".count)) : raw
+        do {
+            try crypto.importMasterKeyBase64(payload)
+            roomFingerprint = crypto.roomFingerprint()
+            keyMismatchWarning = false
+            restartCoordinator(with: currentPreferences, statusMessage: "已导入同步密钥 · 房间 \(roomFingerprint)")
+        } catch {
+            statusText = "无效的同步密钥格式"
+        }
+    }
+
+    func applyPassphrase() {
+        let trimmed = passphraseInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        do {
+            try crypto.applyPassphrase(trimmed)
+            passphraseInput = ""
+            roomFingerprint = crypto.roomFingerprint()
+            keyMismatchWarning = false
+            restartCoordinator(with: currentPreferences, statusMessage: "口令已生效 · 房间 \(roomFingerprint)")
+        } catch {
+            statusText = "设置同步口令失败"
         }
     }
 
@@ -202,14 +247,16 @@ final class MacAppViewModel {
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects([image])
+            monitor.markCurrentPasteboardHandled()
             statusText = "已复制图片到剪贴板"
             return
         }
         guard let text = item.text else { return }
-        suppressNextLocalHash = ClipItem.computeHash(kind: .text, text: text, payloadData: nil)
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
+        monitor.markCurrentPasteboardHandled()
+        statusText = "已复制到剪贴板"
     }
 
     func togglePin(_ item: ClipItem) {
@@ -223,11 +270,50 @@ final class MacAppViewModel {
         items = (try? await coordinator.recentItems(limit: 50)) ?? []
     }
 
+    func refreshRuntimeStatus() async {
+        runtimeStatus = await coordinator.runtimeStatus()
+        roomFingerprint = crypto.roomFingerprint()
+    }
+
+    private func restartCoordinator(with prefs: MacSyncPreferences, statusMessage: String) {
+        let previousCoordinator = coordinator
+        let (nextCoordinator, nextCloudKit) = Self.makeCoordinator(
+            preferences: prefs,
+            deviceID: deviceID,
+            deviceName: deviceName,
+            store: store,
+            crypto: crypto
+        )
+        coordinator = nextCoordinator
+        cloudKitTransport = nextCloudKit
+        statusText = statusMessage
+
+        Task {
+            await previousCoordinator.stop()
+            await startCurrentCoordinator()
+            await reload()
+            await refreshRuntimeStatus()
+        }
+    }
+
+    private func startStatusPolling() {
+        statusPollTask?.cancel()
+        statusPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(3))
+                await self?.refreshRuntimeStatus()
+            }
+        }
+    }
+
     private func startCurrentCoordinator() async {
         let activeCoordinator = coordinator
         let activeCloudKit = cloudKitTransport
         await activeCoordinator.setOnRemoteItemReceived { [weak self] item, channel in
             await self?.handleRemoteItem(item, via: channel)
+        }
+        await activeCoordinator.setOnDiagnosticEvent { [weak self] event in
+            await self?.handleDiagnosticEvent(event)
         }
         await activeCoordinator.start()
         if let activeCloudKit {
@@ -237,19 +323,29 @@ final class MacAppViewModel {
         }
     }
 
+    private func handleDiagnosticEvent(_ event: SyncDiagnosticEvent) async {
+        if case .decryptionFailed = event {
+            keyMismatchWarning = true
+            statusText = "收到设备消息但密钥不一致，请在设置中同步口令/密钥"
+        }
+    }
+
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
+        keyMismatchWarning = false
         if item.kind == .image, let data = item.payloadData, let image = NSImage(data: data) {
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.writeObjects([image])
+            monitor.markCurrentPasteboardHandled()
         } else if let text = item.text {
-            suppressNextLocalHash = ClipItem.computeHash(kind: .text, text: text, payloadData: nil)
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(text, forType: .string)
+            monitor.markCurrentPasteboardHandled()
         }
-        statusText = "刚通过 \(channel.rawValue.uppercased()) 收到来自 \(item.originDeviceName)"
+        statusText = "刚经 \(channel.rawValue.uppercased()) 收到来自 \(item.originDeviceName)"
         await reload()
+        await refreshRuntimeStatus()
     }
 
     private static func makeCoordinator(
@@ -335,9 +431,18 @@ struct ClipNestMacApp: App {
                     }
                 }
 
+                HStack(spacing: 8) {
+                    ChannelStatusBadge(label: "LAN", active: viewModel.runtimeStatus.lanConnected)
+                    ChannelStatusBadge(label: "Relay", active: viewModel.runtimeStatus.relayConnected)
+                    Spacer()
+                    Text("房间 \(viewModel.roomFingerprint)")
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+
                 Text(viewModel.statusText)
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(viewModel.keyMismatchWarning ? .orange : .secondary)
 
                 Divider()
 
@@ -398,9 +503,25 @@ struct ClipNestMacApp: App {
                 }
             }
             .padding(12)
-            .frame(width: 340)
+            .frame(width: 350)
         }
         .menuBarExtraStyle(.window)
+    }
+}
+
+private struct ChannelStatusBadge: View {
+    let label: String
+    let active: Bool
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(active ? Color.green : Color.secondary.opacity(0.4))
+                .frame(width: 6, height: 6)
+            Text(label)
+                .font(.caption2)
+                .foregroundStyle(active ? .primary : .secondary)
+        }
     }
 }
 
@@ -408,49 +529,62 @@ private struct MacSyncSettingsView: View {
     @Bindable var viewModel: MacAppViewModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Toggle("局域网直连 (LAN)", isOn: $viewModel.lanEnabled)
-            Text("同 Wi-Fi 下通过 Bonjour 毫秒级直连同步")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.top, -6)
-
-            Toggle("加密中继 (Relay)", isOn: $viewModel.relayEnabled)
-            VStack(alignment: .leading, spacing: 4) {
-                TextField("wss://clipnest-relay.<subdomain>.workers.dev", text: $viewModel.relayURL)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                Toggle("局域网直连 (LAN)", isOn: $viewModel.lanEnabled)
+                Toggle("加密中继 (Relay)", isOn: $viewModel.relayEnabled)
+                TextField("wss://clipnest-relay.fawen.workers.dev", text: $viewModel.relayURL)
                     .textFieldStyle(.roundedBorder)
                     .font(.caption)
-                if viewModel.relayEnabled && !viewModel.isRelayURLValid {
-                    Text("请输入有效的 wss:// 或 ws:// 中继地址")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                } else {
-                    Text("跨网络端到端加密转发，服务器无法解密内容")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+
+                Toggle("iCloud 云端同步 (CloudKit)", isOn: $viewModel.cloudKitEnabled)
+
+                Divider()
+
+                Text("多设备配对（房间指纹：\(viewModel.roomFingerprint)）")
+                    .font(.caption.weight(.semibold))
+                Text("确保 Mac 与手机的「房间指纹」一致即可秒传。若两端不一致，输入相同同步口令或复制密钥导入即可。")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    SecureField("输入自定义同步口令", text: $viewModel.passphraseInput)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.caption)
+                    Button("应用口令") {
+                        viewModel.applyPassphrase()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(viewModel.passphraseInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
+
+                HStack(spacing: 8) {
+                    Button("复制同步密钥") {
+                        viewModel.copySyncKeyToPasteboard()
+                    }
+                    .buttonStyle(.bordered)
+                    Button("粘贴导入密钥") {
+                        viewModel.importSyncKeyFromPasteboard()
+                    }
+                    .buttonStyle(.bordered)
+                }
+
+                HStack {
+                    Spacer()
+                    Button("返回") {
+                        viewModel.showingSettings = false
+                    }
+                    .buttonStyle(.bordered)
+
+                    Button("保存并应用") {
+                        viewModel.applySyncSettings()
+                        viewModel.showingSettings = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.top, 4)
             }
-
-            Toggle("iCloud 云端同步 (CloudKit)", isOn: $viewModel.cloudKitEnabled)
-            Text("私密数据库归档与历史记录恢复")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .padding(.top, -6)
-
-            HStack {
-                Spacer()
-                Button("返回") {
-                    viewModel.showingSettings = false
-                }
-                .buttonStyle(.bordered)
-
-                Button("保存并应用") {
-                    viewModel.applySyncSettings()
-                    viewModel.showingSettings = false
-                }
-                .buttonStyle(.borderedProminent)
-            }
-            .padding(.top, 4)
         }
+        .frame(maxHeight: 340)
     }
 }

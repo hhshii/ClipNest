@@ -14,7 +14,11 @@ public protocol MasterKeyProvider: Sendable {
     func loadOrCreateMasterKey() throws -> SymmetricKey
 }
 
-public final class InMemoryKeyProvider: MasterKeyProvider, @unchecked Sendable {
+public protocol MutableMasterKeyProvider: MasterKeyProvider {
+    func replaceMasterKey(_ rawData: Data) throws
+}
+
+public final class InMemoryKeyProvider: MutableMasterKeyProvider, @unchecked Sendable {
     private let lock = NSLock()
     private var storedKey: SymmetricKey
 
@@ -30,11 +34,18 @@ public final class InMemoryKeyProvider: MasterKeyProvider, @unchecked Sendable {
     public func loadOrCreateMasterKey() throws -> SymmetricKey {
         lock.withLock { storedKey }
     }
+
+    public func replaceMasterKey(_ rawData: Data) throws {
+        guard rawData.count == 32 else { throw E2EEError.invalidMasterKey }
+        lock.withLock {
+            storedKey = SymmetricKey(data: rawData)
+        }
+    }
 }
 
 /// Stores and synchronizes the 256-bit master key via iCloud Keychain so devices
 /// signed into the same Apple ID share the key automatically without QR pairing.
-public struct KeychainKeyProvider: MasterKeyProvider, Sendable {
+public struct KeychainKeyProvider: MutableMasterKeyProvider, Sendable {
     public let service: String
     public let account: String
     public let accessGroup: String?
@@ -42,7 +53,7 @@ public struct KeychainKeyProvider: MasterKeyProvider, Sendable {
 
     public init(
         service: String = AppGroupConfig.keychainService,
-        account: String = "clipnest.master.key.v1",
+        account: String = "clipnest.master.key.v2",
         accessGroup: String? = nil,
         synchronizable: Bool = true
     ) {
@@ -57,8 +68,21 @@ public struct KeychainKeyProvider: MasterKeyProvider, Sendable {
             return existing
         }
         let generated = SymmetricKey(size: .bits256)
-        try saveKey(generated)
-        return generated
+        do {
+            try saveKey(generated)
+            return generated
+        } catch E2EEError.keychainFailure(errSecDuplicateItem) {
+            if let synced = try loadKey() {
+                return synced
+            }
+            throw E2EEError.keychainFailure(errSecDuplicateItem)
+        }
+    }
+
+    public func replaceMasterKey(_ rawData: Data) throws {
+        guard rawData.count == 32 else { throw E2EEError.invalidMasterKey }
+        deleteExistingKeys()
+        try saveKey(SymmetricKey(data: rawData))
     }
 
     private func loadKey() throws -> SymmetricKey? {
@@ -86,6 +110,22 @@ public struct KeychainKeyProvider: MasterKeyProvider, Sendable {
             throw E2EEError.keychainFailure(status)
         }
         return SymmetricKey(data: data)
+    }
+
+    private func deleteExistingKeys() {
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecUseDataProtectionKeychain as String: true,
+        ]
+        if synchronizable {
+            query[kSecAttrSynchronizable as String] = kSecAttrSynchronizableAny
+        }
+        if let accessGroup {
+            query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        SecItemDelete(query as CFDictionary)
     }
 
     private func saveKey(_ key: SymmetricKey) throws {
@@ -119,6 +159,44 @@ public struct E2EECrypto: Sendable {
         self.keyProvider = keyProvider
     }
 
+    /// Derives a 256-bit master key deterministically from a user-chosen sync passphrase.
+    public static func deriveMasterKeyData(fromPassphrase passphrase: String) -> Data {
+        let normalized = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        let inputKey = SymmetricKey(data: Data(normalized.utf8))
+        let derived = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: inputKey,
+            salt: Data("clipnest.passphrase.salt.v1".utf8),
+            info: Data("clipnest.master.key".utf8),
+            outputByteCount: 32
+        )
+        return derived.withUnsafeBytes { Data($0) }
+    }
+
+    public func exportMasterKeyBase64() throws -> String {
+        let key = try keyProvider.loadOrCreateMasterKey()
+        return key.withUnsafeBytes { Data($0).base64EncodedString() }
+    }
+
+    public func importMasterKeyBase64(_ base64: String) throws {
+        let cleaned = base64.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let rawData = Data(base64Encoded: cleaned), rawData.count == 32 else {
+            throw E2EEError.invalidMasterKey
+        }
+        guard let mutable = keyProvider as? any MutableMasterKeyProvider else {
+            throw E2EEError.invalidMasterKey
+        }
+        try mutable.replaceMasterKey(rawData)
+    }
+
+    public func applyPassphrase(_ passphrase: String) throws {
+        let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { throw E2EEError.invalidMasterKey }
+        guard let mutable = keyProvider as? any MutableMasterKeyProvider else {
+            throw E2EEError.invalidMasterKey
+        }
+        try mutable.replaceMasterKey(Self.deriveMasterKeyData(fromPassphrase: trimmed))
+    }
+
     /// Derives a privacy-preserving room identifier for relay routing without exposing the key.
     public func deriveRoomID() throws -> String {
         let masterKey = try keyProvider.loadOrCreateMasterKey()
@@ -131,6 +209,11 @@ public struct E2EECrypto: Sendable {
         return derived.withUnsafeBytes { bytes in
             bytes.map { String(format: "%02x", $0) }.joined()
         }
+    }
+
+    public func roomFingerprint() -> String {
+        guard let roomID = try? deriveRoomID() else { return "KEY-ERR" }
+        return String(roomID.prefix(8)).uppercased()
     }
 
     public func seal(item: ClipItem, senderDeviceID: String) throws -> SyncEnvelope {

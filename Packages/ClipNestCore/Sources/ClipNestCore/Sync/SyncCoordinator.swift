@@ -1,5 +1,21 @@
 import Foundation
 
+public enum SyncDiagnosticEvent: Equatable, Sendable {
+    case decryptionFailed(senderDeviceID: String, channel: SyncChannelKind)
+}
+
+public struct SyncRuntimeStatus: Equatable, Sendable {
+    public let lanConnected: Bool
+    public let relayConnected: Bool
+    public let cloudKitAvailable: Bool
+
+    public init(lanConnected: Bool, relayConnected: Bool, cloudKitAvailable: Bool) {
+        self.lanConnected = lanConnected
+        self.relayConnected = relayConnected
+        self.cloudKitAvailable = cloudKitAvailable
+    }
+}
+
 public struct SyncDeliveryReport: Equatable, Sendable {
     public let item: ClipItem
     public let realtimeChannelUsed: SyncChannelKind?
@@ -37,6 +53,7 @@ public actor SyncCoordinator {
     private let relayTransport: (any SyncTransport)?
     private let cloudKitTransport: (any SyncTransport)?
     private var onRemoteItemReceived: (@Sendable (ClipItem, SyncChannelKind) async -> Void)?
+    private var onDiagnosticEvent: (@Sendable (SyncDiagnosticEvent) async -> Void)?
 
     private var listenerTasks: [Task<Void, Never>] = []
 
@@ -62,6 +79,17 @@ public actor SyncCoordinator {
 
     public func setOnRemoteItemReceived(_ handler: (@Sendable (ClipItem, SyncChannelKind) async -> Void)?) {
         self.onRemoteItemReceived = handler
+    }
+
+    public func setOnDiagnosticEvent(_ handler: (@Sendable (SyncDiagnosticEvent) async -> Void)?) {
+        self.onDiagnosticEvent = handler
+    }
+
+    public func runtimeStatus() async -> SyncRuntimeStatus {
+        let lanUp = if let lanTransport { await lanTransport.isAvailable() } else { false }
+        let relayUp = if let relayTransport { await relayTransport.isAvailable() } else { false }
+        let cloudUp = if let cloudKitTransport { await cloudKitTransport.isAvailable() } else { false }
+        return SyncRuntimeStatus(lanConnected: lanUp, relayConnected: relayUp, cloudKitAvailable: cloudUp)
     }
 
     public func start() async {
@@ -99,6 +127,18 @@ public actor SyncCoordinator {
             originDeviceID: deviceID,
             originDeviceName: deviceName,
             tags: classification.tags,
+            expiresAt: expiresAt
+        )
+        return try await captureLocalItem(item)
+    }
+
+    public func captureLocalImage(_ imageData: Data, expiresAt: Date? = nil) async throws -> SyncDeliveryReport {
+        let item = ClipItem(
+            kind: .image,
+            payloadData: imageData,
+            originDeviceID: deviceID,
+            originDeviceName: deviceName,
+            tags: ["image"],
             expiresAt: expiresAt
         )
         return try await captureLocalItem(item)
@@ -163,6 +203,7 @@ public actor SyncCoordinator {
         guard envelope.senderDeviceID != deviceID else { return }
 
         guard let item = try? crypto.open(envelope: envelope) else {
+            await onDiagnosticEvent?(.decryptionFailed(senderDeviceID: envelope.senderDeviceID, channel: channel))
             return
         }
         guard item.originDeviceID != deviceID else { return }
