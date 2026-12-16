@@ -251,9 +251,10 @@ public actor SyncCoordinator {
             return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
 
-        // Dispatch LAN and Relay concurrently so a slow peer on one transport never blocks the other.
+        // Dispatch LAN, Relay, and iCloud concurrently so a slow peer on one transport never blocks another.
         let lan = lanTransport
         let relay = relayTransport
+        let cloud = cloudKitTransport
         let activeBlobClient = blobClient
         let activeCrypto = crypto
         let senderID = deviceID
@@ -325,7 +326,25 @@ public actor SyncCoordinator {
             }
         }()
 
-        let (didLAN, (didRelay, relayErrorReason)) = await (lanSucceeded, relayResult)
+        async let cloudSucceeded: Bool = {
+            guard let cloud, await cloud.isAvailable(), storedItem.canUseContent() else { return false }
+            // Inline images <= 280 KiB directly for iCloud-only mode so small screenshots sync cleanly.
+            guard kind == .image, data.count <= 280 * 1024 else { return false }
+            var cloudItem = storedItem
+            cloudItem.payloadData = data
+            cloudItem.localMediaFileName = nil
+            guard let cloudEnvelope = try? activeCrypto.seal(item: cloudItem, senderDeviceID: senderID) else {
+                return false
+            }
+            do {
+                try await cloud.send(cloudEnvelope)
+                return true
+            } catch {
+                return false
+            }
+        }()
+
+        let (didLAN, (didRelay, relayErrorReason), didCloud) = await (lanSucceeded, relayResult, cloudSucceeded)
         var channelsUsed: Set<SyncChannelKind> = []
         if didLAN { channelsUsed.insert(.lan) }
         if didRelay { channelsUsed.insert(.relay) }
@@ -343,7 +362,7 @@ public actor SyncCoordinator {
             item: storedItem,
             realtimeChannelUsed: primaryRealtime,
             realtimeChannelsUsed: channelsUsed,
-            archivedToCloudKit: false
+            archivedToCloudKit: didCloud
         )
     }
 

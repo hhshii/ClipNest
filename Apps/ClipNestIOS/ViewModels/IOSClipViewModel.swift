@@ -193,7 +193,7 @@ final class IOSClipViewModel {
             isPulling = true
             defer { isPulling = false }
 
-            var importedCount = 0
+            let beforeIDs = Set(items.map(\.id))
 
             if syncPreferences.relayEnabled,
                let relayURL = syncPreferences.normalizedRelayURL,
@@ -205,21 +205,22 @@ final class IOSClipViewModel {
                     deviceID: deviceID,
                     roomAuthToken: roomAuth
                 ) {
-                    let beforeCount = items.count
                     for envelope in envelopes where envelope.senderDeviceID != deviceID {
                         await coordinator.handleIncoming(envelope: envelope, via: .relay)
                     }
-                    await reload()
-                    importedCount = max(0, items.count - beforeCount)
                 }
             }
 
             if let activeCloudKit = cloudKitTransport {
-                _ = try? await activeCloudKit.pullRecent(limit: 20)
+                let cloudEnvelopes = (try? await activeCloudKit.pullRecent(limit: 20)) ?? []
+                for envelope in cloudEnvelopes where envelope.senderDeviceID != deviceID {
+                    await coordinator.handleIncoming(envelope: envelope, via: .cloudKit)
+                }
             }
 
             await reload()
             await refreshRuntimeStatus()
+            let importedCount = items.filter { !beforeIDs.contains($0.id) }.count
 
             if importedCount > 0 {
                 successFeedbackCount += 1
@@ -563,7 +564,10 @@ final class IOSClipViewModel {
             }
         }
         if let activeCloudKit = cloudKitTransport {
-            _ = try? await activeCloudKit.pullRecent(limit: 20)
+            let cloudEnvelopes = (try? await activeCloudKit.pullRecent(limit: 20)) ?? []
+            for envelope in cloudEnvelopes where envelope.senderDeviceID != deviceID {
+                await coordinator.handleIncoming(envelope: envelope, via: .cloudKit)
+            }
         }
         await reload()
         await refreshRuntimeStatus()

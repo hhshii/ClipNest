@@ -554,9 +554,17 @@ final class MacAppViewModel {
     private func startStatusPolling() {
         statusPollTask?.cancel()
         statusPollTask = Task { [weak self] in
+            var tick = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3))
-                await self?.refreshRuntimeStatus()
+                guard let self else { return }
+                await self.refreshRuntimeStatus()
+                tick += 1
+                // Gentle periodic iCloud sync poll (~12s) when iCloud is enabled so iCloud-only mode
+                // stays fresh even if macOS coalesces external KVS notifications.
+                if tick % 4 == 0, let activeCloudKit = self.cloudKitTransport {
+                    _ = try? await activeCloudKit.pullRecent(limit: 20)
+                }
             }
         }
     }
