@@ -74,6 +74,7 @@ public actor CloudKitTransport: SyncTransport {
 
     private var isStarted = false
     private var cloudKitAvailable = false
+    private var cloudKitCircuitOpen = false
     private var customZoneEnsured = false
     private var seenMessageIDs: Set<UUID> = []
     private var kvsObserver: NSObjectProtocol?
@@ -188,6 +189,67 @@ public actor CloudKitTransport: SyncTransport {
         stream = nil
     }
 
+    /// Lightweight static push for App Intents / Widgets when the main app is not running.
+    @discardableResult
+    public static func publishEnvelopeToKVS(
+        _ envelope: SyncEnvelope,
+        keyValueStore: NSUbiquitousKeyValueStore = .default
+    ) -> Bool {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        guard let encoded = try? enc.encode(envelope),
+              encoded.count <= maxSingleEnvelopeBytes else {
+            return false
+        }
+        let key = kvsKeyPrefix + envelope.messageID.uuidString.lowercased()
+        keyValueStore.set(encoded, forKey: key)
+
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        let dict = keyValueStore.dictionaryRepresentation
+        var entries: [(key: String, sentAt: Date, size: Int)] = []
+        for (k, value) in dict where k.hasPrefix(kvsKeyPrefix) {
+            guard let data = value as? Data else {
+                keyValueStore.removeObject(forKey: k)
+                continue
+            }
+            let sentAt = (try? dec.decode(SyncEnvelope.self, from: data))?.sentAt ?? .distantPast
+            entries.append((key: k, sentAt: sentAt, size: data.count))
+        }
+        entries.sort { $0.sentAt > $1.sentAt }
+        var totalBytes = 0
+        for (index, entry) in entries.enumerated() {
+            let overCount = index >= maxKVSEnvelopes
+            let overBytes = index > 0 && (totalBytes + entry.size > maxTotalKVSBytes)
+            if overCount || overBytes {
+                keyValueStore.removeObject(forKey: entry.key)
+            } else {
+                totalBytes += entry.size
+            }
+        }
+        return keyValueStore.synchronize()
+    }
+
+    /// Lightweight static pull for App Intents / Widgets when the main app is not running.
+    public static func readEnvelopesFromKVS(
+        limit: Int = 20,
+        keyValueStore: NSUbiquitousKeyValueStore = .default
+    ) -> [SyncEnvelope] {
+        _ = keyValueStore.synchronize()
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        let dict = keyValueStore.dictionaryRepresentation
+        var envelopes: [SyncEnvelope] = []
+        for (key, value) in dict where key.hasPrefix(kvsKeyPrefix) {
+            guard let data = value as? Data,
+                  let env = try? dec.decode(SyncEnvelope.self, from: data) else {
+                continue
+            }
+            envelopes.append(env)
+        }
+        return Array(envelopes.sorted { $0.sentAt > $1.sentAt }.prefix(limit))
+    }
+
     public func send(_ envelope: SyncEnvelope) async throws {
         guard isStarted else {
             lastUploadTime = Date()
@@ -206,28 +268,35 @@ public actor CloudKitTransport: SyncTransport {
             pruneKVSKeys()
             let synced = kvs.synchronize()
             kvsDelivered = synced
-            kvsPart = synced ? "KVS 成功(\(Self.formatBytes(encoded.count)))" : "KVS synchronize=false"
+            kvsPart = synced ? "KVS 成功(\(Self.formatBytes(encoded.count)))" : "KVS 未同步"
         } else {
             kvsPart = "KVS 跳过(超 \(Self.maxSingleEnvelopeBytes / 1024)KB)"
         }
 
-        var ckPart: String
+        var ckPart: String?
         var ckDelivered = false
-        if cloudKitAvailable {
+        if cloudKitAvailable && !cloudKitCircuitOpen {
             do {
                 try await saveToCloudKitCustomZone(envelope)
                 ckDelivered = true
                 ckPart = "CK 成功"
             } catch {
-                ckPart = "CK 失败(\(Self.shortError(error)))"
+                if Self.isServerRejected(error) {
+                    cloudKitCircuitOpen = true
+                    ckPart = "仅 KVS（CK 容器未初始化）"
+                } else {
+                    ckPart = "CK 失败(\(Self.shortError(error)))"
+                }
                 iCloudLogger.warning("CloudKit custom-zone save failed: \(error.localizedDescription, privacy: .public)")
             }
-        } else {
-            ckPart = "CK 不可用"
         }
 
         lastUploadTime = Date()
-        lastUploadResult = "\(kvsPart) · \(ckPart)"
+        if let ckPart, !kvsDelivered || !cloudKitCircuitOpen {
+            lastUploadResult = "\(kvsPart) · \(ckPart)"
+        } else {
+            lastUploadResult = kvsPart
+        }
         iCloudLogger.info("iCloud send result: \(self.lastUploadResult, privacy: .public)")
 
         guard kvsDelivered || ckDelivered else {
@@ -253,7 +322,7 @@ public actor CloudKitTransport: SyncTransport {
 
         var ckCount = 0
         var ckErrorText: String?
-        if cloudKitAvailable {
+        if cloudKitAvailable && !cloudKitCircuitOpen {
             do {
                 let ckEnvelopes = try await fetchFromCloudKitCustomZone(limit: limit)
                 ckCount = ckEnvelopes.count
@@ -261,11 +330,13 @@ public actor CloudKitTransport: SyncTransport {
                     byID[env.messageID] = env
                 }
             } catch {
-                ckErrorText = Self.shortError(error)
+                if Self.isServerRejected(error) {
+                    cloudKitCircuitOpen = true
+                } else {
+                    ckErrorText = Self.shortError(error)
+                }
                 iCloudLogger.warning("CloudKit custom-zone fetch failed: \(error.localizedDescription, privacy: .public)")
             }
-        } else {
-            ckErrorText = "CloudKit 未就绪"
         }
 
         let sorted = byID.values
@@ -279,9 +350,16 @@ public actor CloudKitTransport: SyncTransport {
             }
         }
 
-        let ckDesc = ckErrorText.map { "CK 失败(\($0))" } ?? "CK \(ckCount) 条"
+        let ckDesc: String
+        if let ckErrorText {
+            ckDesc = " · CK 失败(\(ckErrorText))"
+        } else if ckCount > 0 {
+            ckDesc = " · CK \(ckCount) 条"
+        } else {
+            ckDesc = ""
+        }
         lastPullTime = Date()
-        lastPullResult = "KVS \(kvsEnvelopes.count) 条(\(kvsSyncOK ? "sync✓" : "sync✗")) · \(ckDesc)"
+        lastPullResult = "KVS \(kvsEnvelopes.count) 条(\(kvsSyncOK ? "sync✓" : "sync✗"))\(ckDesc)"
         iCloudLogger.info("iCloud pull result: \(self.lastPullResult, privacy: .public)")
 
         return ICloudPullReport(
@@ -435,6 +513,13 @@ public actor CloudKitTransport: SyncTransport {
             stream = s
             continuation = c
         }
+    }
+
+    private static func isServerRejected(_ error: Error) -> Bool {
+        if let ck = error as? CKError, ck.code == .serverRejectedRequest {
+            return true
+        }
+        return false
     }
 
     private static func shortError(_ error: Error) -> String {

@@ -315,7 +315,12 @@ final class IOSClipViewModel {
                     }
                 } else if let rawData = try? await pickerItem.loadTransferable(type: Data.self),
                           let image = UIImage(data: rawData),
-                          let jpeg = Self.compressedJPEGData(from: image, maxBytes: Self.maxImageBytes) {
+                          let jpeg = Self.compressedJPEGData(
+                              from: image,
+                              maxBytes: (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
+                                  ? 260 * 1024
+                                  : Self.maxImageBytes
+                          ) {
                     showToast("正在加密同步图片…", systemImage: "lock", tone: .info)
                     let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
                     let report = try? await coordinator.captureLocalImage(
@@ -324,10 +329,17 @@ final class IOSClipViewModel {
                         fileName: "photo.jpg",
                         mimeType: "image/jpeg"
                     )
+                    await refreshRuntimeStatus()
                     if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
                         let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
                         successFeedbackCount += 1
                         showToast("图片已同步（\(label)）", systemImage: "checkmark", tone: .success)
+                    } else if report?.archivedToCloudKit == true {
+                        successFeedbackCount += 1
+                        showToast("图片已上传 iCloud", systemImage: "icloud.and.arrow.up", tone: .success)
+                    } else if let cloudErr = report?.cloudError {
+                        warningFeedbackCount += 1
+                        showToast("图片 iCloud 失败：\(cloudErr)", systemImage: "exclamationmark.triangle", tone: .warning)
                     } else {
                         showToast("图片已保存到本地", systemImage: "tray.and.arrow.down", tone: .info)
                     }
@@ -413,8 +425,11 @@ final class IOSClipViewModel {
         }
 
         if pasteboard.hasImages {
+            let maxBytes = (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
+                ? 260 * 1024
+                : Self.maxImageBytes
             if let image = pasteboard.image,
-               let data = Self.compressedJPEGData(from: image, maxBytes: Self.maxImageBytes) {
+               let data = Self.compressedJPEGData(from: image, maxBytes: maxBytes) {
                 markPasteboardHandled(currentCount)
                 lastLocalUserCopyAt = Date()
                 let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
@@ -758,6 +773,14 @@ final class IOSClipViewModel {
     // MARK: - Private Coordinator & Helpers
 
     private func reconnectTransports() async {
+        // When running in iCloud-only mode, keep the existing CloudKitTransport alive so we preserve
+        // KVS notifications and upload/pull diagnostics instead of tearing it down on every foreground resume.
+        if !syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled,
+           let activeCloudKit = cloudKitTransport,
+           await activeCloudKit.isAvailable() {
+            _ = try? await activeCloudKit.pullRecentWithReport(limit: 20)
+            return
+        }
         isReconnecting = true
         defer { isReconnecting = false }
         let previous = coordinator
@@ -931,6 +954,24 @@ final class IOSClipViewModel {
             if let data = image.jpegData(compressionQuality: quality),
                data.count <= maxBytes {
                 return data
+            }
+        }
+        // Downscale progressively when targeting compact channels (e.g. iCloud KVS <= 260 KiB).
+        for maxDim in [1440.0, 1080.0, 800.0] {
+            let size = image.size
+            let longest = max(size.width, size.height)
+            guard longest > 0 else { return nil }
+            let scale = min(1.0, maxDim / longest)
+            let target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
+            let renderer = UIGraphicsImageRenderer(size: target)
+            let resized = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            for quality in [0.72, 0.55, 0.4] {
+                if let data = resized.jpegData(compressionQuality: quality),
+                   data.count <= maxBytes {
+                    return data
+                }
             }
         }
         return nil

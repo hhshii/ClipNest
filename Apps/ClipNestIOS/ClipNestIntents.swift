@@ -47,6 +47,17 @@ enum ClipNestIntentHelper {
         return true
     }
 
+    static func isCloudKitEnabled() -> Bool {
+        let shared = sharedDefaults()
+        if let val = shared.object(forKey: "clipnest.sync.cloudkit.enabled") as? Bool {
+            return val
+        }
+        if let val = UserDefaults.standard.object(forKey: "clipnest.sync.cloudkit.enabled") as? Bool {
+            return val
+        }
+        return false
+    }
+
     static func relayBlobClient(roomAuthToken: String? = nil) -> RelayBlobClient? {
         guard isRelayEnabled() else { return nil }
         let shared = sharedDefaults()
@@ -148,8 +159,12 @@ struct SaveClipboardIntent: AppIntent {
                     return .result(dialog: "当前内容已是最新，无需重复同步。")
                 }
                 var synced = false
-                if let blobClient, let envelope = try? crypto.seal(item: item, senderDeviceID: deviceID) {
-                    if (try? await blobClient.publishEnvelope(envelope)) != nil {
+                if let envelope = try? crypto.seal(item: item, senderDeviceID: deviceID) {
+                    if let blobClient, (try? await blobClient.publishEnvelope(envelope)) != nil {
+                        synced = true
+                    }
+                    if ClipNestIntentHelper.isCloudKitEnabled(),
+                       CloudKitTransport.publishEnvelopeToKVS(envelope) {
                         synced = true
                     }
                 }
@@ -218,6 +233,15 @@ struct SaveClipboardIntent: AppIntent {
                     synced = true
                 }
             }
+            if ClipNestIntentHelper.isCloudKitEnabled(), jpeg.count <= 280 * 1024 {
+                var cloudItem = localItem
+                cloudItem.localMediaFileName = nil
+                cloudItem.payloadData = jpeg
+                if let envelope = try? crypto.seal(item: cloudItem, senderDeviceID: deviceID),
+                   CloudKitTransport.publishEnvelopeToKVS(envelope) {
+                    synced = true
+                }
+            }
             WidgetCenter.shared.reloadAllTimelines()
             return .result(dialog: synced ? "图片已加密同步到其他设备。" : "图片已保存到剪存。")
         }
@@ -239,16 +263,26 @@ struct PullLatestClipIntent: AppIntent {
         let crypto = E2EECrypto(keyProvider: KeychainKeyProvider(synchronizable: true))
         let deviceID = ClipNestIntentHelper.deviceID()
 
-        guard let creds = try? crypto.sessionCredentials(),
-              let blobClient = ClipNestIntentHelper.relayBlobClient(roomAuthToken: creds.roomAuthToken) else {
-            return .result(dialog: "同步中继尚未启用或配置。")
+        guard let creds = try? crypto.sessionCredentials() else {
+            return .result(dialog: "同步密钥未就绪。")
+        }
+        let blobClient = ClipNestIntentHelper.relayBlobClient(roomAuthToken: creds.roomAuthToken)
+        let cloudEnabled = ClipNestIntentHelper.isCloudKitEnabled()
+        guard blobClient != nil || cloudEnabled else {
+            return .result(dialog: "同步通道尚未启用或配置。")
         }
 
-        let envelopes = (try? await blobClient.fetchRecentEnvelopes(
-            roomID: creds.roomID,
-            deviceID: deviceID,
-            roomAuthToken: creds.roomAuthToken
-        )) ?? []
+        var envelopes: [SyncEnvelope] = []
+        if let blobClient {
+            envelopes += (try? await blobClient.fetchRecentEnvelopes(
+                roomID: creds.roomID,
+                deviceID: deviceID,
+                roomAuthToken: creds.roomAuthToken
+            )) ?? []
+        }
+        if cloudEnabled {
+            envelopes += CloudKitTransport.readEnvelopesFromKVS(limit: 20)
+        }
         let coordinator = SyncCoordinator(
             deviceID: deviceID,
             deviceName: await MainActor.run { UIDevice.current.name },
