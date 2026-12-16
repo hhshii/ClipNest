@@ -167,7 +167,7 @@ LAN 与 Relay 用 `SyncEnvelope` 传输加密条目。较大的中继媒体单�
 ## 7. 仓库目录规划
 
 ```text
-clip-nest/
+ClipNest/
 ├── docs/
 │   └── architecture.md              # 本架构文档
 ├── Packages/

@@ -9,8 +9,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/crypto"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/crypto"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
 )
 
 const (

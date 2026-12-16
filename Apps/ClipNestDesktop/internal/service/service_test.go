@@ -5,9 +5,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hhshii/clip-nest/Apps/ClipNestDesktop/internal/clipboard"
-	"github.com/hhshii/clip-nest/Apps/ClipNestDesktop/internal/config"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/clipboard"
+	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/config"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
 )
 
 type fakeMonitor struct {
@@ -91,8 +91,11 @@ func TestServiceCoreGoIntegrationAndVectors(t *testing.T) {
 	if good := svc.SetRelayURL("wss://custom-relay.example.com"); !good.OK || good.State.Settings.RelayURL != "wss://custom-relay.example.com" {
 		t.Fatalf("expected custom wss URL applied: %+v", good)
 	}
-	if reset := svc.ResetRelayURL(); !reset.OK || reset.State.Settings.RelayURL != model.DefaultRelayURL {
+	if reset := svc.ResetRelayURL(); !reset.OK || reset.State.Settings.RelayURL != model.DefaultRelayURLFromEnv() {
 		t.Fatalf("expected default Relay URL restored: %+v", reset)
+	}
+	if enableRelay := svc.SetChannelEnabled("relay", true); !enableRelay.OK || !enableRelay.State.Channels.RelayEnabled {
+		t.Fatalf("expected Relay enabled for integration capture test: %+v", enableRelay)
 	}
 
 	// 3. Passphrase validation & Swift vector room fingerprint check

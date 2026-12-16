@@ -48,9 +48,9 @@ let mockState: AppStateDTO = {
   },
   settings: {
     lanEnabled: true,
-    relayEnabled: true,
-    relayURL: "wss://clipnest-relay.fawen.workers.dev",
-    defaultRelayURL: "wss://clipnest-relay.fawen.workers.dev",
+    relayEnabled: false,
+    relayURL: "",
+    defaultRelayURL: "",
     startOnLogin: false,
     monitoringPaused: false,
     deviceName: "Windows 11 PC",
@@ -60,8 +60,8 @@ let mockState: AppStateDTO = {
     {
       id: "demo-1",
       kind: "url",
-      text: "https://github.com/hhshii/clip-nest",
-      displayPreview: "https://github.com/hhshii/clip-nest",
+      text: "https://github.com/hhshii/ClipNest",
+      displayPreview: "https://github.com/hhshii/ClipNest",
       hasLocalMedia: false,
       originDeviceID: "mac-1",
       originDeviceName: "MacBook Pro",

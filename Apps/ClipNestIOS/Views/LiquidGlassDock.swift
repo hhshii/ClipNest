@@ -1,70 +1,71 @@
-import PhotosUI
 import SwiftUI
 
-/// Cohesive, centered bottom floating Liquid Glass dock.
-/// All actions share one uniform height, consistent pill geometry, and tight grouping
-/// so the bar feels like a single native iOS 26 control surface instead of disconnected buttons.
+/// Single cohesive floating Liquid Glass dock pill with two perfectly balanced controls:
+/// 「拉取」and「推送」(which opens a clean menu to push either system clipboard or Photos/Videos).
+/// Toast notifications float out of document flow above the pill with silky capsule morphing and zero layout shift.
 struct LiquidGlassDock: View {
-    @Binding var pickedPhotos: [PhotosPickerItem]
     let toast: ToastBanner?
     let isPulling: Bool
-    let isUploadingMedia: Bool
+    let isPushing: Bool
     let onPull: () -> Void
-    let onPasteStrings: ([String]) -> Void
+    let onPushClipboard: () -> Void
+    let onPickMedia: () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.colorScheme) private var colorScheme
     @Namespace private var dockNamespace
 
+    private let barHeight: CGFloat = 48
+
+    private var toastMotion: Animation {
+        ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)
+    }
+
     var body: some View {
-        Group {
-            if #available(iOS 26, *) {
-                GlassEffectContainer(spacing: 10) {
-                    dockStack
-                }
-            } else {
-                dockStack
-            }
+        AdaptiveGlassContainer(spacing: 12) {
+            dockStack
         }
         .padding(.horizontal, 16)
         .padding(.top, 4)
         .padding(.bottom, 8)
-        .animation(
-            reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.32, dampingFraction: 0.9),
-            value: toast?.id
-        )
+        .animation(toastMotion, value: toast?.id)
     }
 
     private var dockStack: some View {
-        VStack(spacing: 8) {
-            if let toast {
-                toastPill(toast)
-                    .transition(
-                        reduceMotion
-                            ? .opacity
-                            : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity)
-                    )
+        unifiedActionPill
+            .frame(maxWidth: .infinity)
+            .overlay(alignment: .bottom) {
+                if let toast {
+                    toastPill(toast)
+                        .offset(y: -(barHeight + 10))
+                        .allowsHitTesting(false)
+                        .transition(ClipTransition.banner(reduceMotion: reduceMotion, edge: .bottom))
+                }
             }
-
-            actionIsland
-        }
-        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder
     private func toastPill(_ toast: ToastBanner) -> some View {
-        let label = HStack(spacing: 6) {
+        let accent = toastAccent(for: toast.tone)
+        let label = HStack(spacing: 7) {
             Image(systemName: toast.systemImage)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(toastAccent(for: toast.tone))
+                .font(.footnote.weight(.semibold))
+                .foregroundStyle(accent)
+                .contentTransition(.symbolEffect(.replace.downUp))
+                .symbolEffectsRemoved(reduceMotion)
+                .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: toast.tone)
                 .accessibilityHidden(true)
 
             Text(toast.message)
-                .font(.caption.weight(.medium))
+                .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+                .minimumScaleFactor(0.88)
+                .contentTransition(.opacity)
         }
-        .padding(.horizontal, 13)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .animation(toastMotion, value: toast.id)
 
         if #available(iOS 26, *) {
             label
@@ -73,102 +74,127 @@ struct LiquidGlassDock: View {
         } else {
             label
                 .background(.ultraThinMaterial, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(.primary.opacity(colorScheme == .dark ? 0.14 : 0.08), lineWidth: 0.5)
+                }
+                .shadow(
+                    color: colorScheme == .dark ? .black.opacity(0.28) : .black.opacity(0.08),
+                    radius: 12,
+                    x: 0,
+                    y: 4
+                )
         }
     }
 
-    private var actionIsland: some View {
-        HStack(spacing: 10) {
-            secondaryToolsPill
-            pasteControl
-        }
-    }
-
-    /// Unified glass capsule housing 拉取 + 媒体 with identical height and typography.
+    /// One unified glass capsule housing 拉取 + 推送 with identical size, weight, and tactile spring feedback.
     @ViewBuilder
-    private var secondaryToolsPill: some View {
+    private var unifiedActionPill: some View {
+        let shouldReduceMotion = reduceMotion
+        let symbolMotion = ClipMotion.adaptive(ClipMotion.micro, reduceMotion: shouldReduceMotion)
+
         let pill = HStack(spacing: 0) {
             Button(action: onPull) {
-                HStack(spacing: 5) {
-                    if isPulling {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "arrow.down")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    Text("拉取")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 14)
-                .frame(height: 38)
-                .contentShape(Rectangle())
+                dockActionLabel(
+                    title: "拉取",
+                    idleSymbol: "arrow.down",
+                    isActive: isPulling,
+                    shouldReduceMotion: shouldReduceMotion
+                )
             }
-            .buttonStyle(.plain)
+            .buttonStyle(ScalePressButtonStyle(pressedScale: 0.94, pressedOpacity: 0.86))
+            .hoverEffect(.highlight)
             .disabled(isPulling)
+            .keyboardShortcut("r", modifiers: .command)
             .accessibilityLabel("拉取最新剪贴板")
             .accessibilityHint("立即从已开启的同步通道拉取其他设备的最新内容")
 
             Divider()
-                .frame(height: 18)
+                .frame(height: 20)
+                .opacity(isPulling || isPushing ? 0.4 : 0.65)
+                .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: shouldReduceMotion), value: isPulling || isPushing)
 
-            PhotosPicker(
-                selection: $pickedPhotos,
-                maxSelectionCount: 5,
-                matching: .any(of: [.images, .videos])
-            ) {
-                HStack(spacing: 5) {
-                    if isUploadingMedia {
-                        ProgressView()
-                            .controlSize(.small)
-                    } else {
-                        Image(systemName: "photo")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    Text(isUploadingMedia ? "发送中" : "媒体")
-                        .font(.subheadline.weight(.semibold))
+            Menu {
+                Button {
+                    onPushClipboard()
+                } label: {
+                    Label("推送剪贴板", systemImage: "doc.on.clipboard")
                 }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 14)
-                .frame(height: 38)
-                .contentShape(Rectangle())
+
+                Button {
+                    onPickMedia()
+                } label: {
+                    Label("选择图片或视频", systemImage: "photo.on.rectangle")
+                }
+            } label: {
+                dockActionLabel(
+                    title: "推送",
+                    idleSymbol: "arrow.up",
+                    isActive: isPushing,
+                    shouldReduceMotion: shouldReduceMotion
+                )
             }
-            .disabled(isUploadingMedia)
-            .accessibilityLabel("发送图片或视频")
-            .accessibilityHint("从相册选择图片或视频并加密同步到其他设备")
+            .buttonStyle(ScalePressButtonStyle(pressedScale: 0.94, pressedOpacity: 0.86))
+            .tint(.primary)
+            .hoverEffect(.highlight)
+            .disabled(isPushing)
+            .accessibilityLabel("推送内容到其他设备")
+            .accessibilityHint("可选择推送当前系统剪贴板或相册中的图片与视频")
         }
+        .animation(symbolMotion, value: isPulling)
+        .animation(symbolMotion, value: isPushing)
 
         if #available(iOS 26, *) {
             pill
                 .glassEffect(.regular.interactive(), in: .capsule)
-                .glassEffectID("tools", in: dockNamespace)
+                .glassEffectID("unified-dock", in: dockNamespace)
         } else {
             pill
                 .background(.thinMaterial, in: Capsule())
                 .overlay {
                     Capsule()
-                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                        .strokeBorder(.primary.opacity(0.1), lineWidth: 0.5)
                 }
+                .shadow(
+                    color: colorScheme == .dark ? .black.opacity(0.24) : .black.opacity(0.08),
+                    radius: 14,
+                    x: 0,
+                    y: 4
+                )
         }
     }
 
-    @ViewBuilder
-    private var pasteControl: some View {
-        let control = PasteButton(payloadType: String.self) { strings in
-            onPasteStrings(strings)
-        }
-        .buttonBorderShape(.capsule)
-        .controlSize(.regular)
-        .tint(.accentColor)
-        .frame(height: 38)
-        .accessibilityLabel("粘贴并同步剪贴板")
+    private func dockActionLabel(
+        title: String,
+        idleSymbol: String,
+        isActive: Bool,
+        shouldReduceMotion: Bool
+    ) -> some View {
+        HStack(spacing: 7) {
+            ZStack {
+                if isActive {
+                    Image(systemName: "arrow.trianglehead.2.clockwise")
+                        .foregroundStyle(Color.accentColor)
+                        .symbolEffect(.rotate.byLayer, options: .repeating, isActive: !shouldReduceMotion)
+                        .transition(ClipTransition.pop(reduceMotion: shouldReduceMotion))
+                } else {
+                    Image(systemName: idleSymbol)
+                        .foregroundStyle(.primary)
+                        .transition(ClipTransition.pop(reduceMotion: shouldReduceMotion))
+                }
+            }
+            .font(.subheadline.weight(.semibold))
+            .frame(width: 18, height: 18)
 
-        if #available(iOS 26, *) {
-            control
-                .glassEffectID("paste", in: dockNamespace)
-        } else {
-            control
+            Text(title)
+                .font(.subheadline.weight(.semibold))
+                .foregroundStyle(isActive ? .secondary : .primary)
         }
+        .opacity(isActive ? 0.78 : 1.0)
+        .frame(minWidth: 112, minHeight: barHeight)
+        .padding(.horizontal, 10)
+        .contentShape(Rectangle())
+        .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: shouldReduceMotion), value: isActive)
     }
 
     private func toastAccent(for tone: ToastBanner.Tone) -> Color {

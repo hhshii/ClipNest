@@ -27,6 +27,11 @@
 		A1000006000000000000000F /* LiquidGlassDock.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000019 /* LiquidGlassDock.swift */; };
 		A10000060000000000000010 /* MediaPreviewSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001A /* MediaPreviewSheet.swift */; };
 		A10000060000000000000011 /* IOSSyncSettingsSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001B /* IOSSyncSettingsSheet.swift */; };
+		A10000060000000000000012 /* ClipNestDesign.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001C /* ClipNestDesign.swift */; };
+		A10000060000000000000013 /* CategoryFilterBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001D /* CategoryFilterBar.swift */; };
+		A10000060000000000000014 /* IPadSidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001E /* IPadSidebarView.swift */; };
+		A10000060000000000000015 /* ClipDetailPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001F /* ClipDetailPane.swift */; };
+		A10000060000000000000016 /* TextBigBangSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000022 /* TextBigBangSheet.swift */; };
 		A100000C0000000000000002 /* ClipNestShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000004 /* ClipNestShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A100000C0000000000000003 /* ClipNestWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000005 /* ClipNestWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A100000F0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000010 /* Assets.xcassets */; };
@@ -90,6 +95,13 @@
 		A10000050000000000000019 /* LiquidGlassDock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiquidGlassDock.swift; sourceTree = "<group>"; };
 		A1000005000000000000001A /* MediaPreviewSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPreviewSheet.swift; sourceTree = "<group>"; };
 		A1000005000000000000001B /* IOSSyncSettingsSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSSyncSettingsSheet.swift; sourceTree = "<group>"; };
+		A1000005000000000000001C /* ClipNestDesign.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipNestDesign.swift; sourceTree = "<group>"; };
+		A1000005000000000000001D /* CategoryFilterBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CategoryFilterBar.swift; sourceTree = "<group>"; };
+		A1000005000000000000001E /* IPadSidebarView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IPadSidebarView.swift; sourceTree = "<group>"; };
+		A1000005000000000000001F /* ClipDetailPane.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ClipDetailPane.swift; sourceTree = "<group>"; };
+		A10000050000000000000020 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
+		A10000050000000000000021 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
+		A10000050000000000000022 /* TextBigBangSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextBigBangSheet.swift; sourceTree = "<group>"; };
 		A10000070000000000000001 /* ClipNestMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000002 /* ClipNestIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000004 /* ClipNestShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ClipNestShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -136,8 +148,18 @@
 			isa = PBXGroup;
 			children = (
 				A10000020000000000000003 /* Apps */,
+				A1000002000000000000000E /* Config */,
 				A10000020000000000000002 /* Products */,
 			);
+			sourceTree = "<group>";
+		};
+		A1000002000000000000000E /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				A10000050000000000000020 /* Debug.xcconfig */,
+				A10000050000000000000021 /* Release.xcconfig */,
+			);
+			path = Config;
 			sourceTree = "<group>";
 		};
 		A10000020000000000000002 /* Products */ = {
@@ -216,10 +238,15 @@
 		A1000002000000000000000D /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				A1000005000000000000001C /* ClipNestDesign.swift */,
 				A10000050000000000000017 /* LiquidGlassHelpers.swift */,
+				A1000005000000000000001D /* CategoryFilterBar.swift */,
 				A10000050000000000000018 /* ClipRowView.swift */,
+				A1000005000000000000001E /* IPadSidebarView.swift */,
+				A1000005000000000000001F /* ClipDetailPane.swift */,
 				A10000050000000000000019 /* LiquidGlassDock.swift */,
 				A1000005000000000000001A /* MediaPreviewSheet.swift */,
+				A10000050000000000000022 /* TextBigBangSheet.swift */,
 				A1000005000000000000001B /* IOSSyncSettingsSheet.swift */,
 			);
 			path = Views;
@@ -433,6 +460,11 @@
 				A1000006000000000000000F /* LiquidGlassDock.swift in Sources */,
 				A10000060000000000000010 /* MediaPreviewSheet.swift in Sources */,
 				A10000060000000000000011 /* IOSSyncSettingsSheet.swift in Sources */,
+				A10000060000000000000012 /* ClipNestDesign.swift in Sources */,
+				A10000060000000000000013 /* CategoryFilterBar.swift in Sources */,
+				A10000060000000000000014 /* IPadSidebarView.swift in Sources */,
+				A10000060000000000000015 /* ClipDetailPane.swift in Sources */,
+				A10000060000000000000016 /* TextBigBangSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -471,6 +503,7 @@
 /* Begin XCBuildConfiguration section */
 		A100000B0000000000000001 /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = A10000050000000000000020 /* Debug.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
@@ -489,6 +522,7 @@
 		};
 		A100000B0000000000000002 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = A10000050000000000000021 /* Release.xcconfig */;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;

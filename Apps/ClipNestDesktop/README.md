@@ -14,7 +14,7 @@ Cross-platform desktop client for **ClipNest (剪存)** built with pure-Go **[My
   - `AddClipboardFormatListener` on a hidden `HWND_MESSAGE` window (`user32.dll` / `kernel32.dll` / `shell32.dll`, zero cgo)
   - Supports `CF_UNICODETEXT`, `PNG`, `CF_DIB` / `CF_DIBV5` (full pure-Go DIB decoder & encoder), and `CF_HDROP` file/image/video drops
   - Respects `ExcludeClipboardContentFromMonitorProcessing` & `CanIncludeInClipboardHistory` (concealed sync key export + password manager exclusion)
-- **Relay Server URL Configuration**: Default `wss://clipnest-relay.fawen.workers.dev` with inline `wss://` / `https://` (+ loopback) validation, Apply & Reset Default.
+- **Relay Server URL Configuration**: Configurable self-hosted Relay URL (or optional local `CLIPNEST_DEFAULT_RELAY_URL` env override) with inline `wss://` / `https://` (+ loopback) validation.
 
 ## Prerequisites
 - Go `1.27.3+` (or Go `1.26+` with `GOTOOLCHAIN=auto`)

@@ -11,6 +11,8 @@ public actor LANTransport: SyncTransport {
         let handshakeTimer: Task<Void, Never>
         var isReady: Bool = false
         var isAuthenticated: Bool = false
+        var linkKind: LANLinkKind?
+        var interfaceName: String?
         var readinessWaiters: [CheckedContinuation<Void, any Error>] = []
     }
 
@@ -22,11 +24,13 @@ public actor LANTransport: SyncTransport {
     private let deviceID: String
     private let credentials: LANSessionCredentials
     private let enableBonjour: Bool
+    private let preferPeerToPeer: Bool
     private let queue = DispatchQueue(label: "com.clipnest.lan-transport")
 
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var boundPort: UInt16?
+    private var prohibitedNonP2PInterfaces: [NWInterface] = []
     private var startWaiters: [CheckedContinuation<Void, any Error>] = []
 
     private var connections: [UUID: PeerConnectionEntry] = [:]
@@ -34,17 +38,34 @@ public actor LANTransport: SyncTransport {
 
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
+    private var onPeerReady: (@Sendable () async -> Void)?
 
     public init(
         deviceID: String,
         credentials: LANSessionCredentials,
         serviceType: String = AppGroupConfig.bonjourServiceType,
-        enableBonjour: Bool = true
+        enableBonjour: Bool = true,
+        preferPeerToPeer: Bool = false
     ) {
         self.deviceID = deviceID
         self.credentials = credentials
         self.serviceType = serviceType
         self.enableBonjour = enableBonjour
+        self.preferPeerToPeer = preferPeerToPeer
+    }
+
+    public func setOnPeerReady(_ handler: (@Sendable () async -> Void)?) {
+        onPeerReady = handler
+    }
+
+    /// Restarts Bonjour discovery when enabled so a freshly foregrounded iOS/iPadOS device
+    /// immediately rediscovers LAN peers without dropping any already-ready connections.
+    public func refreshDiscovery() {
+        guard enableBonjour, listener != nil else { return }
+        browser?.browseResultsChangedHandler = nil
+        browser?.cancel()
+        browser = nil
+        startBrowsing()
     }
 
     /// Bound TCP listener port once `start()` completes.
@@ -66,11 +87,47 @@ public actor LANTransport: SyncTransport {
         connections.values.contains(where: \.isReady)
     }
 
+    public func connectionDetails() -> LANConnectionDetails {
+        let readyEntries = connections.values.filter(\.isReady)
+        guard !readyEntries.isEmpty else {
+            return LANConnectionDetails(preferPeerToPeer: preferPeerToPeer)
+        }
+        var links = Set<LANLinkKind>()
+        var interfaces = Set<String>()
+        for entry in readyEntries {
+            let resolved: (LANLinkKind?, String?) = if let kind = entry.linkKind {
+                (kind, entry.interfaceName)
+            } else {
+                Self.inspectPath(entry.connection.currentPath)
+            }
+            if let kind = resolved.0 {
+                links.insert(kind)
+            } else {
+                links.insert(.other)
+            }
+            if let name = resolved.1, !name.isEmpty {
+                interfaces.insert(name)
+            }
+        }
+        return LANConnectionDetails(
+            readyPeerCount: readyEntries.count,
+            activeLinks: links,
+            interfaceNames: interfaces.sorted(),
+            preferPeerToPeer: preferPeerToPeer
+        )
+    }
+
     public func start() async throws {
         ensureStream()
         if listener != nil {
             try await waitForListener()
             return
+        }
+
+        if enableBonjour && preferPeerToPeer {
+            prohibitedNonP2PInterfaces = await Self.snapshotNonP2PInterfaces(queue: queue)
+        } else {
+            prohibitedNonP2PInterfaces = []
         }
 
         let parameters = try connectionParameters()
@@ -217,10 +274,18 @@ public actor LANTransport: SyncTransport {
         "clipnest-\(deviceID.prefix(8))"
     }
 
-    private func connectionParameters() throws -> NWParameters {
+    private func connectionParameters(requiredInterface: NWInterface? = nil) throws -> NWParameters {
         let parameters = try LANTLS.parameters(preSharedKey: credentials.preSharedKey)
         if enableBonjour {
             parameters.includePeerToPeer = true
+            if let requiredInterface {
+                parameters.requiredInterface = requiredInterface
+            } else if preferPeerToPeer {
+                parameters.prohibitedInterfaceTypes = [.wiredEthernet, .cellular]
+                if !prohibitedNonP2PInterfaces.isEmpty {
+                    parameters.prohibitedInterfaces = prohibitedNonP2PInterfaces
+                }
+            }
         } else {
             parameters.requiredInterfaceType = .loopback
         }
@@ -276,6 +341,12 @@ public actor LANTransport: SyncTransport {
         let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: serviceType, domain: nil)
         let browseParameters = NWParameters.tcp
         browseParameters.includePeerToPeer = true
+        if preferPeerToPeer {
+            browseParameters.prohibitedInterfaceTypes = [.wiredEthernet, .cellular]
+            if !prohibitedNonP2PInterfaces.isEmpty {
+                browseParameters.prohibitedInterfaces = prohibitedNonP2PInterfaces
+            }
+        }
         let newBrowser = NWBrowser(for: descriptor, using: browseParameters)
         newBrowser.browseResultsChangedHandler = { [weak self, weak newBrowser] results, _ in
             guard let newBrowser else { return }
@@ -295,8 +366,18 @@ public actor LANTransport: SyncTransport {
             }
             guard case .bonjour(let txtRecord) = result.metadata,
                   txtRecord["r"]?.lowercased() == credentials.roomTag else { continue }
+
+            let interfaceNames = result.interfaces.map(\.name)
+            guard Self.shouldDialDiscoveredInterfaces(interfaceNames: interfaceNames, preferPeerToPeer: preferPeerToPeer) else {
+                continue
+            }
+            let p2pInterface: NWInterface? = preferPeerToPeer
+                ? result.interfaces.first(where: { Self.isPeerToPeerInterfaceName($0.name) })
+                : nil
+
             let peerID = Self.peerIdentity(for: result.endpoint)
-            guard peerKeyToConnectionID[peerID] == nil, let parameters = try? connectionParameters() else {
+            guard peerKeyToConnectionID[peerID] == nil,
+                  let parameters = try? connectionParameters(requiredInterface: p2pInterface) else {
                 continue
             }
             let connection = NWConnection(to: result.endpoint, using: parameters)
@@ -351,6 +432,10 @@ public actor LANTransport: SyncTransport {
         connection.viabilityUpdateHandler = { [weak self] isViable in
             Task { await self?.handleConnectionViability(isViable, key: key) }
         }
+        connection.pathUpdateHandler = { [weak self] path in
+            let inspected = Self.inspectPath(path)
+            Task { await self?.handleConnectionPathUpdate(linkKind: inspected.0, interfaceName: inspected.1, key: key) }
+        }
         connection.start(queue: queue)
         return key
     }
@@ -363,6 +448,21 @@ public actor LANTransport: SyncTransport {
     private func handleConnectionViability(_ isViable: Bool, key: UUID) {
         guard var entry = connections[key], entry.isAuthenticated else { return }
         entry.isReady = isViable && entry.connection.state == .ready
+        connections[key] = entry
+    }
+
+    private func handleConnectionPathUpdate(linkKind: LANLinkKind?, interfaceName: String?, key: UUID) {
+        guard var entry = connections[key] else { return }
+        if enableBonjour && preferPeerToPeer, let linkKind, linkKind != .peerToPeer {
+            removeConnection(key: key, error: SyncTransportError.notConnected)
+            return
+        }
+        if let linkKind {
+            entry.linkKind = linkKind
+        }
+        if let interfaceName, !interfaceName.isEmpty {
+            entry.interfaceName = interfaceName
+        }
         connections[key] = entry
     }
 
@@ -381,6 +481,18 @@ public actor LANTransport: SyncTransport {
                 return
             }
             let shouldStartReceive = !entry.isAuthenticated
+            let inspected = Self.inspectPath(entry.connection.currentPath)
+            let resolvedKind = inspected.0 ?? entry.linkKind
+            if enableBonjour && preferPeerToPeer, resolvedKind != .peerToPeer {
+                removeConnection(key: key, error: SyncTransportError.notConnected)
+                return
+            }
+            if let kind = inspected.0 {
+                entry.linkKind = kind
+            }
+            if let iface = inspected.1, !iface.isEmpty {
+                entry.interfaceName = iface
+            }
             entry.handshakeTimer.cancel()
             entry.isAuthenticated = true
             entry.isReady = true
@@ -393,6 +505,9 @@ public actor LANTransport: SyncTransport {
             }
             if shouldStartReceive {
                 receiveNextFrame(from: entry.connection, key: key)
+                if let onPeerReady {
+                    Task { await onPeerReady() }
+                }
             }
 
         case .waiting(let error):
@@ -498,6 +613,108 @@ public actor LANTransport: SyncTransport {
                 }
             })
         }
+    }
+
+    static func isPeerToPeerInterfaceName(_ name: String) -> Bool {
+        let lower = name.lowercased()
+        return lower.hasPrefix("awdl") || lower.hasPrefix("llw")
+    }
+
+    static func shouldDialDiscoveredInterfaces(interfaceNames: [String], preferPeerToPeer: Bool) -> Bool {
+        guard preferPeerToPeer else { return true }
+        guard !interfaceNames.isEmpty else { return true }
+        return interfaceNames.contains(where: isPeerToPeerInterfaceName)
+    }
+
+    static func classifyInterface(name: String, type: NWInterface.InterfaceType) -> LANLinkKind {
+        if isPeerToPeerInterfaceName(name) {
+            return .peerToPeer
+        }
+        switch type {
+        case .wifi:
+            return .wifi
+        case .wiredEthernet:
+            return .wired
+        case .loopback:
+            return .loopback
+        case .cellular, .other:
+            return .other
+        @unknown default:
+            return .other
+        }
+    }
+
+    private final class OneShotContinuationBox<Value: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var continuation: CheckedContinuation<Value, Never>?
+
+        init(_ continuation: CheckedContinuation<Value, Never>) {
+            self.continuation = continuation
+        }
+
+        func finish(with value: Value) {
+            lock.lock()
+            let cont = continuation
+            continuation = nil
+            lock.unlock()
+            cont?.resume(returning: value)
+        }
+    }
+
+    private static func snapshotNonP2PInterfaces(queue: DispatchQueue) async -> [NWInterface] {
+        await withCheckedContinuation { continuation in
+            let box = OneShotContinuationBox(continuation)
+            let monitor = NWPathMonitor()
+            monitor.pathUpdateHandler = { path in
+                let nonP2P = path.availableInterfaces.filter { !isPeerToPeerInterfaceName($0.name) }
+                monitor.pathUpdateHandler = nil
+                monitor.cancel()
+                box.finish(with: nonP2P)
+            }
+            monitor.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + .milliseconds(250)) {
+                monitor.pathUpdateHandler = nil
+                monitor.cancel()
+                box.finish(with: [])
+            }
+        }
+    }
+
+    private static func inspectPath(_ path: NWPath?) -> (LANLinkKind?, String?) {
+        guard let path else { return (nil, nil) }
+
+        if case .hostPort(let host, _) = path.localEndpoint {
+            switch host {
+            case .ipv6(let addr):
+                if let iface = addr.interface {
+                    return (classifyInterface(name: iface.name, type: iface.type), iface.name)
+                }
+            case .ipv4(let addr):
+                if let iface = addr.interface {
+                    return (classifyInterface(name: iface.name, type: iface.type), iface.name)
+                }
+            case .name:
+                break
+            @unknown default:
+                break
+            }
+        }
+
+        if let p2pInterface = path.availableInterfaces.first(where: {
+            let lower = $0.name.lowercased()
+            return lower.hasPrefix("awdl") || lower.hasPrefix("llw")
+        }) {
+            return (.peerToPeer, p2pInterface.name)
+        }
+
+        if let primary = path.availableInterfaces.first {
+            return (classifyInterface(name: primary.name, type: primary.type), primary.name)
+        }
+
+        if path.usesInterfaceType(.loopback) { return (.loopback, nil) }
+        if path.usesInterfaceType(.wiredEthernet) { return (.wired, nil) }
+        if path.usesInterfaceType(.wifi) { return (.wifi, nil) }
+        return (nil, nil)
     }
 
     static func peerIdentity(for endpoint: NWEndpoint) -> String {

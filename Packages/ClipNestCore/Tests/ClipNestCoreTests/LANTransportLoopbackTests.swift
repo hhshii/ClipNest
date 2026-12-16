@@ -246,4 +246,71 @@ struct LANTransportLoopbackTests {
         try await client.connect(host: "127.0.0.1", port: port)
         #expect(await client.isAvailable())
     }
+
+    @Test("LAN interface classification distinguishes AWDL P2P, Wi-Fi, wired, and loopback")
+    func classifiesLANInterfaces() {
+        #expect(LANTransport.classifyInterface(name: "awdl0", type: .wifi) == .peerToPeer)
+        #expect(LANTransport.classifyInterface(name: "llw0", type: .other) == .peerToPeer)
+        #expect(LANTransport.classifyInterface(name: "en0", type: .wifi) == .wifi)
+        #expect(LANTransport.classifyInterface(name: "en5", type: .wiredEthernet) == .wired)
+        #expect(LANTransport.classifyInterface(name: "lo0", type: .loopback) == .loopback)
+
+        let p2pOnly = LANConnectionDetails(readyPeerCount: 1, activeLinks: [.peerToPeer], interfaceNames: ["awdl0"])
+        #expect(p2pOnly.isConnected)
+        #expect(p2pOnly.isPurePeerToPeer)
+        #expect(p2pOnly.shortLabel == "P2P 直连")
+        #expect(p2pOnly.detailLabel == "P2P 点对点直连 (AWDL)")
+
+        let wifiOnly = LANConnectionDetails(readyPeerCount: 1, activeLinks: [.wifi], interfaceNames: ["en0"])
+        #expect(!wifiOnly.usesPeerToPeer)
+        #expect(!wifiOnly.isPurePeerToPeer)
+        #expect(wifiOnly.shortLabel == "Wi-Fi 直连")
+
+        let dual = LANConnectionDetails(readyPeerCount: 2, activeLinks: [.wifi, .peerToPeer], interfaceNames: ["awdl0", "en0"])
+        #expect(dual.usesPeerToPeer)
+        #expect(!dual.isPurePeerToPeer)
+        #expect(dual.shortLabel == "Wi-Fi + P2P")
+
+        let waitingP2P = LANConnectionDetails(preferPeerToPeer: true)
+        #expect(waitingP2P.shortLabel == "等待 P2P")
+        #expect(waitingP2P.detailLabel.contains("不尝试 Wi-Fi"))
+
+        #expect(LANTransport.shouldDialDiscoveredInterfaces(interfaceNames: ["en0"], preferPeerToPeer: false))
+        #expect(!LANTransport.shouldDialDiscoveredInterfaces(interfaceNames: ["en0"], preferPeerToPeer: true))
+        #expect(!LANTransport.shouldDialDiscoveredInterfaces(interfaceNames: ["en0", "en1"], preferPeerToPeer: true))
+        #expect(LANTransport.shouldDialDiscoveredInterfaces(interfaceNames: ["awdl0"], preferPeerToPeer: true))
+        #expect(LANTransport.shouldDialDiscoveredInterfaces(interfaceNames: ["en0", "awdl0"], preferPeerToPeer: true))
+        #expect(LANTransport.shouldDialDiscoveredInterfaces(interfaceNames: ["llw0"], preferPeerToPeer: true))
+    }
+
+    @Test("SyncRuntimeStatus reports loopback LANConnectionDetails when connected")
+    func runtimeStatusIncludesLANDetails() async throws {
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let creds = try crypto.transportCredentials()
+        let serverLAN = LANTransport(deviceID: "server-details", credentials: creds.lan, enableBonjour: false)
+        let clientLAN = LANTransport(deviceID: "client-details", credentials: creds.lan, enableBonjour: false)
+        let coordinator = SyncCoordinator(
+            deviceID: "client-details",
+            deviceName: "Client",
+            store: InMemoryClipStore(),
+            crypto: crypto,
+            lanTransport: clientLAN
+        )
+        defer {
+            Task {
+                await coordinator.stop()
+                await serverLAN.stop()
+            }
+        }
+
+        try await serverLAN.start()
+        await coordinator.start()
+        let port = try #require(await serverLAN.listeningPort)
+        try await clientLAN.connect(host: "127.0.0.1", port: port)
+
+        let status = await coordinator.runtimeStatus()
+        #expect(status.lanConnected)
+        #expect(status.lanDetails.readyPeerCount == 1)
+        #expect(status.lanDetails.activeLinks.contains(.loopback))
+    }
 }

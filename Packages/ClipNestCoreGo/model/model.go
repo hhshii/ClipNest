@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -39,12 +40,18 @@ const (
 	// Items starting with this prefix (case-insensitive) are never stored or synced.
 	SyncKeyPrefix = "clipnest-key:"
 
-	// DefaultRelayURL is the hosted ClipNest Cloudflare Workers relay endpoint.
-	DefaultRelayURL = "wss://clipnest-relay.fawen.workers.dev"
+	// DefaultRelayURL is empty in distributed builds; local developers may inject
+	// CLIPNEST_DEFAULT_RELAY_URL via environment variables (see DefaultRelayURLFromEnv).
+	DefaultRelayURL = ""
 
 	// DefaultMaxHistoryCount matches Swift SyncSettings.defaultMaxHistoryCount.
 	DefaultMaxHistoryCount = 500
 )
+
+// DefaultRelayURLFromEnv returns the optional local Relay URL from CLIPNEST_DEFAULT_RELAY_URL.
+func DefaultRelayURLFromEnv() string {
+	return strings.TrimSpace(os.Getenv("CLIPNEST_DEFAULT_RELAY_URL"))
+}
 
 // NewUUID generates a random RFC 4122 version 4 UUID string in uppercase
 // (matching Swift Foundation UUID().uuidString).
@@ -283,13 +290,14 @@ type SyncPreferences struct {
 }
 
 // DefaultSyncPreferences returns default cross-platform desktop preferences
-// (LAN enabled, Relay enabled with default hosted relay, CloudKit Apple-only disabled).
+// (LAN enabled; Relay enabled only when CLIPNEST_DEFAULT_RELAY_URL is provided; CloudKit Apple-only disabled).
 func DefaultSyncPreferences() SyncPreferences {
+	defaultRelay := DefaultRelayURLFromEnv()
 	return SyncPreferences{
 		IsLANEnabled:          true,
-		IsRelayEnabled:        true,
+		IsRelayEnabled:        defaultRelay != "",
 		IsCloudKitEnabled:     false,
-		RelayBaseURLString:    DefaultRelayURL,
+		RelayBaseURLString:    defaultRelay,
 		AutoCleanTrackingURLs: true,
 		MaxHistoryCount:       DefaultMaxHistoryCount,
 	}

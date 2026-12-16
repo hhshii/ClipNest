@@ -1,42 +1,49 @@
-# 剪存（ClipNest）
+<p align="center">
+  <img src="Apps/SharedAssets/Assets.xcassets/AppIcon.appiconset/icon_256.png" width="112" height="112" alt="ClipNest app icon">
+</p>
 
-一款面向 Apple 生态（macOS ⇄ iOS）的**极速、端到端加密跨端剪贴板应用**，用于替代卡顿不稳定的 Apple Handoff，同时提供 iOS 剪贴板历史、桌面小组件与系统分享同步。
+<h1 align="center">ClipNest</h1>
 
-## 核心特性规划
+<p align="center">Fast, end-to-end encrypted clipboard sync across your devices.</p>
 
-- **三层互补同步架构**：
-  1. **局域网直连（Bonjour）**：同 Wi-Fi 下 10~50ms 毫秒级秒传（文字 & 大图）。
-  2. **轻量加密中继（Cloudflare Workers + Durable Objects）**：跨网络（5G / 代理）100~300ms 实时推送，服务端仅透传密文。
-  3. **iCloud（CloudKit）**：长期历史、收藏与分组持久同步，支持换机恢复与无中继兜底。
-- **默认端到端加密（E2EE）**：使用 CryptoKit（AES-256-GCM + HKDF），密钥通过 iCloud Keychain 自动同步，免扫码配对。
-- **iOS 高效入口**：`PasteButton` 免弹窗收录、App Intents（操作按钮 / 轻点背面 / 控制中心）、桌面小组件、Share Extension。
+<p align="center">
+  <strong>English</strong> · <a href="README.zh-CN.md" lang="zh-CN">简体中文</a>
+</p>
 
-详细架构与协议设计见 [docs/architecture.md](docs/architecture.md)。
+<p align="center">
+  <a href="https://clipnest-app.pages.dev"><strong>Visit Website</strong></a> · <a href="https://clipnest-app.pages.dev/support/">Support</a> · <a href="https://clipnest-app.pages.dev/privacy/">Privacy Policy</a><br>
+  macOS 15+, iOS/iPadOS 18+, Windows 10+, Android 8+, and HarmonyOS NEXT
+</p>
 
-## 同步兼容性与性能验证
+## About
 
-- 局域网直连要求两端都支持 TLS-PSK 并使用同一把主密钥。升级后请同步更新其他设备，旧版明文 TCP 连接无法加入。中继仍使用原有的加密信封格式。
-- 自托管中继请使用 `wss://` 或 `https://`。明文 `ws://` 和 `http://` 只允许用于本机回环调试。
-- [本机回环基准与实测结果](Benchmarks/README.md)分别覆盖短文本、长编码文本、历史热读和新实例首读。计时从连接就绪后开始，实际跨设备体验还受剪贴板轮询、网络和系统调度影响。
+ClipNest pushes clipboard items as soon as you copy them instead of waiting until you paste. Sync text, links, colors, images, and videos across Apple, Windows, Android, and HarmonyOS devices with one shared end-to-end encrypted protocol.
 
-## 项目结构
+## Features
 
-- `Packages/ClipNestCore`：跨 macOS / iOS / Extensions 共享的 Swift 6 核心包（数据模型、E2EE、幂等存储、三层同步路由、内容分类）。
-- `Apps/ClipNestMac`：macOS 菜单栏常驻 App（自动监听剪贴板并推送、接收手机推送自动写回）。
-- `Apps/ClipNestIOS`：iOS 主 App（历史/收藏列表、`PasteButton`、App Intents）。
-- `Apps/Extensions`：iOS 桌面小组件与系统分享扩展。
-- `Relay`：Cloudflare Workers + Durable Objects 端到端加密 WebSocket 中继服务。
-- `ClipNest.xcodeproj`：Xcode 工程（支持 macOS 与 iOS 模拟器直接构建）。
+- **Three sync channels.** Direct peer-to-peer sync over local Wi-Fi (Bonjour/mDNS with TLS-PSK), a Cloudflare Workers relay for cross-network sync, and optional iCloud sync on Apple devices. Each channel can be toggled independently.
+- **Native apps everywhere.** Menu bar watcher on macOS; iPhone and iPad app with Home Screen widgets, Share Extension, `PasteButton`, and App Intents; plus native clients for Windows, Android, and HarmonyOS NEXT.
+- **History and media.** Keep searchable clipboard history and pinned items for plain text, URLs, colors, images, and videos, with automatic content tagging and link cleanup.
+- **Self-hostable relay.** Run the Cloudflare Workers and Durable Objects relay in `Relay/` on your own account using `wss://` or `https://`, or connect to the default relay.
 
-## 环境要求与快速开始
+## Privacy
 
-- macOS 15+ / iOS 18+（当前环境验证基于 Xcode 27.3 / Swift 6.4.4）
-- 运行共享核心包单元测试：
-  ```bash
-  swift test --package-path Packages/ClipNestCore
-  ```
-- 使用 Xcode 打开工程：
-  ```bash
-  open ClipNest.xcodeproj
-  ```
-  > 首次真机调试时，请在 Xcode 的 Signing & Capabilities 中选择你的 Apple Development Team，并配置 App Group、iCloud Keychain 与 CloudKit Container。
+Every clipboard item and media file is encrypted on-device with AES-256-GCM before leaving your device. Keys sync through iCloud Keychain on Apple devices or via a passphrase or sync key across platforms, with no account required. On macOS and Windows, concealed and password-manager clipboard items are skipped automatically.
+
+## Development
+
+Open `ClipNest.xcodeproj` in Xcode and select the `ClipNestMac` or `ClipNestIOS` scheme. For first-time device builds, configure your Apple Development Team, App Group, iCloud Keychain, and CloudKit container under Signing & Capabilities.
+
+Run the shared Swift core tests from the repository root:
+
+```sh
+swift test --package-path Packages/ClipNestCore
+```
+
+- **Other clients:** Build and test instructions live in [Windows (`Apps/ClipNestDesktop`)](Apps/ClipNestDesktop/README.md), [Android (`Apps/ClipNestAndroid`)](Apps/ClipNestAndroid/README.md), and [HarmonyOS NEXT (`Apps/ClipNestHarmony`)](Apps/ClipNestHarmony/README.md).
+- **Relay and website:** The Cloudflare Workers relay is in `Relay/` (`pnpm test` and `pnpm typecheck`), and the website is in [`site/`](site/README.md).
+- **Specs and benchmarks:** See [docs/architecture.md](docs/architecture.md), [docs/protocol.md](docs/protocol.md), and [Benchmarks/README.md](Benchmarks/README.md).
+
+## Support
+
+For questions or feedback, open an issue on [GitHub](https://github.com/hhshii/ClipNest/issues) or [email ClipNest support](mailto:sngfw123@gmail.com).

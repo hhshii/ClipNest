@@ -12,6 +12,9 @@ public struct ICloudDiagnostics: Equatable, Sendable {
     public let lastUploadResult: String
     public let lastPullTime: Date?
     public let lastPullResult: String
+    public let cleanupPolicy: ICloudCleanupPolicy
+    public let lastCleanupTime: Date?
+    public let lastCleanupResult: String
 
     public init(
         accountStatus: String = "未启动",
@@ -20,7 +23,10 @@ public struct ICloudDiagnostics: Equatable, Sendable {
         lastUploadTime: Date? = nil,
         lastUploadResult: String = "尚未上传",
         lastPullTime: Date? = nil,
-        lastPullResult: String = "尚未拉取"
+        lastPullResult: String = "尚未拉取",
+        cleanupPolicy: ICloudCleanupPolicy = .disabled,
+        lastCleanupTime: Date? = nil,
+        lastCleanupResult: String = "未执行"
     ) {
         self.accountStatus = accountStatus
         self.kvsKeyCount = kvsKeyCount
@@ -29,6 +35,32 @@ public struct ICloudDiagnostics: Equatable, Sendable {
         self.lastUploadResult = lastUploadResult
         self.lastPullTime = lastPullTime
         self.lastPullResult = lastPullResult
+        self.cleanupPolicy = cleanupPolicy
+        self.lastCleanupTime = lastCleanupTime
+        self.lastCleanupResult = lastCleanupResult
+    }
+}
+
+public struct ICloudCleanupReport: Equatable, Sendable {
+    public let policy: ICloudCleanupPolicy
+    public let deletedKVSCount: Int
+    public let deletedCloudKitCount: Int
+    public let errorDescription: String?
+
+    public var totalDeletedCount: Int {
+        deletedKVSCount + deletedCloudKitCount
+    }
+
+    public init(
+        policy: ICloudCleanupPolicy,
+        deletedKVSCount: Int,
+        deletedCloudKitCount: Int,
+        errorDescription: String? = nil
+    ) {
+        self.policy = policy
+        self.deletedKVSCount = deletedKVSCount
+        self.deletedCloudKitCount = deletedCloudKitCount
+        self.errorDescription = errorDescription
     }
 }
 
@@ -64,6 +96,10 @@ public actor CloudKitTransport: SyncTransport {
     private static let maxKVSEnvelopes = 14
     private static let maxSingleEnvelopeBytes = 420 * 1024
     private static let maxTotalKVSBytes = 780 * 1024
+    private static let cloudKitDeleteBatchSize = 200
+    private static let autoCleanupInterval: TimeInterval = 15 * 60
+    private static let sendsBeforeAutoCleanup = 10
+    private static let maxZoneChangePages = 50
     private static let customZoneID = CKRecordZone.ID(zoneName: "ClipNestSyncZone", ownerName: CKCurrentUserDefaultName)
 
     private let containerIdentifier: String
@@ -81,6 +117,16 @@ public actor CloudKitTransport: SyncTransport {
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
 
+    private var cleanupPolicy: ICloudCleanupPolicy
+    private var lastCleanupTime: Date?
+    private var lastCleanupResult: String
+    private var lastCloudKitAutoCleanupAttempt: Date?
+    private var sendsSinceLastCleanup = 0
+    private var isCleanupRunning = false
+    private var autoCleanupTask: Task<Void, Never>?
+    private var onCleanupPolicySynced: (@Sendable (ICloudCleanupPolicy) async -> Void)?
+    private var onRelayURLSynced: (@Sendable (String) async -> Void)?
+
     private var accountStatusText = "未启动"
     private var lastUploadTime: Date?
     private var lastUploadResult = "尚未上传"
@@ -89,10 +135,13 @@ public actor CloudKitTransport: SyncTransport {
 
     public init(
         containerIdentifier: String = AppGroupConfig.iCloudContainerID,
-        keyValueStore: NSUbiquitousKeyValueStore = .default
+        keyValueStore: NSUbiquitousKeyValueStore = .default,
+        cleanupPolicy: ICloudCleanupPolicy = .disabled
     ) {
         self.containerIdentifier = containerIdentifier
         self.kvs = keyValueStore
+        self.cleanupPolicy = cleanupPolicy
+        self.lastCleanupResult = cleanupPolicy.isEnabled ? "等待执行" : "已关闭"
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
         self.encoder = enc
@@ -105,6 +154,69 @@ public actor CloudKitTransport: SyncTransport {
         isStarted
     }
 
+    public func currentCleanupPolicy() async -> ICloudCleanupPolicy {
+        cleanupPolicy
+    }
+
+    public func setOnCleanupPolicySynced(_ handler: (@Sendable (ICloudCleanupPolicy) async -> Void)?) {
+        onCleanupPolicySynced = handler
+    }
+
+    public func setOnRelayURLSynced(_ handler: (@Sendable (String) async -> Void)?) {
+        onRelayURLSynced = handler
+    }
+
+    /// Reconciles local and iCloud KVS cleanup configuration. If a newer remote configuration is found,
+    /// updates this transport, persists it locally, and notifies `onCleanupPolicySynced`.
+    @discardableResult
+    public func syncCleanupPolicyFromICloud() async -> ICloudCleanupPolicy? {
+        guard let syncedPolicy = ICloudCleanupPolicy.reconcileWithICloudKVS(keyValueStore: kvs) else {
+            return nil
+        }
+        if syncedPolicy != cleanupPolicy {
+            await updateCleanupPolicy(syncedPolicy, triggerImmediateCleanup: false)
+        }
+        await onCleanupPolicySynced?(syncedPolicy)
+        return syncedPolicy
+    }
+
+    /// Reconciles local and iCloud KVS Relay URL configuration. If a newer valid remote URL is found,
+    /// persists it locally and notifies `onRelayURLSynced`.
+    @discardableResult
+    public func syncRelayURLFromICloud() async -> String? {
+        guard let syncedURL = ICloudRelayURLSync.reconcileWithICloudKVS(keyValueStore: kvs) else {
+            return nil
+        }
+        await onRelayURLSynced?(syncedURL)
+        return syncedURL
+    }
+
+    public func updateCleanupPolicy(
+        _ policy: ICloudCleanupPolicy,
+        triggerImmediateCleanup: Bool = false
+    ) async {
+        cleanupPolicy = policy
+        lastCloudKitAutoCleanupAttempt = nil
+        sendsSinceLastCleanup = 0
+        if !policy.isEnabled {
+            autoCleanupTask?.cancel()
+            autoCleanupTask = nil
+            lastCleanupResult = "已关闭"
+            return
+        }
+        lastCleanupResult = "等待执行"
+        let deletedKVS = pruneKVSKeys(now: Date(), policy: policy)
+        if deletedKVS > 0 {
+            _ = kvs.synchronize()
+        }
+        guard isStarted else { return }
+        if triggerImmediateCleanup {
+            _ = await runCleanupNow()
+        } else {
+            scheduleAutoCleanupIfNeeded(force: true)
+        }
+    }
+
     public func diagnostics() async -> ICloudDiagnostics {
         let count = kvs.dictionaryRepresentation.keys.filter { $0.hasPrefix(Self.kvsKeyPrefix) }.count
         return ICloudDiagnostics(
@@ -114,7 +226,10 @@ public actor CloudKitTransport: SyncTransport {
             lastUploadTime: lastUploadTime,
             lastUploadResult: lastUploadResult,
             lastPullTime: lastPullTime,
-            lastPullResult: lastPullResult
+            lastPullResult: lastPullResult,
+            cleanupPolicy: cleanupPolicy,
+            lastCleanupTime: lastCleanupTime,
+            lastCleanupResult: lastCleanupResult
         )
     }
 
@@ -173,13 +288,18 @@ public actor CloudKitTransport: SyncTransport {
         isStarted = true
         iCloudLogger.info("iCloud transport started: \(self.accountStatusText, privacy: .public)")
 
+        _ = await syncCleanupPolicyFromICloud()
+        _ = await syncRelayURLFromICloud()
         await ingestKVSEnvelopes(emitAll: false)
+        scheduleAutoCleanupIfNeeded(force: false)
     }
 
     public func stop() async {
         isStarted = false
         cloudKitAvailable = false
         accountStatusText = "已关闭"
+        autoCleanupTask?.cancel()
+        autoCleanupTask = nil
         if let observer = kvsObserver {
             NotificationCenter.default.removeObserver(observer)
             kvsObserver = nil
@@ -189,11 +309,57 @@ public actor CloudKitTransport: SyncTransport {
         stream = nil
     }
 
+    /// Computes which KVS keys should be removed given both Apple's hard KVS safety budget
+    /// (max 14 keys / 780 KiB) and the user's optional `ICloudCleanupPolicy`.
+    internal static func keysToPruneFromKVS(
+        entries: [(key: String, sentAt: Date, size: Int)],
+        policy: ICloudCleanupPolicy,
+        now: Date = Date()
+    ) -> [String] {
+        var keysToDelete: [String] = []
+        var surviving: [(key: String, sentAt: Date, size: Int)] = []
+
+        if let cutoff = policy.cutoffDate(relativeTo: now) {
+            for entry in entries {
+                if entry.sentAt < cutoff {
+                    keysToDelete.append(entry.key)
+                } else {
+                    surviving.append(entry)
+                }
+            }
+        } else {
+            surviving = entries
+        }
+
+        surviving.sort { $0.sentAt > $1.sentAt }
+
+        let effectiveMaxCount: Int = switch policy.mode {
+        case .byCount:
+            min(maxKVSEnvelopes, policy.maxCount)
+        case .off, .byDays:
+            maxKVSEnvelopes
+        }
+
+        var totalBytes = 0
+        for (index, entry) in surviving.enumerated() {
+            let overCount = index >= effectiveMaxCount
+            let overBytes = index > 0 && (totalBytes + entry.size > maxTotalKVSBytes)
+            if overCount || overBytes {
+                keysToDelete.append(entry.key)
+            } else {
+                totalBytes += entry.size
+            }
+        }
+        return keysToDelete
+    }
+
     /// Lightweight static push for App Intents / Widgets when the main app is not running.
     @discardableResult
     public static func publishEnvelopeToKVS(
         _ envelope: SyncEnvelope,
-        keyValueStore: NSUbiquitousKeyValueStore = .default
+        keyValueStore: NSUbiquitousKeyValueStore = .default,
+        cleanupPolicy: ICloudCleanupPolicy = .disabled,
+        now: Date = Date()
     ) -> Bool {
         let enc = JSONEncoder()
         enc.dateEncodingStrategy = .iso8601
@@ -216,16 +382,9 @@ public actor CloudKitTransport: SyncTransport {
             let sentAt = (try? dec.decode(SyncEnvelope.self, from: data))?.sentAt ?? .distantPast
             entries.append((key: k, sentAt: sentAt, size: data.count))
         }
-        entries.sort { $0.sentAt > $1.sentAt }
-        var totalBytes = 0
-        for (index, entry) in entries.enumerated() {
-            let overCount = index >= maxKVSEnvelopes
-            let overBytes = index > 0 && (totalBytes + entry.size > maxTotalKVSBytes)
-            if overCount || overBytes {
-                keyValueStore.removeObject(forKey: entry.key)
-            } else {
-                totalBytes += entry.size
-            }
+        let keysToDelete = keysToPruneFromKVS(entries: entries, policy: cleanupPolicy, now: now)
+        for obsoleteKey in keysToDelete {
+            keyValueStore.removeObject(forKey: obsoleteKey)
         }
         return keyValueStore.synchronize()
     }
@@ -265,7 +424,7 @@ public actor CloudKitTransport: SyncTransport {
             seenMessageIDs.insert(envelope.messageID)
             let key = Self.kvsKeyPrefix + envelope.messageID.uuidString.lowercased()
             kvs.set(encoded, forKey: key)
-            pruneKVSKeys()
+            _ = pruneKVSKeys(now: Date(), policy: cleanupPolicy)
             let synced = kvs.synchronize()
             kvsDelivered = synced
             kvsPart = synced ? "KVS 成功(\(Self.formatBytes(encoded.count)))" : "KVS 未同步"
@@ -302,6 +461,11 @@ public actor CloudKitTransport: SyncTransport {
         guard kvsDelivered || ckDelivered else {
             throw SyncTransportError.sendFailed(lastUploadResult)
         }
+
+        if ckDelivered {
+            sendsSinceLastCleanup += 1
+        }
+        scheduleAutoCleanupIfNeeded(force: false)
     }
 
     /// Actively pulls recent envelopes from iCloud KVS and CloudKit Custom Zone, returning full diagnostics.
@@ -362,12 +526,88 @@ public actor CloudKitTransport: SyncTransport {
         lastPullResult = "KVS \(kvsEnvelopes.count) 条(\(kvsSyncOK ? "sync✓" : "sync✗"))\(ckDesc)"
         iCloudLogger.info("iCloud pull result: \(self.lastPullResult, privacy: .public)")
 
+        _ = await syncCleanupPolicyFromICloud()
+        _ = await syncRelayURLFromICloud()
+        scheduleAutoCleanupIfNeeded(force: false)
+
         return ICloudPullReport(
             envelopes: result,
             kvsCount: kvsEnvelopes.count,
             cloudKitCount: ckCount,
             kvsSyncOK: kvsSyncOK,
             cloudKitError: ckErrorText
+        )
+    }
+
+    /// Runs cleanup immediately according to the active `cleanupPolicy`, pruning both iCloud KVS
+    /// and the CloudKit private custom zone (`ClipNestSyncZone`).
+    @discardableResult
+    public func runCleanupNow(now: Date = Date()) async -> ICloudCleanupReport {
+        let activePolicy = cleanupPolicy
+        guard activePolicy.isEnabled else {
+            lastCleanupResult = "已关闭"
+            return ICloudCleanupReport(policy: activePolicy, deletedKVSCount: 0, deletedCloudKitCount: 0)
+        }
+        guard !isCleanupRunning else {
+            return ICloudCleanupReport(policy: activePolicy, deletedKVSCount: 0, deletedCloudKitCount: 0)
+        }
+
+        isCleanupRunning = true
+        defer { isCleanupRunning = false }
+
+        lastCloudKitAutoCleanupAttempt = now
+        sendsSinceLastCleanup = 0
+
+        let deletedKVS = pruneKVSKeys(now: now, policy: activePolicy)
+        if deletedKVS > 0 {
+            _ = kvs.synchronize()
+        }
+
+        var deletedCK = 0
+        var ckErrorText: String?
+        if isStarted && cloudKitAvailable && !cloudKitCircuitOpen {
+            do {
+                let container = CKContainer(identifier: containerIdentifier)
+                let database = container.privateCloudDatabase
+                try await ensureCustomZone(in: database)
+                let records = try await fetchCloudKitRecordTimestamps(in: database)
+                let toDelete = activePolicy.recordIDsToDelete(from: records, now: now)
+                if !toDelete.isEmpty {
+                    deletedCK = try await deleteCloudKitRecords(toDelete, in: database)
+                }
+            } catch {
+                if Self.isServerRejected(error) {
+                    cloudKitCircuitOpen = true
+                } else {
+                    ckErrorText = Self.shortError(error)
+                }
+                iCloudLogger.warning("CloudKit cleanup failed: \(error.localizedDescription, privacy: .public)")
+            }
+        }
+
+        lastCleanupTime = Date()
+        if let ckErrorText {
+            if deletedKVS > 0 {
+                lastCleanupResult = "KVS 清理 \(deletedKVS) 条 · CK 失败(\(ckErrorText))"
+            } else {
+                lastCleanupResult = "CK 清理失败(\(ckErrorText))"
+            }
+        } else if deletedCK > 0 && deletedKVS > 0 {
+            lastCleanupResult = "已清理 CK \(deletedCK) 条 · KVS \(deletedKVS) 条"
+        } else if deletedCK > 0 {
+            lastCleanupResult = "已清理 CK \(deletedCK) 条"
+        } else if deletedKVS > 0 {
+            lastCleanupResult = "已清理 KVS \(deletedKVS) 条"
+        } else {
+            lastCleanupResult = "无需清理（\(activePolicy.summaryText)）"
+        }
+        iCloudLogger.info("iCloud cleanup result: \(self.lastCleanupResult, privacy: .public)")
+
+        return ICloudCleanupReport(
+            policy: activePolicy,
+            deletedKVSCount: deletedKVS,
+            deletedCloudKitCount: deletedCK,
+            errorDescription: ckErrorText
         )
     }
 
@@ -400,6 +640,8 @@ public actor CloudKitTransport: SyncTransport {
         }
         lastPullTime = Date()
         lastPullResult = "KVS \(reasonLabel)（\(changedKeyCount) 键）"
+        _ = await syncCleanupPolicyFromICloud()
+        _ = await syncRelayURLFromICloud()
         await ingestKVSEnvelopes(emitAll: false)
     }
 
@@ -426,27 +668,42 @@ public actor CloudKitTransport: SyncTransport {
         return envelopes
     }
 
-    private func pruneKVSKeys() {
+    @discardableResult
+    private func pruneKVSKeys(now: Date = Date(), policy: ICloudCleanupPolicy) -> Int {
         let dict = kvs.dictionaryRepresentation
         var entries: [(key: String, sentAt: Date, size: Int)] = []
+        var removedCount = 0
         for (key, value) in dict where key.hasPrefix(Self.kvsKeyPrefix) {
             guard let data = value as? Data else {
                 kvs.removeObject(forKey: key)
+                removedCount += 1
                 continue
             }
             let sentAt = (try? decoder.decode(SyncEnvelope.self, from: data))?.sentAt ?? .distantPast
             entries.append((key: key, sentAt: sentAt, size: data.count))
         }
-        entries.sort { $0.sentAt > $1.sentAt }
-        var totalBytes = 0
-        for (index, entry) in entries.enumerated() {
-            let overCount = index >= Self.maxKVSEnvelopes
-            let overBytes = index > 0 && (totalBytes + entry.size > Self.maxTotalKVSBytes)
-            if overCount || overBytes {
-                kvs.removeObject(forKey: entry.key)
-            } else {
-                totalBytes += entry.size
-            }
+        let keysToDelete = Self.keysToPruneFromKVS(entries: entries, policy: policy, now: now)
+        for key in keysToDelete {
+            kvs.removeObject(forKey: key)
+            removedCount += 1
+        }
+        return removedCount
+    }
+
+    private func scheduleAutoCleanupIfNeeded(force: Bool) {
+        guard isStarted, cleanupPolicy.isEnabled, !isCleanupRunning else { return }
+        let now = Date()
+        let intervalElapsed = lastCloudKitAutoCleanupAttempt.map {
+            now.timeIntervalSince($0) >= Self.autoCleanupInterval
+        } ?? true
+        let sendThresholdReached = sendsSinceLastCleanup >= Self.sendsBeforeAutoCleanup
+        guard force || intervalElapsed || sendThresholdReached else { return }
+
+        lastCloudKitAutoCleanupAttempt = now
+        autoCleanupTask?.cancel()
+        autoCleanupTask = Task { [weak self] in
+            guard let self else { return }
+            _ = await self.runCleanupNow(now: now)
         }
     }
 
@@ -479,22 +736,32 @@ public actor CloudKitTransport: SyncTransport {
         let database = container.privateCloudDatabase
         try await ensureCustomZone(in: database)
 
-        let changes = try await database.recordZoneChanges(inZoneWith: Self.customZoneID, since: nil)
-        var envelopes: [SyncEnvelope] = []
-        for modification in changes.modificationResultsByID.values {
-            guard case .success(let mod) = modification else { continue }
-            let record = mod.record
-            guard record.recordType == recordType,
-                  let version = record["version"] as? Int,
-                  let roomID = record["roomID"] as? String,
-                  let senderDeviceID = record["senderDeviceID"] as? String,
-                  let sentAt = record["sentAt"] as? Date,
-                  let ciphertext = record["ciphertext"] as? Data,
-                  let messageID = UUID(uuidString: record.recordID.recordName) else {
-                continue
+        var envelopesByID: [CKRecord.ID: SyncEnvelope] = [:]
+        var changeToken: CKServerChangeToken?
+        var pages = 0
+
+        while pages < Self.maxZoneChangePages {
+            pages += 1
+            let changes = try await database.recordZoneChanges(
+                inZoneWith: Self.customZoneID,
+                since: changeToken
+            )
+            for deletion in changes.deletions {
+                envelopesByID.removeValue(forKey: deletion.recordID)
             }
-            envelopes.append(
-                SyncEnvelope(
+            for modification in changes.modificationResultsByID.values {
+                guard case .success(let mod) = modification else { continue }
+                let record = mod.record
+                guard record.recordType == recordType,
+                      let version = record["version"] as? Int,
+                      let roomID = record["roomID"] as? String,
+                      let senderDeviceID = record["senderDeviceID"] as? String,
+                      let sentAt = record["sentAt"] as? Date,
+                      let ciphertext = record["ciphertext"] as? Data,
+                      let messageID = UUID(uuidString: record.recordID.recordName) else {
+                    continue
+                }
+                envelopesByID[record.recordID] = SyncEnvelope(
                     version: version,
                     messageID: messageID,
                     roomID: roomID,
@@ -502,9 +769,72 @@ public actor CloudKitTransport: SyncTransport {
                     sentAt: sentAt,
                     ciphertext: ciphertext
                 )
-            )
+            }
+            changeToken = changes.changeToken
+            if !changes.moreComing {
+                break
+            }
         }
-        return Array(envelopes.sorted { $0.sentAt > $1.sentAt }.prefix(limit))
+        return Array(envelopesByID.values.sorted { $0.sentAt > $1.sentAt }.prefix(limit))
+    }
+
+    private func fetchCloudKitRecordTimestamps(in database: CKDatabase) async throws -> [(id: CKRecord.ID, sentAt: Date)] {
+        var timestampsByID: [CKRecord.ID: Date] = [:]
+        var changeToken: CKServerChangeToken?
+        var pages = 0
+
+        while pages < Self.maxZoneChangePages {
+            pages += 1
+            let changes = try await database.recordZoneChanges(
+                inZoneWith: Self.customZoneID,
+                since: changeToken,
+                desiredKeys: ["sentAt"]
+            )
+            for deletion in changes.deletions {
+                timestampsByID.removeValue(forKey: deletion.recordID)
+            }
+            for modification in changes.modificationResultsByID.values {
+                guard case .success(let mod) = modification else { continue }
+                let record = mod.record
+                guard record.recordType == recordType else { continue }
+                let sentAt = (record["sentAt"] as? Date) ?? record.creationDate ?? .distantPast
+                timestampsByID[record.recordID] = sentAt
+            }
+            changeToken = changes.changeToken
+            if !changes.moreComing {
+                break
+            }
+        }
+        return timestampsByID.map { (id: $0.key, sentAt: $0.value) }
+    }
+
+    private func deleteCloudKitRecords(_ recordIDs: [CKRecord.ID], in database: CKDatabase) async throws -> Int {
+        guard !recordIDs.isEmpty else { return 0 }
+        var deletedTotal = 0
+        var offset = 0
+        while offset < recordIDs.count {
+            let end = min(offset + Self.cloudKitDeleteBatchSize, recordIDs.count)
+            let batch = Array(recordIDs[offset..<end])
+            let result = try await database.modifyRecords(
+                saving: [],
+                deleting: batch,
+                savePolicy: .ifServerRecordUnchanged,
+                atomically: false
+            )
+            for deleteOutcome in result.deleteResults.values {
+                switch deleteOutcome {
+                case .success:
+                    deletedTotal += 1
+                case .failure(let error):
+                    if let ckError = error as? CKError, ckError.code == .unknownItem {
+                        continue
+                    }
+                    iCloudLogger.warning("CloudKit single-record delete failed: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+            offset = end
+        }
+        return deletedTotal
     }
 
     private func ensureStream() {

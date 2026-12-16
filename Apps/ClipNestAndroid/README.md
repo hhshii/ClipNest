@@ -13,7 +13,7 @@ Native Android client for **ClipNest (剪存)** built with **Kotlin + Jetpack Co
   - Android Keystore (`AndroidKeyStore`) AES-256-GCM hardware-backed key wrapping for the 256-bit master key
 - **Independent Sync Channels**:
   - Instant-toggle **LAN** (`NsdManager` `_clipnest._tcp` discovery & advertisement with `r=<lanRoomTag>` TXT record) and **Relay** (`OkHttp` WebSocket `/ws` with `X-ClipNest-Room-Auth`, `{"type":"ping"}` keepalive, exponential backoff reconnect, plus `POST /publish`, `GET /recent`, `PUT/GET /blob/:room/:blobID`)
-  - Configurable Relay URL with inline validation (`wss://`/`https://`, loopback-only `ws://`/`http://`) and Reset Default (`wss://clipnest-relay.fawen.workers.dev`)
+  - Configurable self-hosted Relay URL with inline validation (`wss://`/`https://`, loopback-only `ws://`/`http://`)
 - **Android-Native Workflows**:
   - **Foreground Sync Service** (`ClipNestSyncService`) with low-priority persistent notification and quick capture/pull actions
   - **Quick Settings Tile** (`ClipNestTileService`) for 1-tap clipboard capture & sync directly from the notification shade

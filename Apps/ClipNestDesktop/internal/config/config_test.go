@@ -17,7 +17,7 @@ func TestStorePreferencesAndMasterKeyRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadPreferences initial failed: %v", err)
 	}
-	if !prefs.LANEnabled || !prefs.RelayEnabled || prefs.RelayURL != DefaultRelayURL {
+	if !prefs.LANEnabled || prefs.RelayEnabled != (DefaultRelayURLFromEnv() != "") || prefs.RelayURL != DefaultRelayURLFromEnv() {
 		t.Fatalf("unexpected defaults: %+v", prefs)
 	}
 	if prefs.DeviceID == "" {

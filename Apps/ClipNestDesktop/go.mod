@@ -1,10 +1,10 @@
-module github.com/hhshii/clip-nest/Apps/ClipNestDesktop
+module github.com/hhshii/ClipNest/Apps/ClipNestDesktop
 
 go 1.27.3
 
 require (
 	github.com/egoist/mygo v0.10.0
-	github.com/hhshii/clip-nest/Packages/ClipNestCoreGo v0.0.0
+	github.com/hhshii/ClipNest/Packages/ClipNestCoreGo v0.0.0
 	golang.org/x/sys v0.48.0
 )
 
@@ -15,4 +15,4 @@ require (
 	golang.org/x/text v0.43.0 // indirect
 )
 
-replace github.com/hhshii/clip-nest/Packages/ClipNestCoreGo => ../../Packages/ClipNestCoreGo
+replace github.com/hhshii/ClipNest/Packages/ClipNestCoreGo => ../../Packages/ClipNestCoreGo

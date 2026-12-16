@@ -8,10 +8,10 @@ import (
 	"sync"
 
 	"github.com/egoist/mygo"
-	"github.com/hhshii/clip-nest/Apps/ClipNestDesktop/assets"
-	"github.com/hhshii/clip-nest/Apps/ClipNestDesktop/internal/clipboard"
-	"github.com/hhshii/clip-nest/Apps/ClipNestDesktop/internal/config"
-	"github.com/hhshii/clip-nest/Apps/ClipNestDesktop/internal/service"
+	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/assets"
+	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/clipboard"
+	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/config"
+	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/service"
 )
 
 // StateChangedEvent pushes live AppStateDTO snapshots to the embedded WebView.

@@ -18,7 +18,7 @@ export function createDefaultPreferences(
 ): HarmonySyncPreferences {
   return {
     lanEnabled: true,
-    relayEnabled: true,
+    relayEnabled: DEFAULT_RELAY_URL.trim().length > 0,
     relayURL: DEFAULT_RELAY_URL,
     autoWriteRemoteToPasteboard: true,
     deviceID,

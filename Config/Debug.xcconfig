@@ -1,0 +1,5 @@
+// Default to empty when Config/Local.xcconfig does not exist.
+CLIPNEST_DEFAULT_RELAY_URL =
+
+// Optional local developer overrides (ignored by git; never loaded by Release).
+#include? "Local.xcconfig"

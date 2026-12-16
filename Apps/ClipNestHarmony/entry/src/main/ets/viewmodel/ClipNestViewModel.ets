@@ -215,7 +215,14 @@ export class ClipNestViewModel {
   }
 
   async resetDefaultRelayURL(): Promise<void> {
-    await this.updateRelayURL(DEFAULT_RELAY_URL);
+    if (DEFAULT_RELAY_URL.trim().length > 0) {
+      await this.updateRelayURL(DEFAULT_RELAY_URL);
+      return;
+    }
+    this.preferences.relayURL = '';
+    await this.prefsStore.savePreferences(this.preferences);
+    await this.rebuildCoordinator();
+    this.emit();
   }
 
   /**

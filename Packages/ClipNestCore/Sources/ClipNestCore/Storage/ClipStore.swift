@@ -137,10 +137,21 @@ public actor FileClipStore: ClipStore {
         }
     }
 
+    private static let sharedSnapshotLock = NSLock()
+    private nonisolated(unsafe) static var sharedSnapshots: [String: (version: FileVersion, history: ClipHistory)] = [:]
+
     private func reloadIfNeededLocked() throws {
         let version = try fileVersion()
         guard cachedVersion != version else { return }
         cachedVersion = nil
+
+        if version != .missing,
+           let shared = Self.sharedSnapshotLock.withLock({ Self.sharedSnapshots[filePath] }),
+           shared.version == version {
+            history = shared.history
+            cachedVersion = version
+            return
+        }
 
         var items: [ClipItem] = []
         if version != .missing {
@@ -154,6 +165,19 @@ public actor FileClipStore: ClipStore {
         history = ClipHistory(items: items)
         if try fileVersion() == version {
             cachedVersion = version
+            if version != .missing {
+                let snapshot = history
+                Self.sharedSnapshotLock.withLock {
+                    if Self.sharedSnapshots.count > 32 {
+                        Self.sharedSnapshots.removeAll(keepingCapacity: true)
+                    }
+                    Self.sharedSnapshots[filePath] = (version, snapshot)
+                }
+            } else {
+                _ = Self.sharedSnapshotLock.withLock {
+                    Self.sharedSnapshots.removeValue(forKey: filePath)
+                }
+            }
         }
     }
 
@@ -171,7 +195,17 @@ public actor FileClipStore: ClipStore {
                 try data.write(to: fileURL, options: .atomic)
                 pending.normalizePersistedDates()
                 let version = try? fileVersion()
-                cachedVersion = version == .missing ? nil : version
+                if let version, version != .missing {
+                    cachedVersion = version
+                    Self.sharedSnapshotLock.withLock {
+                        Self.sharedSnapshots[filePath] = (version, pending)
+                    }
+                } else {
+                    cachedVersion = nil
+                    _ = Self.sharedSnapshotLock.withLock {
+                        Self.sharedSnapshots.removeValue(forKey: filePath)
+                    }
+                }
                 history = pending
             }
             return result
@@ -179,12 +213,17 @@ public actor FileClipStore: ClipStore {
     }
 
     private func withFileLock<Result>(operation: Int32, _ body: () throws -> Result) throws -> Result {
-        let dir = lockURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         var descriptor: Int32
         repeat {
             descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
         } while descriptor < 0 && errno == EINTR
+        if descriptor < 0 && errno == ENOENT {
+            let dir = lockURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            repeat {
+                descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+            } while descriptor < 0 && errno == EINTR
+        }
         guard descriptor >= 0 else { throw Self.posixError(errno) }
         defer { close(descriptor) }
 

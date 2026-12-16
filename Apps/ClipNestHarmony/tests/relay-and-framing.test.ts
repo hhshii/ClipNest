@@ -22,7 +22,8 @@ import {
 
 describe('RelayEndpoint validation & URL builders', () => {
   test('accepts wss:// and https:// for public hosts', () => {
-    expect(validateRelayBaseURL(DEFAULT_RELAY_URL)).toBe('wss://clipnest-relay.fawen.workers.dev');
+    expect(DEFAULT_RELAY_URL).toBe('');
+    expect(validateRelayBaseURL('wss://relay.example.test')).toBe('wss://relay.example.test');
     expect(validateRelayBaseURL('  HTTPS://Relay.Example.COM:8443/custom  ')).toBe(
       'https://relay.example.com:8443/custom'
     );
@@ -35,7 +36,7 @@ describe('RelayEndpoint validation & URL builders', () => {
     expect(validateRelayBaseURL('ws://[::1]:8787')).toBe('ws://[::1]:8787');
 
     // Non-loopback cleartext must be rejected
-    expect(validateRelayBaseURL('ws://clipnest-relay.fawen.workers.dev')).toBeUndefined();
+    expect(validateRelayBaseURL('ws://relay.example.test')).toBeUndefined();
     expect(validateRelayBaseURL('http://192.168.1.10:8787')).toBeUndefined();
     expect(validateRelayBaseURL('http://10.0.0.1:8787')).toBeUndefined();
 
@@ -59,17 +60,17 @@ describe('RelayEndpoint validation & URL builders', () => {
     expect(makeWebSocketURL('http://127.0.0.1:8787', 'room-abc', 'dev-1')).toBe(
       'ws://127.0.0.1:8787/ws?room=room-abc&device=dev-1'
     );
-    expect(makeHTTPBaseURL('wss://clipnest-relay.fawen.workers.dev')).toBe(
-      'https://clipnest-relay.fawen.workers.dev'
+    expect(makeHTTPBaseURL('wss://relay.example.test')).toBe(
+      'https://relay.example.test'
     );
-    expect(makePublishURL('wss://clipnest-relay.fawen.workers.dev', 'r1', 'd1')).toBe(
-      'https://clipnest-relay.fawen.workers.dev/publish?room=r1&device=d1'
+    expect(makePublishURL('wss://relay.example.test', 'r1', 'd1')).toBe(
+      'https://relay.example.test/publish?room=r1&device=d1'
     );
-    expect(makeRecentURL('wss://clipnest-relay.fawen.workers.dev', 'r1', 'd1')).toBe(
-      'https://clipnest-relay.fawen.workers.dev/recent?room=r1&device=d1'
+    expect(makeRecentURL('wss://relay.example.test', 'r1', 'd1')).toBe(
+      'https://relay.example.test/recent?room=r1&device=d1'
     );
-    expect(makeBlobURL('wss://clipnest-relay.fawen.workers.dev', 'r1', 'blob-99')).toBe(
-      'https://clipnest-relay.fawen.workers.dev/blob/r1/blob-99'
+    expect(makeBlobURL('wss://relay.example.test', 'r1', 'blob-99')).toBe(
+      'https://relay.example.test/blob/r1/blob-99'
     );
   });
 

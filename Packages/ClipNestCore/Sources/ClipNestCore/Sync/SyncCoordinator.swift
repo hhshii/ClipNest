@@ -6,13 +6,86 @@ public enum SyncDiagnosticEvent: Equatable, Sendable {
     case mediaTransferFailed(itemID: UUID, reason: String)
 }
 
+public enum LANLinkKind: String, Equatable, Hashable, Sendable, CaseIterable {
+    case wifi
+    case wired
+    case peerToPeer
+    case loopback
+    case other
+
+    public var displayName: String {
+        switch self {
+        case .wifi: return "Wi-Fi 局域网"
+        case .wired: return "有线局域网"
+        case .peerToPeer: return "P2P 直连 (AWDL)"
+        case .loopback: return "本机回环"
+        case .other: return "局域网直连"
+        }
+    }
+}
+
+public struct LANConnectionDetails: Equatable, Sendable {
+    public let readyPeerCount: Int
+    public let activeLinks: Set<LANLinkKind>
+    public let interfaceNames: [String]
+    public let preferPeerToPeer: Bool
+
+    public init(
+        readyPeerCount: Int = 0,
+        activeLinks: Set<LANLinkKind> = [],
+        interfaceNames: [String] = [],
+        preferPeerToPeer: Bool = false
+    ) {
+        self.readyPeerCount = readyPeerCount
+        self.activeLinks = activeLinks
+        self.interfaceNames = interfaceNames
+        self.preferPeerToPeer = preferPeerToPeer
+    }
+
+    public var isConnected: Bool { readyPeerCount > 0 }
+    public var usesPeerToPeer: Bool { activeLinks.contains(.peerToPeer) }
+    public var usesLocalNetwork: Bool {
+        activeLinks.contains(.wifi) || activeLinks.contains(.wired) || activeLinks.contains(.other)
+    }
+    public var isPurePeerToPeer: Bool { usesPeerToPeer && !usesLocalNetwork }
+
+    public var shortLabel: String {
+        guard isConnected else { return preferPeerToPeer ? "等待 P2P" : "等待设备" }
+        if usesPeerToPeer && usesLocalNetwork { return "Wi-Fi + P2P" }
+        if usesPeerToPeer { return "P2P 直连" }
+        if activeLinks.contains(.wired) && !activeLinks.contains(.wifi) { return "有线直连" }
+        if activeLinks.contains(.wifi) { return "Wi-Fi 直连" }
+        if activeLinks.contains(.loopback) { return "本机回环" }
+        return "已连接"
+    }
+
+    public var detailLabel: String {
+        guard isConnected else {
+            return preferPeerToPeer ? "等待近距离 P2P 设备（不尝试 Wi-Fi）" : "等待同房间设备"
+        }
+        if usesPeerToPeer && usesLocalNetwork { return "Wi-Fi + P2P 双链路 (AWDL)" }
+        if usesPeerToPeer { return "P2P 点对点直连 (AWDL)" }
+        if activeLinks.contains(.wired) && !activeLinks.contains(.wifi) { return "有线局域网直连" }
+        if activeLinks.contains(.wifi) { return "Wi-Fi 局域网直连" }
+        if activeLinks.contains(.loopback) { return "本机回环直连" }
+        return "局域网直连"
+    }
+}
+
 public struct SyncRuntimeStatus: Equatable, Sendable {
     public let lanConnected: Bool
+    public let lanDetails: LANConnectionDetails
     public let relayConnected: Bool
     public let cloudKitAvailable: Bool
 
-    public init(lanConnected: Bool, relayConnected: Bool, cloudKitAvailable: Bool) {
+    public init(
+        lanConnected: Bool,
+        lanDetails: LANConnectionDetails = LANConnectionDetails(),
+        relayConnected: Bool,
+        cloudKitAvailable: Bool
+    ) {
         self.lanConnected = lanConnected
+        self.lanDetails = lanDetails
         self.relayConnected = relayConnected
         self.cloudKitAvailable = cloudKitAvailable
     }
@@ -69,6 +142,8 @@ public actor SyncCoordinator {
     private var listenerTasks: [Task<Void, Never>] = []
     private var inFlightBlobDownloads: [UUID: (token: UUID, contentHash: String, blobID: String, task: Task<URL?, Never>)] = [:]
     private var isStopped = false
+    private var lanDeliveryCounter: Int = 0
+    private var lastLANDeliveryInstant: ContinuousClock.Instant?
 
     public init(
         deviceID: String,
@@ -104,13 +179,31 @@ public actor SyncCoordinator {
 
     public func runtimeStatus() async -> SyncRuntimeStatus {
         let lanUp = if let lanTransport { await lanTransport.isAvailable() } else { false }
+        let lanDetails: LANConnectionDetails
+        if let concreteLAN = lanTransport as? LANTransport {
+            lanDetails = await concreteLAN.connectionDetails()
+        } else if lanUp {
+            lanDetails = LANConnectionDetails(readyPeerCount: 1, activeLinks: [.other])
+        } else {
+            lanDetails = LANConnectionDetails()
+        }
         let relayUp = if let relayTransport { await relayTransport.isAvailable() } else { false }
         let cloudUp = if let cloudKitTransport { await cloudKitTransport.isAvailable() } else { false }
-        return SyncRuntimeStatus(lanConnected: lanUp, relayConnected: relayUp, cloudKitAvailable: cloudUp)
+        return SyncRuntimeStatus(
+            lanConnected: lanUp,
+            lanDetails: lanDetails,
+            relayConnected: relayUp,
+            cloudKitAvailable: cloudUp
+        )
     }
 
     public func start() async {
         isStopped = false
+        if let concreteLAN = lanTransport as? LANTransport {
+            await concreteLAN.setOnPeerReady { [weak self] in
+                await self?.sendLANPullRequestIfReady()
+            }
+        }
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
         for transport in allTransports {
             try? await transport.start()
@@ -127,6 +220,9 @@ public actor SyncCoordinator {
 
     public func stop() async {
         isStopped = true
+        if let concreteLAN = lanTransport as? LANTransport {
+            await concreteLAN.setOnPeerReady(nil)
+        }
         for task in listenerTasks {
             task.cancel()
         }
@@ -472,6 +568,12 @@ public actor SyncCoordinator {
             return nil
         }
 
+        // Handle LAN peer pull-request control envelopes without attempting AES-GCM decryption.
+        if channel == .lan && envelope.isLANPullRequest {
+            await replyToLANPullRequest()
+            return nil
+        }
+
         guard var item = try? crypto.open(envelope: envelope) else {
             await onDiagnosticEvent?(.decryptionFailed(senderDeviceID: envelope.senderDeviceID, channel: channel))
             return nil
@@ -524,6 +626,10 @@ public actor SyncCoordinator {
             return sameContent && item.canUseContent() && existing.canUseContent() && !isStopped ? existing : nil
         case .inserted(let saved):
             guard saved.canUseContent(), !isStopped else { return nil }
+            if channel == .lan {
+                lanDeliveryCounter += 1
+                lastLANDeliveryInstant = ContinuousClock.now
+            }
             await onRemoteItemReceived?(saved, channel)
             // If full media lives in remote encrypted blob storage, eagerly download & decrypt in background.
             if downloadRemoteMedia, saved.canUseContent(), !isStopped, saved.hasBinaryMedia,
@@ -532,7 +638,93 @@ public actor SyncCoordinator {
             }
             return saved.canUseContent() && !isStopped ? saved : nil
         case .updated(let saved):
+            guard saved.canUseContent(), !isStopped else { return nil }
+            if channel == .lan {
+                lanDeliveryCounter += 1
+                lastLANDeliveryInstant = ContinuousClock.now
+            }
+            await onRemoteItemReceived?(saved, channel)
+            if downloadRemoteMedia, saved.canUseContent(), !isStopped, saved.hasBinaryMedia,
+               saved.localMediaFileName == nil, let blobID = saved.remoteBlobID {
+                startCoalescedBlobDownload(for: saved, blobID: blobID)
+            }
             return saved.canUseContent() && !isStopped ? saved : nil
+        }
+    }
+
+    /// Actively pulls the latest items from connected LAN peers (and refreshes Bonjour discovery
+    /// if no peer is currently ready). Returns the number of items newly inserted or updated over LAN.
+    @discardableResult
+    public func pullFromLANPeers(
+        discoveryWait: Duration = .milliseconds(700),
+        responseTimeout: Duration = .milliseconds(900)
+    ) async -> Int {
+        guard !isStopped, let lan = lanTransport else { return 0 }
+
+        if !(await lan.isAvailable()) {
+            if let concreteLAN = lan as? LANTransport {
+                await concreteLAN.refreshDiscovery()
+            }
+            let discoveryDeadline = ContinuousClock.now + discoveryWait
+            while !(await lan.isAvailable()), ContinuousClock.now < discoveryDeadline, !isStopped, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+        }
+
+        guard !isStopped, await lan.isAvailable() else { return 0 }
+
+        let beforeCount = lanDeliveryCounter
+        await sendLANPullRequestIfReady()
+
+        let deadline = ContinuousClock.now + responseTimeout
+        while ContinuousClock.now < deadline, !isStopped, !Task.isCancelled {
+            if lanDeliveryCounter > beforeCount,
+               let last = lastLANDeliveryInstant,
+               ContinuousClock.now - last >= .milliseconds(160) {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return max(0, lanDeliveryCounter - beforeCount)
+    }
+
+    private func sendLANPullRequestIfReady() async {
+        guard !isStopped,
+              let lan = lanTransport,
+              await lan.isAvailable(),
+              let roomID = try? crypto.deriveRoomID() else {
+            return
+        }
+        let request = SyncEnvelope.lanPullRequest(roomID: roomID, senderDeviceID: deviceID)
+        try? await lan.send(request)
+    }
+
+    private func replyToLANPullRequest() async {
+        guard !isStopped,
+              let lan = lanTransport,
+              await lan.isAvailable() else {
+            return
+        }
+        let now = Date()
+        let recent = ((try? await store.list(limit: 12, query: nil, pinnedOnly: false)) ?? [])
+            .filter { $0.canUseContent(at: now) }
+            .sorted { $0.createdAt > $1.createdAt }
+            .prefix(8)
+
+        for item in recent {
+            guard !isStopped else { return }
+            var wireItem = item
+            wireItem.localMediaFileName = nil
+            if wireItem.hasBinaryMedia, wireItem.payloadData == nil, let localName = item.localMediaFileName {
+                if let rawData = mediaStore.loadData(fileName: localName),
+                   rawData.count <= LANFrameCodec.maxFrameSize - 65_536 {
+                    wireItem.payloadData = rawData
+                }
+            }
+            guard let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID) else {
+                continue
+            }
+            try? await lan.send(envelope)
         }
     }
 

@@ -10,7 +10,31 @@ public enum AppGroupConfig {
     public static let keychainService = "app.fawen.clipnest.e2ee"
     public static let bonjourServiceType = "_clipnest._tcp"
     public static let storeFileName = "clips-v1.json"
-    public static let defaultRelayURLString = "wss://clipnest-relay.fawen.workers.dev"
+    public static let relayURLPlaceholder = "wss://your-relay.workers.dev"
+
+    /// Local Debug-only default Relay URL injected via environment variable or `Config/Local.xcconfig`.
+    /// Release / TestFlight / App Store builds never embed a default Relay URL.
+    public static var defaultRelayURLString: String {
+        #if DEBUG
+        if let env = ProcessInfo.processInfo.environment["CLIPNEST_DEFAULT_RELAY_URL"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !env.isEmpty,
+           RelayEndpoint.baseURL(from: env) != nil {
+            return env
+        }
+        if let raw = Bundle.main.object(forInfoDictionaryKey: "CLIPNEST_DEFAULT_RELAY_URL") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.hasPrefix("$("), RelayEndpoint.baseURL(from: trimmed) != nil {
+                return trimmed
+            }
+        }
+        #endif
+        return ""
+    }
+
+    public static var hasDefaultRelayURL: Bool {
+        !defaultRelayURLString.isEmpty
+    }
 
     public static func sharedStoreURL() -> URL {
         if let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {

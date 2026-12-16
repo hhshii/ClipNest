@@ -16,8 +16,8 @@ export const SITE_CONFIG = {
   // Replace with your live App Store URL once the listing is published
   appStoreUrl: "https://apps.apple.com",
   appStoreReady: false,
-  githubUrl: "https://github.com/hhshii/clip-nest",
-  issuesUrl: "https://github.com/hhshii/clip-nest/issues",
+  githubUrl: "https://github.com/hhshii/ClipNest",
+  issuesUrl: "https://github.com/hhshii/ClipNest/issues",
   supportEmail: "sngfw123@gmail.com",
   developerName: "Fawen",
   effectiveDateZh: "2026 年 12 月 16 日",

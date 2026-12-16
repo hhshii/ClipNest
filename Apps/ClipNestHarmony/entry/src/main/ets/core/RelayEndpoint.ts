@@ -1,7 +1,8 @@
 import { utf8Decode } from './Encoding';
 import { deserializeSyncEnvelopeJSON, SyncEnvelope } from './SyncEnvelope';
 
-export const DEFAULT_RELAY_URL: string = 'wss://clipnest-relay.fawen.workers.dev';
+export const DEFAULT_RELAY_URL: string = '';
+export const RELAY_URL_PLACEHOLDER: string = 'wss://your-relay.workers.dev';
 export const RELAY_ROOM_AUTH_HEADER: string = 'X-ClipNest-Room-Auth';
 export const RELAY_PING_FRAME_TEXT: string = '{"type":"ping"}';
 

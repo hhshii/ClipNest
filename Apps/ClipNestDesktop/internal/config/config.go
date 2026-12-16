@@ -14,12 +14,18 @@ import (
 )
 
 const (
-	// DefaultRelayURL is the production ClipNest Cloudflare Workers Relay endpoint.
-	DefaultRelayURL = "wss://clipnest-relay.fawen.workers.dev"
+	// DefaultRelayURL is empty in distributed builds; local developers may inject
+	// CLIPNEST_DEFAULT_RELAY_URL via environment variables.
+	DefaultRelayURL = ""
 
 	prefsFileName = "desktop-config.json"
 	keyFileName   = "master.key"
 )
+
+// DefaultRelayURLFromEnv returns the optional local Relay URL from CLIPNEST_DEFAULT_RELAY_URL.
+func DefaultRelayURLFromEnv() string {
+	return strings.TrimSpace(os.Getenv("CLIPNEST_DEFAULT_RELAY_URL"))
+}
 
 // Preferences holds persisted ClipNestDesktop user settings.
 type Preferences struct {
@@ -43,10 +49,11 @@ func DefaultPreferences() Preferences {
 			host = "ClipNest Desktop"
 		}
 	}
+	defaultRelay := DefaultRelayURLFromEnv()
 	return Preferences{
 		LANEnabled:       true,
-		RelayEnabled:     true,
-		RelayURL:         DefaultRelayURL,
+		RelayEnabled:     defaultRelay != "",
+		RelayURL:         defaultRelay,
 		StartOnLogin:     false,
 		MonitoringPaused: false,
 		DeviceID:         newUUIDv4(),
@@ -108,8 +115,10 @@ func (s *Store) LoadPreferences() (Preferences, error) {
 		dirty = true
 	}
 	if strings.TrimSpace(prefs.RelayURL) == "" {
-		prefs.RelayURL = DefaultRelayURL
-		dirty = true
+		if envRelay := DefaultRelayURLFromEnv(); envRelay != "" {
+			prefs.RelayURL = envRelay
+			dirty = true
+		}
 	}
 	if dirty {
 		_ = s.writePreferencesLocked(prefs)

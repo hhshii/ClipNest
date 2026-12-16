@@ -1,0 +1,2 @@
+// Release / TestFlight / App Store builds must never embed a default Relay URL.
+CLIPNEST_DEFAULT_RELAY_URL =

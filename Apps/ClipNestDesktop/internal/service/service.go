@@ -11,14 +11,14 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hhshii/clip-nest/Apps/ClipNestDesktop/internal/clipboard"
-	"github.com/hhshii/clip-nest/Apps/ClipNestDesktop/internal/config"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/coordinator"
-	corecrypto "github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/crypto"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/lan"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/model"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/relay"
-	corestore "github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/store"
+	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/clipboard"
+	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/config"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/coordinator"
+	corecrypto "github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/crypto"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/lan"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/relay"
+	corestore "github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/store"
 )
 
 // PlatformHooks encapsulates OS/MyGo desktop actions so the service remains
@@ -261,7 +261,7 @@ func (s *ClipNestService) ResetRelayURL() ActionResultDTO {
 		return ActionResultDTO{OK: false, Message: msg, State: s.GetState()}
 	}
 	s.mu.Lock()
-	s.prefs.RelayURL = model.DefaultRelayURL
+	s.prefs.RelayURL = model.DefaultRelayURLFromEnv()
 	_ = s.cfgStore.SavePreferences(s.prefs)
 	s.runtimeStatus = s.coord.RuntimeStatus()
 	s.statusText = "已恢复默认中继服务器地址"
@@ -741,7 +741,7 @@ func (s *ClipNestService) snapshotLocked() AppStateDTO {
 			LANEnabled:       s.prefs.LANEnabled,
 			RelayEnabled:     s.prefs.RelayEnabled,
 			RelayURL:         s.prefs.RelayURL,
-			DefaultRelayURL:  model.DefaultRelayURL,
+			DefaultRelayURL:  model.DefaultRelayURLFromEnv(),
 			StartOnLogin:     s.prefs.StartOnLogin,
 			MonitoringPaused: s.prefs.MonitoringPaused,
 			DeviceName:       s.prefs.DeviceName,

@@ -58,6 +58,13 @@ struct MediaPreviewTarget: Identifiable, Transferable {
     let id = UUID()
     let item: ClipItem
     let fileURL: URL
+    let sourceFrame: CGRect?
+
+    init(item: ClipItem, fileURL: URL, sourceFrame: CGRect? = nil) {
+        self.item = item
+        self.fileURL = fileURL
+        self.sourceFrame = sourceFrame
+    }
 
     static var transferRepresentation: some TransferRepresentation {
         FileRepresentation(exportedContentType: .image) { (target: Self) in
@@ -92,6 +99,7 @@ struct ToastBanner: Equatable, Identifiable {
 struct IOSSyncPreferences: Equatable {
     private enum Keys {
         static let lanEnabled = "clipnest.sync.lan.enabled"
+        static let lanPreferPeerToPeer = "clipnest.sync.lan.p2p_only"
         static let relayEnabled = "clipnest.sync.relay.enabled"
         static let relayURL = "clipnest.sync.relay.url"
         static let cloudKitEnabled = "clipnest.sync.cloudkit.enabled"
@@ -100,27 +108,33 @@ struct IOSSyncPreferences: Equatable {
     }
 
     var lanEnabled: Bool
+    var lanPreferPeerToPeer: Bool
     var relayEnabled: Bool
     var relayURL: String
     var cloudKitEnabled: Bool
+    var iCloudCleanupPolicy: ICloudCleanupPolicy
     var autoCaptureOnForeground: Bool
     var autoWriteRemoteToPasteboard: Bool
 
     static func load(from defaults: UserDefaults = .standard) -> IOSSyncPreferences {
         let shared = UserDefaults(suiteName: AppGroupConfig.appGroupID)
         let lan = (defaults.object(forKey: Keys.lanEnabled) ?? shared?.object(forKey: Keys.lanEnabled)) as? Bool ?? true
-        let relay = (defaults.object(forKey: Keys.relayEnabled) ?? shared?.object(forKey: Keys.relayEnabled)) as? Bool ?? true
-        let url = defaults.string(forKey: Keys.relayURL)
-            ?? shared?.string(forKey: Keys.relayURL)
-            ?? AppGroupConfig.defaultRelayURLString
+        let lanP2P = (defaults.object(forKey: Keys.lanPreferPeerToPeer) ?? shared?.object(forKey: Keys.lanPreferPeerToPeer)) as? Bool ?? false
+        let relay = (defaults.object(forKey: Keys.relayEnabled) ?? shared?.object(forKey: Keys.relayEnabled)) as? Bool ?? AppGroupConfig.hasDefaultRelayURL
+        let storedURL = (defaults.string(forKey: Keys.relayURL) ?? shared?.string(forKey: Keys.relayURL))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = (storedURL?.isEmpty == false ? storedURL! : AppGroupConfig.defaultRelayURLString)
         let cloudKit = (defaults.object(forKey: Keys.cloudKitEnabled) ?? shared?.object(forKey: Keys.cloudKitEnabled)) as? Bool ?? false
+        let cleanupPolicy = ICloudCleanupPolicy.load(from: defaults, fallback: shared)
         let autoCapture = (defaults.object(forKey: Keys.autoCaptureOnForeground) ?? shared?.object(forKey: Keys.autoCaptureOnForeground)) as? Bool ?? true
         let autoWrite = (defaults.object(forKey: Keys.autoWriteRemoteToPasteboard) ?? shared?.object(forKey: Keys.autoWriteRemoteToPasteboard)) as? Bool ?? true
         return IOSSyncPreferences(
             lanEnabled: lan,
+            lanPreferPeerToPeer: lanP2P,
             relayEnabled: relay,
             relayURL: url,
             cloudKitEnabled: cloudKit,
+            iCloudCleanupPolicy: cleanupPolicy,
             autoCaptureOnForeground: autoCapture,
             autoWriteRemoteToPasteboard: autoWrite
         )
@@ -128,14 +142,17 @@ struct IOSSyncPreferences: Equatable {
 
     func save(to defaults: UserDefaults = .standard) {
         let trimmedURL = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        for target in [defaults, UserDefaults(suiteName: AppGroupConfig.appGroupID)].compactMap({ $0 }) {
+        let targets = [defaults, UserDefaults(suiteName: AppGroupConfig.appGroupID)].compactMap { $0 }
+        for target in targets {
             target.set(lanEnabled, forKey: Keys.lanEnabled)
+            target.set(lanPreferPeerToPeer, forKey: Keys.lanPreferPeerToPeer)
             target.set(relayEnabled, forKey: Keys.relayEnabled)
             target.set(trimmedURL, forKey: Keys.relayURL)
             target.set(cloudKitEnabled, forKey: Keys.cloudKitEnabled)
             target.set(autoCaptureOnForeground, forKey: Keys.autoCaptureOnForeground)
             target.set(autoWriteRemoteToPasteboard, forKey: Keys.autoWriteRemoteToPasteboard)
         }
+        iCloudCleanupPolicy.save(to: targets)
     }
 
     var normalizedRelayURL: URL? {
@@ -144,7 +161,7 @@ struct IOSSyncPreferences: Equatable {
 
     var activeChannelsSummary: String {
         var names: [String] = []
-        if lanEnabled { names.append("局域网") }
+        if lanEnabled { names.append(lanPreferPeerToPeer ? "局域网(仅P2P)" : "局域网") }
         if relayEnabled, normalizedRelayURL != nil { names.append("云中继") }
         if cloudKitEnabled { names.append("iCloud") }
         return names.isEmpty ? "仅本地模式" : names.joined(separator: " · ")

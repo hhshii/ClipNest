@@ -17,40 +17,55 @@ final class ShareViewController: UIViewController {
     private let mediaStore = MediaFileStore()
     private let crypto = E2EECrypto(keyProvider: KeychainKeyProvider(synchronizable: true))
     private var hasHandledShare = false
+    private var hasPresentedHUD = false
+    private let feedbackGenerator = UINotificationFeedbackGenerator()
 
     // MARK: - HUD Views
 
+    private let cardContainer = UIView()
     private let cardView = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterial))
+    private let iconHaloView = UIView()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let statusIcon = UIImageView()
     private let titleLabel = UILabel()
     private let subtitleLabel = UILabel()
+    private var activeBorderTint: UIColor?
 
     override func viewDidLoad() {
         super.viewDidLoad()
         setupHUD()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (vc: ShareViewController, _) in
+            vc.applyCardSurfaceColors(animated: false)
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        presentHUDIfNeeded()
         guard !hasHandledShare else { return }
         hasHandledShare = true
+        feedbackGenerator.prepare()
 
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
+            let startedAt = ContinuousClock.now
             let outcome = await handleSharedItems()
-            await MainActor.run {
-                showResult(outcome)
+            // Keep loading HUD legible long enough for the spring entrance to settle
+            // before morphing into the completion state (zero flicker on ultra-fast saves).
+            let elapsed = startedAt.duration(to: .now)
+            let minLoadingVisible = Duration.milliseconds(180)
+            if elapsed < minLoadingVisible {
+                try? await Task.sleep(for: minLoadingVisible - elapsed)
             }
-            let delayNs: UInt64 = outcome.succeeded ? 850_000_000 : 1_350_000_000
-            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
-                UIView.animate(withDuration: 0.18, animations: {
-                    self.cardView.alpha = 0
-                    self.cardView.transform = CGAffineTransform(scaleX: 0.94, y: 0.94)
-                    self.view.backgroundColor = .clear
-                }, completion: { _ in
-                    self.extensionContext?.completeRequest(returningItems: nil)
-                })
+                self.showResult(outcome)
+            }
+            let holdDuration: Duration = outcome.succeeded ? .milliseconds(880) : .milliseconds(1380)
+            try? await Task.sleep(for: holdDuration)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self.dismissHUDAndComplete()
             }
         }
     }
@@ -58,20 +73,34 @@ final class ShareViewController: UIViewController {
     // MARK: - HUD Setup & Updates
 
     private func setupHUD() {
-        view.backgroundColor = UIColor.black.withAlphaComponent(0.18)
+        view.backgroundColor = .clear
+
+        cardContainer.translatesAutoresizingMaskIntoConstraints = false
+        cardContainer.backgroundColor = .clear
+        cardContainer.layer.shadowColor = UIColor.black.cgColor
+        cardContainer.layer.shadowOpacity = 0.14
+        cardContainer.layer.shadowRadius = 22
+        cardContainer.layer.shadowOffset = CGSize(width: 0, height: 10)
+        view.addSubview(cardContainer)
 
         cardView.layer.cornerRadius = 22
         cardView.layer.cornerCurve = .continuous
         cardView.clipsToBounds = true
         cardView.translatesAutoresizingMaskIntoConstraints = false
-        cardView.layer.borderWidth = 0.5
-        cardView.layer.borderColor = UIColor.separator.withAlphaComponent(0.35).cgColor
-        view.addSubview(cardView)
+        cardView.layer.borderWidth = 0.75
+        applyCardSurfaceColors(animated: false)
+        cardContainer.addSubview(cardView)
 
-        spinner.hidesWhenStopped = true
+        iconHaloView.translatesAutoresizingMaskIntoConstraints = false
+        iconHaloView.layer.cornerRadius = 15
+        iconHaloView.alpha = 0
+        iconHaloView.isUserInteractionEnabled = false
+
+        spinner.hidesWhenStopped = false
         spinner.startAnimating()
 
         statusIcon.isHidden = true
+        statusIcon.alpha = 0
         statusIcon.contentMode = .scaleAspectFit
         statusIcon.preferredSymbolConfiguration = UIImage.SymbolConfiguration(pointSize: 22, weight: .semibold)
 
@@ -79,6 +108,7 @@ final class ShareViewController: UIViewController {
         indicatorContainer.translatesAutoresizingMaskIntoConstraints = false
         spinner.translatesAutoresizingMaskIntoConstraints = false
         statusIcon.translatesAutoresizingMaskIntoConstraints = false
+        indicatorContainer.addSubview(iconHaloView)
         indicatorContainer.addSubview(spinner)
         indicatorContainer.addSubview(statusIcon)
 
@@ -105,13 +135,22 @@ final class ShareViewController: UIViewController {
         cardView.contentView.addSubview(rowStack)
 
         NSLayoutConstraint.activate([
-            cardView.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            cardView.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-            cardView.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
-            cardView.widthAnchor.constraint(greaterThanOrEqualToConstant: 240),
+            cardContainer.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            cardContainer.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+            cardContainer.widthAnchor.constraint(lessThanOrEqualTo: view.widthAnchor, constant: -48),
+            cardContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 244),
 
-            indicatorContainer.widthAnchor.constraint(equalToConstant: 28),
-            indicatorContainer.heightAnchor.constraint(equalToConstant: 28),
+            cardView.topAnchor.constraint(equalTo: cardContainer.topAnchor),
+            cardView.bottomAnchor.constraint(equalTo: cardContainer.bottomAnchor),
+            cardView.leadingAnchor.constraint(equalTo: cardContainer.leadingAnchor),
+            cardView.trailingAnchor.constraint(equalTo: cardContainer.trailingAnchor),
+
+            indicatorContainer.widthAnchor.constraint(equalToConstant: 30),
+            indicatorContainer.heightAnchor.constraint(equalToConstant: 30),
+            iconHaloView.centerXAnchor.constraint(equalTo: indicatorContainer.centerXAnchor),
+            iconHaloView.centerYAnchor.constraint(equalTo: indicatorContainer.centerYAnchor),
+            iconHaloView.widthAnchor.constraint(equalToConstant: 30),
+            iconHaloView.heightAnchor.constraint(equalToConstant: 30),
             spinner.centerXAnchor.constraint(equalTo: indicatorContainer.centerXAnchor),
             spinner.centerYAnchor.constraint(equalTo: indicatorContainer.centerYAnchor),
             statusIcon.centerXAnchor.constraint(equalTo: indicatorContainer.centerXAnchor),
@@ -123,12 +162,61 @@ final class ShareViewController: UIViewController {
             rowStack.trailingAnchor.constraint(equalTo: cardView.contentView.trailingAnchor, constant: -20),
         ])
 
-        cardView.alpha = 0
-        cardView.transform = CGAffineTransform(scaleX: 0.94, y: 0.94)
-        UIView.animate(withDuration: 0.2, delay: 0, options: [.curveEaseOut]) {
-            self.cardView.alpha = 1
-            self.cardView.transform = .identity
+        cardContainer.alpha = 0
+        if !UIAccessibility.isReduceMotionEnabled {
+            cardContainer.transform = CGAffineTransform(translationX: 0, y: 10).scaledBy(x: 0.90, y: 0.90)
         }
+    }
+
+    @MainActor
+    private func presentHUDIfNeeded() {
+        guard !hasPresentedHUD else { return }
+        hasPresentedHUD = true
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+
+        // Keep scrim and opacity strictly non-bouncing; give geometry a crisp Apple spring.
+        UIView.animate(
+            withDuration: reduceMotion ? 0.18 : 0.22,
+            delay: 0,
+            options: [.curveEaseOut, .beginFromCurrentState, .allowUserInteraction]
+        ) {
+            self.view.backgroundColor = UIColor.black.withAlphaComponent(0.18)
+            self.cardContainer.alpha = 1
+        }
+
+        if !reduceMotion {
+            UIView.animate(
+                springDuration: 0.42,
+                bounce: 0.20,
+                initialSpringVelocity: 0.35,
+                delay: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.cardContainer.transform = .identity
+            }
+        }
+    }
+
+    @MainActor
+    private func applyCardSurfaceColors(animated: Bool) {
+        let isDark = traitCollection.userInterfaceStyle == .dark
+        cardContainer.layer.shadowOpacity = isDark ? 0.34 : 0.14
+
+        let targetColor: CGColor = if let activeBorderTint {
+            activeBorderTint.withAlphaComponent(isDark ? 0.45 : 0.34).cgColor
+        } else {
+            UIColor.separator.withAlphaComponent(0.35).cgColor
+        }
+
+        if animated, let previousColor = cardView.layer.presentation()?.borderColor ?? cardView.layer.borderColor {
+            let animation = CABasicAnimation(keyPath: "borderColor")
+            animation.fromValue = previousColor
+            animation.toValue = targetColor
+            animation.duration = UIAccessibility.isReduceMotionEnabled ? 0.16 : 0.24
+            animation.timingFunction = CAMediaTimingFunction(name: .easeOut)
+            cardView.layer.add(animation, forKey: "clipnest.borderColor")
+        }
+        cardView.layer.borderColor = targetColor
     }
 
     private struct ShareOutcome: Sendable {
@@ -141,22 +229,137 @@ final class ShareViewController: UIViewController {
 
     @MainActor
     private func showResult(_ outcome: ShareOutcome) {
-        spinner.stopAnimating()
-        statusIcon.isHidden = false
-        statusIcon.image = UIImage(systemName: outcome.symbolName)
-        switch outcome.tintColorName {
-        case "green":
-            statusIcon.tintColor = .systemGreen
-        case "orange":
-            statusIcon.tintColor = .systemOrange
-        default:
-            statusIcon.tintColor = .tintColor
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let tintColor: UIColor = switch outcome.tintColorName {
+        case "green": .systemGreen
+        case "orange": .systemOrange
+        default: .tintColor
         }
-        titleLabel.text = outcome.title
-        subtitleLabel.text = outcome.subtitle
 
-        let generator = UINotificationFeedbackGenerator()
-        generator.notificationOccurred(outcome.succeeded ? .success : .warning)
+        activeBorderTint = tintColor
+        statusIcon.image = UIImage(systemName: outcome.symbolName)
+        statusIcon.tintColor = tintColor
+        statusIcon.isHidden = false
+        statusIcon.alpha = 0
+        statusIcon.transform = reduceMotion
+            ? .identity
+            : CGAffineTransform(scaleX: 0.46, y: 0.46)
+
+        iconHaloView.backgroundColor = tintColor.withAlphaComponent(0.22)
+        iconHaloView.alpha = 0
+        iconHaloView.transform = reduceMotion
+            ? .identity
+            : CGAffineTransform(scaleX: 0.62, y: 0.62)
+
+        // 1. Crossfade spinner out smoothly
+        UIView.animate(
+            withDuration: reduceMotion ? 0.14 : 0.16,
+            delay: 0,
+            options: [.curveEaseIn, .beginFromCurrentState]
+        ) {
+            self.spinner.alpha = 0
+            if !reduceMotion {
+                self.spinner.transform = CGAffineTransform(scaleX: 0.55, y: 0.55)
+            }
+        } completion: { _ in
+            self.spinner.stopAnimating()
+            self.spinner.isHidden = true
+        }
+
+        // 2. Spring-morph the status symbol + halo burst in
+        applyCardSurfaceColors(animated: true)
+        UIView.animate(
+            withDuration: reduceMotion ? 0.18 : 0.20,
+            delay: reduceMotion ? 0.04 : 0.05,
+            options: [.curveEaseOut, .beginFromCurrentState]
+        ) {
+            self.statusIcon.alpha = 1
+        }
+
+        if !reduceMotion {
+            UIView.animate(
+                springDuration: 0.44,
+                bounce: 0.34,
+                initialSpringVelocity: 0.45,
+                delay: 0.04,
+                options: [.beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.statusIcon.transform = .identity
+            }
+
+            // Soft radial confirmation pulse behind the checkmark/warning icon
+            UIView.animate(
+                withDuration: 0.22,
+                delay: 0.04,
+                options: [.curveEaseOut, .beginFromCurrentState]
+            ) {
+                self.iconHaloView.alpha = 1
+                self.iconHaloView.transform = CGAffineTransform(scaleX: 1.24, y: 1.24)
+            } completion: { _ in
+                UIView.animate(
+                    withDuration: 0.36,
+                    delay: 0,
+                    options: [.curveEaseOut, .beginFromCurrentState]
+                ) {
+                    self.iconHaloView.alpha = 0
+                    self.iconHaloView.transform = CGAffineTransform(scaleX: 1.55, y: 1.55)
+                }
+            }
+        }
+
+        // 3. Crossfade labels and spring-morph card container size if text wraps/resizes
+        view.layoutIfNeeded()
+        let textDuration: TimeInterval = reduceMotion ? 0.16 : 0.22
+        UIView.transition(
+            with: titleLabel,
+            duration: textDuration,
+            options: [.transitionCrossDissolve, .beginFromCurrentState]
+        ) {
+            self.titleLabel.text = outcome.title
+        }
+        UIView.transition(
+            with: subtitleLabel,
+            duration: textDuration,
+            options: [.transitionCrossDissolve, .beginFromCurrentState]
+        ) {
+            self.subtitleLabel.text = outcome.subtitle
+        }
+
+        if reduceMotion {
+            UIView.animate(withDuration: 0.18, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState]) {
+                self.view.layoutIfNeeded()
+            }
+        } else {
+            UIView.animate(
+                springDuration: 0.38,
+                bounce: 0.14,
+                delay: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction]
+            ) {
+                self.view.layoutIfNeeded()
+            }
+        }
+
+        feedbackGenerator.notificationOccurred(outcome.succeeded ? .success : .warning)
+    }
+
+    @MainActor
+    private func dismissHUDAndComplete() {
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let duration: TimeInterval = reduceMotion ? 0.16 : 0.22
+        let options: UIView.AnimationOptions = [
+            reduceMotion ? .curveEaseOut : .curveEaseIn,
+            .beginFromCurrentState,
+        ]
+        UIView.animate(withDuration: duration, delay: 0, options: options) {
+            self.cardContainer.alpha = 0
+            if !reduceMotion {
+                self.cardContainer.transform = CGAffineTransform(translationX: 0, y: 8).scaledBy(x: 0.90, y: 0.90)
+            }
+            self.view.backgroundColor = .clear
+        } completion: { _ in
+            self.extensionContext?.completeRequest(returningItems: nil)
+        }
     }
 
     // MARK: - Share Processing
@@ -359,7 +562,14 @@ final class ShareViewController: UIViewController {
             } catch {}
         }
 
-        if cloudEnabled, CloudKitTransport.publishEnvelopeToKVS(envelope) {
+        if cloudEnabled,
+           CloudKitTransport.publishEnvelopeToKVS(
+            envelope,
+            cleanupPolicy: ICloudCleanupPolicy.load(
+                from: UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard,
+                fallback: .standard
+            )
+           ) {
             delivered.append("iCloud")
         }
 
@@ -456,7 +666,13 @@ final class ShareViewController: UIViewController {
             cloudItem.mediaByteSize = compactData.count
             if cloudItem.canUseContent(),
                let envelope = try? crypto.seal(item: cloudItem, senderDeviceID: deviceID),
-               CloudKitTransport.publishEnvelopeToKVS(envelope) {
+               CloudKitTransport.publishEnvelopeToKVS(
+                envelope,
+                cleanupPolicy: ICloudCleanupPolicy.load(
+                    from: UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard,
+                    fallback: .standard
+                )
+               ) {
                 delivered.append("iCloud")
             }
         }

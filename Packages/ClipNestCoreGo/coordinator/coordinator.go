@@ -8,11 +8,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/crypto"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/lan"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/model"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/relay"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/store"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/crypto"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/lan"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/relay"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/store"
 )
 
 const (
@@ -429,9 +429,26 @@ func (c *SyncCoordinator) SetRelayURL(ctx context.Context, rawURL string) error 
 	return nil
 }
 
-// ResetRelayURL restores the default hosted Relay URL.
+// ResetRelayURL restores the optional default Relay URL (or clears it when no default is configured).
 func (c *SyncCoordinator) ResetRelayURL(ctx context.Context) error {
-	return c.SetRelayURL(ctx, model.DefaultRelayURL)
+	defaultURL := model.DefaultRelayURLFromEnv()
+	if defaultURL != "" {
+		return c.SetRelayURL(ctx, defaultURL)
+	}
+	c.mu.Lock()
+	c.prefs.RelayBaseURLString = ""
+	prefs := c.prefs
+	running := c.running
+	c.mu.Unlock()
+
+	if err := c.persistPrefs(prefs); err != nil {
+		return err
+	}
+	if running {
+		c.stopRelay()
+	}
+	c.notifyStatus()
+	return nil
 }
 
 // ApplyPassphrase derives a new master key from passphrase (PBKDF2 600k) and restarts active channels.
@@ -545,10 +562,14 @@ func (c *SyncCoordinator) startRelay(parentCtx context.Context) error {
 	}
 	relayURL := strings.TrimSpace(c.prefs.RelayBaseURLString)
 	if relayURL == "" {
-		relayURL = model.DefaultRelayURL
+		relayURL = model.DefaultRelayURLFromEnv()
 	}
 	relayT := c.relayTransport
 	if relayT == nil && !c.injectedRelay {
+		if relayURL == "" {
+			c.mu.Unlock()
+			return nil
+		}
 		creds, err := c.crypto.SessionCredentials()
 		if err != nil {
 			c.mu.Unlock()
@@ -1109,7 +1130,7 @@ func (c *SyncCoordinator) PullRecent(ctx context.Context) ([]model.ClipItem, err
 	}
 	if blobC == nil {
 		if relayURL == "" {
-			relayURL = model.DefaultRelayURL
+			relayURL = model.DefaultRelayURLFromEnv()
 		}
 		client, err := relay.NewClient(relayURL, creds.RoomAuthToken, c.httpClient)
 		if err != nil {

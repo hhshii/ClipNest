@@ -48,7 +48,7 @@ enum ClipNestIntentHelper {
         if let val = UserDefaults.standard.object(forKey: "clipnest.sync.relay.enabled") as? Bool {
             return val
         }
-        return true
+        return AppGroupConfig.hasDefaultRelayURL
     }
 
     static func isCloudKitEnabled() -> Bool {
@@ -65,9 +65,10 @@ enum ClipNestIntentHelper {
     static func relayBlobClient(roomAuthToken: String? = nil) -> RelayBlobClient? {
         guard isRelayEnabled() else { return nil }
         let shared = sharedDefaults()
-        let rawURL = shared.string(forKey: "clipnest.sync.relay.url")
-            ?? UserDefaults.standard.string(forKey: "clipnest.sync.relay.url")
-            ?? AppGroupConfig.defaultRelayURLString
+        let storedURL = (shared.string(forKey: "clipnest.sync.relay.url")
+            ?? UserDefaults.standard.string(forKey: "clipnest.sync.relay.url"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawURL = (storedURL?.isEmpty == false ? storedURL! : AppGroupConfig.defaultRelayURLString)
         guard let url = RelayEndpoint.baseURL(from: rawURL) else {
             return nil
         }
@@ -185,7 +186,10 @@ struct SaveClipboardIntent: AppIntent {
                         synced = true
                     }
                     if ClipNestIntentHelper.isCloudKitEnabled(),
-                       CloudKitTransport.publishEnvelopeToKVS(envelope) {
+                       CloudKitTransport.publishEnvelopeToKVS(
+                        envelope,
+                        cleanupPolicy: ICloudCleanupPolicy.load()
+                       ) {
                         synced = true
                     }
                 }
@@ -265,7 +269,10 @@ struct SaveClipboardIntent: AppIntent {
                 cloudItem.localMediaFileName = nil
                 cloudItem.payloadData = jpeg
                 if let envelope = try? crypto.seal(item: cloudItem, senderDeviceID: deviceID),
-                   CloudKitTransport.publishEnvelopeToKVS(envelope) {
+                   CloudKitTransport.publishEnvelopeToKVS(
+                    envelope,
+                    cleanupPolicy: ICloudCleanupPolicy.load()
+                   ) {
                     synced = true
                 }
             }
@@ -280,12 +287,18 @@ struct SaveClipboardIntent: AppIntent {
     }
 }
 
-/// One-tap foreground intent: fetches the latest clip via Relay and/or iCloud KVS inside the main app
-/// (where both iCloud KVS and pasteboard write entitlements are guaranteed), updates widgets, and writes to pasteboard.
+/// Background-capable widget & control intent: fetches the latest clips via Relay and/or iCloud KVS
+/// without opening the main app, updates shared history + widgets, and writes the newest item to pasteboard.
 struct PullLatestClipIntent: AppIntent {
-    static let title: LocalizedStringResource = "拉取电脑最新剪贴板"
-    static let description = IntentDescription("从其他设备拉取最新复制的文字或图片，写入本机剪贴板并刷新小组件。")
-    static let openAppWhenRun: Bool = true
+    static let title: LocalizedStringResource = "刷新剪存记录"
+    static let description = IntentDescription("后台静默拉取其他设备最新复制的文字或图片，更新小组件列表并写入本机剪贴板。")
+    static let openAppWhenRun: Bool = false
+
+    @available(iOS 26.0, *)
+    static var supportedModes: IntentModes { .background }
+
+    @available(iOS 27.0, *)
+    static var allowedExecutionTargets: IntentExecutionTargets { .main }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let store = FileClipStore()

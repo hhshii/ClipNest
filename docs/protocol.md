@@ -132,7 +132,7 @@ contentHash = hex(SHA256(UTF8(kind) || UTF8(text if present) || payloadData if p
 
 ## 3. Relay Transport Protocol
 
-Default hosted relay: `wss://clipnest-relay.fawen.workers.dev`  
+Relay endpoint: user-configured self-hosted Cloudflare Workers URL (e.g. `wss://your-relay.workers.dev`; no built-in Relay URL is embedded in distributed builds).  
 Inline media offload threshold: **`384 KiB` (`393,216` bytes)** — binary media larger than 384 KiB is encrypted with `blobKey` + `blobAAD` and uploaded via `PUT /blob/:room/:blobID`, with `payloadData` omitted and `remoteBlobID` set in the `ClipItem`.
 
 ### 3.1 Endpoint & Redirect Security Rules

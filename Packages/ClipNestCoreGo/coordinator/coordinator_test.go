@@ -10,9 +10,9 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/crypto"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/model"
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/store"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/crypto"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/store"
 )
 
 type mockTransport struct {
@@ -123,6 +123,9 @@ func TestCoordinatorChannelTogglesFanoutAndUUIDDedup(t *testing.T) {
 	}
 
 	ctx := context.Background()
+	if err := sender.SetRelayEnabled(ctx, true); err != nil {
+		t.Fatalf("SetRelayEnabled(true): %v", err)
+	}
 	if err := sender.Start(ctx); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -190,6 +193,7 @@ func TestCoordinatorLargeMediaBlobOffloadAndEncryptedDownload(t *testing.T) {
 
 	prefs := model.DefaultSyncPreferences()
 	prefs.IsLANEnabled = false
+	prefs.IsRelayEnabled = true
 
 	sender, err := New(Config{
 		DeviceID:       "win-1",
@@ -316,7 +320,7 @@ func TestCoordinatorPassphraseRelayURLAndPullRecent(t *testing.T) {
 	if err := coord.ResetRelayURL(ctx); err != nil {
 		t.Fatalf("ResetRelayURL: %v", err)
 	}
-	if coord.Preferences().RelayBaseURLString != model.DefaultRelayURL {
+	if coord.Preferences().RelayBaseURLString != model.DefaultRelayURLFromEnv() {
 		t.Fatalf("expected default relay URL, got %s", coord.Preferences().RelayBaseURLString)
 	}
 

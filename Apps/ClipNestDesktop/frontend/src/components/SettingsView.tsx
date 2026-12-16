@@ -62,6 +62,7 @@ export function SettingsView({
   const trimmedRelay = relayInput.trim();
   const relayValid = validateRelayInput(trimmedRelay);
   const hasUnsavedRelay = trimmedRelay !== settings.relayURL.trim();
+  const hasDefaultRelay = settings.defaultRelayURL.trim().length > 0;
   const isDefaultRelay = trimmedRelay === settings.defaultRelayURL;
   const passphraseLen = passphrase.trim().length;
   const passphraseValid = passphraseLen >= 8;
@@ -166,7 +167,7 @@ export function SettingsView({
                   onApplyRelayURL(trimmedRelay);
                 }
               }}
-              placeholder={settings.defaultRelayURL}
+              placeholder={settings.defaultRelayURL || "wss://your-relay.workers.dev"}
               aria-label="Relay 服务器地址"
             />
             <button
@@ -177,7 +178,7 @@ export function SettingsView({
             >
               应用
             </button>
-            {!isDefaultRelay && (
+            {hasDefaultRelay && !isDefaultRelay && (
               <button
                 type="button"
                 className="btn ghost"

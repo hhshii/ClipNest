@@ -1,4 +1,4 @@
-module github.com/hhshii/clip-nest/Packages/ClipNestCoreGo
+module github.com/hhshii/ClipNest/Packages/ClipNestCoreGo
 
 go 1.26
 

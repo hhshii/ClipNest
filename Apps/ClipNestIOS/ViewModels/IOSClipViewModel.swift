@@ -7,15 +7,37 @@ import UIKit
 import UniformTypeIdentifiers
 import WidgetKit
 
+struct ClipCopyFeedback: Equatable {
+    let itemID: UUID
+    let title: String
+    let subtitle: String?
+}
+
+/// Isolated per-item thumbnail state so decoding one image ONLY invalidates
+/// the single tile observing its own slot — never sibling tiles or `ContentView.body`.
+@MainActor
+@Observable
+final class ThumbnailSlot {
+    var image: UIImage?
+
+    init(image: UIImage? = nil) {
+        self.image = image
+    }
+}
+
 @MainActor
 @Observable
 final class IOSClipViewModel {
     private static let maxVideoBytes = 50 * 1024 * 1024
     private static let maxImageBytes = 25 * 1024 * 1024
 
-    var items: [ClipItem] = []
+    var items: [ClipItem] = [] {
+        didSet { rebuildDerivedCollections() }
+    }
     var searchText = ""
-    var selectedCategory: ClipFilterCategory = .all
+    var selectedCategory: ClipFilterCategory = .all {
+        didSet { rebuildDerivedCollections() }
+    }
     var toast: ToastBanner?
     var syncPreferences: IOSSyncPreferences
     var roomFingerprint: String
@@ -23,31 +45,85 @@ final class IOSClipViewModel {
     var iCloudDiagnostics = ICloudDiagnostics()
     var keyMismatchWarning = false
     var previewTarget: MediaPreviewTarget?
+    var bigBangItem: ClipItem?
     var isUploadingMedia = false
     var isPulling = false
+    var copyFeedback: ClipCopyFeedback?
+
+    // Precomputed O(1) derived collections so ContentView.body never sorts/filters/groups or maps IDs on every render.
+    private(set) var cachedFilteredItems: [ClipItem] = []
+    private(set) var cachedVisibleHomeItems: [ClipItem] = []
+    private(set) var visibleHomeItemIDs: [UUID] = []
+    private(set) var cachedHomeSections: [ClipTimeSection] = []
+    private(set) var cachedCategoryCounts: [ClipFilterCategory: Int] = [:]
+    private(set) var cachedHiddenArchiveCount: Int = 0
+
+    var recentlyCopiedItemID: UUID? {
+        copyFeedback?.itemID
+    }
 
     // Sensory feedback counters (consumed by SwiftUI .sensoryFeedback)
     var successFeedbackCount = 0
     var selectionFeedbackCount = 0
     var warningFeedbackCount = 0
 
-    private let deviceID: String
-    private let deviceName: String
-    private let store = FileClipStore()
-    private let mediaStore = MediaFileStore()
-    private let crypto: E2EECrypto
+    @ObservationIgnored private let deviceID: String
+    @ObservationIgnored private let deviceName: String
+    @ObservationIgnored private let store = FileClipStore()
+    @ObservationIgnored private let mediaStore = MediaFileStore()
+    @ObservationIgnored private let crypto: E2EECrypto
+    @ObservationIgnored private let imageCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 120
+        cache.totalCostLimit = 64 * 1024 * 1024
+        return cache
+    }()
+    @ObservationIgnored private var thumbnailSlots: [UUID: ThumbnailSlot] = [:]
+    @ObservationIgnored private var thumbnailSlotKeys: [UUID: String] = [:]
+    @ObservationIgnored private var inFlightThumbnailKeys: Set<String> = []
 
-    private var coordinator: SyncCoordinator
-    private var cloudKitTransport: CloudKitTransport?
-    private var toastTask: Task<Void, Never>?
-    private var statusPollTask: Task<Void, Never>?
-    private var intentObserver: NSObjectProtocol?
-    private var lastHandledPasteboardChangeCount: Int
-    private var lastLocalUserCopyAt: Date?
-    private var isCapturingPasteboard = false
-    private var isReconnecting = false
-    private var hasStartedOnce = false
-    private var didEnterBackground = false
+    @ObservationIgnored private var coordinator: SyncCoordinator
+    @ObservationIgnored private var cloudKitTransport: CloudKitTransport?
+    @ObservationIgnored private var toastTask: Task<Void, Never>?
+    @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredPromotionTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingPromotedItems: [UUID: ClipItem] = [:]
+    @ObservationIgnored private var statusPollTask: Task<Void, Never>?
+    @ObservationIgnored private var intentObserver: NSObjectProtocol?
+    @ObservationIgnored private var iCloudPolicyObserver: NSObjectProtocol?
+    @ObservationIgnored private var lastHandledPasteboardChangeCount: Int
+    @ObservationIgnored private var lastLocalUserCopyAt: Date?
+    @ObservationIgnored private var isCapturingPasteboard = false
+    @ObservationIgnored private var isReconnecting = false
+    @ObservationIgnored private var hasStartedOnce = false
+    @ObservationIgnored private var didEnterBackground = false
+
+    private func animate(_ animation: Animation, _ updates: () -> Void) {
+        withAnimation(ClipMotion.adaptive(animation, reduceMotion: UIAccessibility.isReduceMotionEnabled)) {
+            updates()
+        }
+    }
+
+    private func setKeyMismatchWarning(_ active: Bool) {
+        guard keyMismatchWarning != active else { return }
+        animate(ClipMotion.fluid) {
+            keyMismatchWarning = active
+        }
+    }
+
+    private func setPulling(_ active: Bool) {
+        guard isPulling != active else { return }
+        animate(ClipMotion.tactile) {
+            isPulling = active
+        }
+    }
+
+    private func setUploadingMedia(_ active: Bool) {
+        guard isUploadingMedia != active else { return }
+        animate(ClipMotion.tactile) {
+            isUploadingMedia = active
+        }
+    }
 
     private enum PendingLocalPasteboard {
         case text(String, Int)
@@ -55,7 +131,60 @@ final class IOSClipViewModel {
     }
 
     var filteredItems: [ClipItem] {
-        items.filter { selectedCategory.matches($0) }
+        cachedFilteredItems
+    }
+
+    private func rebuildDerivedCollections() {
+        var counts: [ClipFilterCategory: Int] = [
+            .all: items.count,
+            .pinned: 0,
+            .text: 0,
+            .link: 0,
+            .media: 0,
+        ]
+        var filtered: [ClipItem] = []
+        filtered.reserveCapacity(items.count)
+
+        for item in items {
+            if item.isPinned { counts[.pinned, default: 0] += 1 }
+            switch item.kind {
+            case .text, .color:
+                counts[.text, default: 0] += 1
+            case .url:
+                counts[.link, default: 0] += 1
+            case .image, .video, .file:
+                counts[.media, default: 0] += 1
+            }
+            if selectedCategory.matches(item) {
+                filtered.append(item)
+            }
+        }
+
+        filtered.sort { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt > rhs.createdAt
+            }
+            return lhs.updatedAt > rhs.updatedAt
+        }
+
+        let visible = Array(filtered.prefix(100))
+        let visibleIDs = visible.map(\.id)
+        let hiddenCount = max(0, filtered.count - 100)
+        let sections = ClipTimeSection.group(visible)
+
+        if cachedCategoryCounts != counts { cachedCategoryCounts = counts }
+        if cachedFilteredItems != filtered { cachedFilteredItems = filtered }
+        if cachedVisibleHomeItems != visible { cachedVisibleHomeItems = visible }
+        if visibleHomeItemIDs != visibleIDs { visibleHomeItemIDs = visibleIDs }
+        if cachedHiddenArchiveCount != hiddenCount { cachedHiddenArchiveCount = hiddenCount }
+        if cachedHomeSections != sections { cachedHomeSections = sections }
+
+        // Keep per-item thumbnail slots bounded to active items.
+        if thumbnailSlots.count > 160 {
+            let liveIDs = Set(items.map(\.id))
+            thumbnailSlots = thumbnailSlots.filter { liveIDs.contains($0.key) }
+            thumbnailSlotKeys = thumbnailSlotKeys.filter { liveIDs.contains($0.key) }
+        }
     }
 
     var nextExpiration: Date? {
@@ -67,10 +196,17 @@ final class IOSClipViewModel {
     func discardExpiredContent() {
         let now = Date()
         if let expiration = nextExpiration, expiration <= now {
-            items.removeAll { !$0.canUseContent(at: now) }
+            let remaining = items.filter { $0.canUseContent(at: now) }
+            if remaining.count != items.count {
+                animate(ClipMotion.reorder) {
+                    items = remaining
+                }
+            }
         }
         if let previewTarget, !previewTarget.item.canUseContent(at: now) {
-            self.previewTarget = nil
+            animate(ClipMotion.gentle) {
+                self.previewTarget = nil
+            }
         }
     }
 
@@ -80,7 +216,9 @@ final class IOSClipViewModel {
 
     var liveStatusTitle: String {
         var active: [String] = []
-        if runtimeStatus.lanConnected { active.append("局域网") }
+        if runtimeStatus.lanConnected {
+            active.append(runtimeStatus.lanDetails.usesPeerToPeer ? "P2P 直连" : "局域网")
+        }
         if runtimeStatus.relayConnected { active.append("云中继") }
         if runtimeStatus.cloudKitAvailable { active.append("iCloud") }
         if !active.isEmpty {
@@ -90,6 +228,22 @@ final class IOSClipViewModel {
             return "仅本地"
         }
         return "连接中"
+    }
+
+    func setChannelEnabled(_ channel: SyncChannelKind, _ enabled: Bool) {
+        var updated = syncPreferences
+        switch channel {
+        case .lan:
+            guard updated.lanEnabled != enabled else { return }
+            updated.lanEnabled = enabled
+        case .relay:
+            guard updated.relayEnabled != enabled else { return }
+            updated.relayEnabled = enabled
+        case .cloudKit:
+            guard updated.cloudKitEnabled != enabled else { return }
+            updated.cloudKitEnabled = enabled
+        }
+        applySyncPreferences(updated)
     }
 
     private func channelDisplayName(_ channel: SyncChannelKind) -> String {
@@ -109,6 +263,8 @@ final class IOSClipViewModel {
     }
 
     init() {
+        _ = ICloudCleanupPolicy.reconcileWithICloudKVS()
+        _ = ICloudRelayURLSync.reconcileWithICloudKVS()
         let prefs = IOSSyncPreferences.load()
         self.syncPreferences = prefs
 
@@ -142,6 +298,15 @@ final class IOSClipViewModel {
                 await self?.refreshRuntimeStatus()
             }
         }
+        self.iCloudPolicyObserver = NotificationCenter.default.addObserver(
+            forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: NSUbiquitousKeyValueStore.default,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.reconcileICloudSettingsFromCloud()
+            }
+        }
     }
 
     func startIfNeeded() async {
@@ -154,9 +319,18 @@ final class IOSClipViewModel {
     func handleScenePhaseChange(to newPhase: ScenePhase) {
         if newPhase == .background {
             didEnterBackground = true
+            statusPollTask?.cancel()
+            statusPollTask = nil
+            return
+        }
+        if newPhase == .inactive {
+            statusPollTask?.cancel()
+            statusPollTask = nil
             return
         }
         guard newPhase == .active, hasStartedOnce else { return }
+        reconcileICloudSettingsFromCloud()
+        startStatusPolling()
         discardExpiredContent()
         let returningFromBackground = didEnterBackground
         didEnterBackground = false
@@ -196,43 +370,156 @@ final class IOSClipViewModel {
 
     func selectCategory(_ category: ClipFilterCategory) {
         guard selectedCategory != category else { return }
-        selectedCategory = category
         selectionFeedbackCount += 1
+        animate(ClipMotion.fluid) {
+            selectedCategory = category
+        }
     }
 
+    func count(for category: ClipFilterCategory) -> Int {
+        cachedCategoryCounts[category] ?? 0
+    }
+
+    /// Returns an isolated per-item `ThumbnailSlot` without registering any observation
+    /// dependency on `IOSClipViewModel`. Views observing `slot.image` only invalidate when
+    /// that specific item's thumbnail finishes decoding.
+    func thumbnailSlot(for item: ClipItem) -> ThumbnailSlot {
+        let keyString = Self.thumbnailCacheKey(for: item)
+        let cached = imageCache.object(forKey: keyString as NSString)
+
+        if let existing = thumbnailSlots[item.id] {
+            let previousKey = thumbnailSlotKeys[item.id]
+            if previousKey != keyString {
+                thumbnailSlotKeys[item.id] = keyString
+                if let cached {
+                    if existing.image !== cached {
+                        Task { @MainActor in
+                            existing.image = cached
+                        }
+                    }
+                } else if item.kind == .image || item.kind == .video {
+                    prefetchThumbnailIfNeeded(for: item)
+                }
+            } else if existing.image == nil {
+                if let cached {
+                    Task { @MainActor in
+                        if existing.image == nil {
+                            existing.image = cached
+                        }
+                    }
+                } else if item.kind == .image || item.kind == .video {
+                    prefetchThumbnailIfNeeded(for: item)
+                }
+            }
+            return existing
+        }
+
+        let slot = ThumbnailSlot(image: cached)
+        thumbnailSlots[item.id] = slot
+        thumbnailSlotKeys[item.id] = keyString
+        if cached == nil && (item.kind == .image || item.kind == .video) {
+            prefetchThumbnailIfNeeded(for: item)
+        }
+        return slot
+    }
+
+    /// Pure O(1) memory cache lookup — NEVER performs disk I/O, image decoding,
+    /// or broad ViewModel Observation invalidations on `@MainActor`.
+    func cachedThumbnail(for item: ClipItem) -> UIImage? {
+        let cacheKey = Self.thumbnailCacheKey(for: item) as NSString
+        if let hit = imageCache.object(forKey: cacheKey) {
+            return hit
+        }
+        return thumbnailSlots[item.id]?.image
+    }
+
+    /// Decodes and downsamples thumbnails off the main thread (`Task.detached`) with `preparingForDisplay()`
+    /// so scrolling 100+ media tiles stays locked at 120fps.
+    func prefetchThumbnailIfNeeded(for item: ClipItem) {
+        guard item.kind == .image || item.kind == .video else { return }
+        let keyString = Self.thumbnailCacheKey(for: item)
+        if let cached = imageCache.object(forKey: keyString as NSString) {
+            if let existing = thumbnailSlots[item.id], existing.image !== cached {
+                existing.image = cached
+                thumbnailSlotKeys[item.id] = keyString
+            }
+            return
+        }
+        if inFlightThumbnailKeys.contains(keyString) {
+            return
+        }
+        inFlightThumbnailKeys.insert(keyString)
+
+        let itemID = item.id
+        let kind = item.kind
+        let thumbData = item.thumbnailData
+        let localName = item.localMediaFileName
+        let payloadData = item.payloadData
+        let activeMediaStore = mediaStore
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let decoded: UIImage?
+            if let thumbData {
+                let raw = Self.downsampledImage(from: thumbData, maxPixelSize: 320) ?? UIImage(data: thumbData)
+                decoded = raw?.preparingForDisplay() ?? raw
+            } else if kind == .image {
+                if let localName, let data = activeMediaStore.loadData(fileName: localName) {
+                    let raw = Self.downsampledImage(from: data, maxPixelSize: 320) ?? UIImage(data: data)
+                    decoded = raw?.preparingForDisplay() ?? raw
+                } else if let payloadData {
+                    let raw = Self.downsampledImage(from: payloadData, maxPixelSize: 320) ?? UIImage(data: payloadData)
+                    decoded = raw?.preparingForDisplay() ?? raw
+                } else {
+                    decoded = nil
+                }
+            } else {
+                decoded = nil
+            }
+
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.inFlightThumbnailKeys.remove(keyString)
+                if let decoded {
+                    let cost = Int(decoded.size.width * decoded.size.height * decoded.scale * decoded.scale * 4)
+                    self.imageCache.setObject(decoded, forKey: keyString as NSString, cost: max(1, cost))
+                    if let slot = self.thumbnailSlots[itemID] {
+                        slot.image = decoded
+                    } else {
+                        self.thumbnailSlots[itemID] = ThumbnailSlot(image: decoded)
+                    }
+                    self.thumbnailSlotKeys[itemID] = keyString
+                }
+            }
+        }
+    }
+
+    private func prefetchVisibleMediaThumbnails() {
+        for item in cachedVisibleHomeItems.prefix(20) where item.kind == .image || item.kind == .video {
+            prefetchThumbnailIfNeeded(for: item)
+        }
+    }
+
+    private static func thumbnailCacheKey(for item: ClipItem) -> String {
+        "thumb-\(item.id.uuidString)-\(item.localMediaFileName ?? "none")-\(item.thumbnailData?.count ?? 0)"
+    }
+
+    /// Backward-compatible per-item thumbnail accessor backed by `ThumbnailSlot`.
+    /// For grid tiles, prefer passing `thumbnailSlot(for:)` to a narrow leaf view so
+    /// parent containers never re-evaluate when a single image finishes decoding.
     func thumbnailImage(for item: ClipItem) -> UIImage? {
-        if let thumb = item.thumbnailData, let img = UIImage(data: thumb) {
-            return img
-        }
-        if item.kind == .image {
-            if let localName = item.localMediaFileName,
-               let data = mediaStore.loadData(fileName: localName),
-               let img = UIImage(data: data) {
-                return img
-            }
-            if let payload = item.payloadData, let img = UIImage(data: payload) {
-                return img
-            }
-        }
-        return nil
+        thumbnailSlot(for: item).image
     }
 
     func heroImage(for item: ClipItem) -> UIImage? {
-        if item.kind == .image {
-            if let localName = item.localMediaFileName,
-               let data = mediaStore.loadData(fileName: localName),
-               let img = Self.downsampledImage(from: data, maxPixelSize: 1024) ?? UIImage(data: data) {
-                return img
-            }
-            if let payload = item.payloadData,
-               let img = Self.downsampledImage(from: payload, maxPixelSize: 1024) ?? UIImage(data: payload) {
-                return img
-            }
-        }
-        return thumbnailImage(for: item)
+        thumbnailImage(for: item)
     }
 
-    private static func downsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+    func resolveLocalMediaURL(for item: ClipItem) async -> URL? {
+        guard item.canUseContent() else { return nil }
+        return await coordinator.ensureLocalMediaURL(for: item)
+    }
+
+    private nonisolated static func downsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
         guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
         let options: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
@@ -247,13 +534,20 @@ final class IOSClipViewModel {
     func pullLatestFromDevices() {
         guard !isPulling else { return }
         Task {
-            isPulling = true
-            defer { isPulling = false }
+            let startedAt = ContinuousClock.now
+            setPulling(true)
+            defer { setPulling(false) }
 
             let beforeIDs = Set(items.map(\.id))
+            let beforeUpdatedAt = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.updatedAt) })
             let expectedRoom = (try? crypto.deriveRoomID())?.lowercased()
             var otherRoomCount = 0
             var cloudPullError: String?
+            var lanImportedCount = 0
+
+            if syncPreferences.lanEnabled {
+                lanImportedCount = await coordinator.pullFromLANPeers()
+            }
 
             if syncPreferences.relayEnabled,
                let relayURL = syncPreferences.normalizedRelayURL,
@@ -293,7 +587,18 @@ final class IOSClipViewModel {
 
             await reload()
             await refreshRuntimeStatus()
-            let importedCount = items.filter { !beforeIDs.contains($0.id) }.count
+
+            // Keep the spin animation readable even when LAN/Relay responds in <100ms
+            let elapsed = ContinuousClock.now - startedAt
+            if elapsed < .milliseconds(480) {
+                try? await Task.sleep(for: .milliseconds(480) - elapsed)
+            }
+            let importedCount = max(
+                lanImportedCount,
+                items.filter { item in
+                    !beforeIDs.contains(item.id) || (beforeUpdatedAt[item.id].map { item.updatedAt > $0 } ?? false)
+                }.count
+            )
 
             if importedCount > 0 {
                 successFeedbackCount += 1
@@ -312,6 +617,9 @@ final class IOSClipViewModel {
                     selectionFeedbackCount += 1
                     showToast("已是最新", systemImage: "checkmark", tone: .info)
                 }
+            } else if syncPreferences.lanEnabled && !syncPreferences.relayEnabled && !syncPreferences.cloudKitEnabled && !runtimeStatus.lanConnected {
+                warningFeedbackCount += 1
+                showToast("局域网暂未发现同房间设备，请确认对方已打开剪存", systemImage: "wifi.exclamationmark", tone: .warning)
             } else if cloudPullError != nil && !syncPreferences.relayEnabled {
                 warningFeedbackCount += 1
                 showToast("iCloud 拉取失败，可在 Debug 中查看详情", systemImage: "exclamationmark.triangle", tone: .warning)
@@ -325,8 +633,8 @@ final class IOSClipViewModel {
     func handlePickedPhotoItems(_ pickerItems: [PhotosPickerItem]) {
         guard !pickerItems.isEmpty else { return }
         Task {
-            isUploadingMedia = true
-            defer { isUploadingMedia = false }
+            setUploadingMedia(true)
+            defer { setUploadingMedia(false) }
 
             for pickerItem in pickerItems {
                 let isVideo = pickerItem.supportedContentTypes.contains(where: { $0.conforms(to: .movie) })
@@ -388,8 +696,15 @@ final class IOSClipViewModel {
         }
     }
 
-    func openMediaPreview(_ item: ClipItem) {
+    func openMediaPreview(_ item: ClipItem, sourceFrame: CGRect? = nil) {
         guard item.canUseContent() else { return }
+        let resolvedFrame = sourceFrame ?? ThumbnailFrameRegistry.shared.frame(for: item.id)
+        // Fast path: local media file already on disk — open immediately with zero toast flash!
+        if let localName = item.localMediaFileName, mediaStore.exists(fileName: localName) {
+            let localURL = mediaStore.fileURL(for: localName)
+            previewTarget = MediaPreviewTarget(item: item, fileURL: localURL, sourceFrame: resolvedFrame)
+            return
+        }
         Task {
             showToast("正在准备\(item.kind == .video ? "视频" : "图片")…", systemImage: "arrow.down", tone: .info)
             guard let url = await coordinator.ensureLocalMediaURL(for: item), item.canUseContent() else {
@@ -397,9 +712,51 @@ final class IOSClipViewModel {
                 showToast("媒体暂不可用或已过期", systemImage: "exclamationmark.triangle", tone: .warning)
                 return
             }
-            toast = nil
-            previewTarget = MediaPreviewTarget(item: item, fileURL: url)
+            clearToast()
+            previewTarget = MediaPreviewTarget(item: item, fileURL: url, sourceFrame: resolvedFrame)
             await reload()
+        }
+    }
+
+    func openBigBang(for item: ClipItem) {
+        guard item.canUseContent(),
+              item.kind != .image,
+              item.kind != .video,
+              let text = item.text,
+              !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return
+        }
+        bigBangItem = item
+    }
+
+    func copyBigBangText(_ text: String, from item: ClipItem, isFullCopy: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+
+        if isFullCopy {
+            copy(item, showBannerToast: true)
+            return
+        }
+
+        UIPasteboard.general.string = text
+        markPasteboardHandled()
+        lastLocalUserCopyAt = Date()
+        successFeedbackCount += 1
+
+        guard !ClipItem.isExcludedSecretText(trimmed) else {
+            showToast("已复制选中内容", systemImage: "checkmark", tone: .success)
+            return
+        }
+
+        Task {
+            let report = try? await coordinator.captureLocalText(text)
+            await reload()
+            await refreshRuntimeStatus()
+            if let report, let label = formattedChannelNames(for: report) {
+                showToast("已复制选中并同步（\(label)）", systemImage: "checkmark", tone: .success)
+            } else {
+                showToast("已复制选中内容", systemImage: "checkmark", tone: .success)
+            }
         }
     }
 
@@ -515,10 +872,51 @@ final class IOSClipViewModel {
     }
 
     func applySyncPreferences(_ updated: IOSSyncPreferences) {
+        let previous = syncPreferences
         var sanitized = updated
         sanitized.relayURL = updated.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
         sanitized.save()
-        syncPreferences = sanitized
+        if syncPreferences != sanitized {
+            animate(ClipMotion.fluid) {
+                syncPreferences = sanitized
+            }
+        }
+
+        let targets = [UserDefaults.standard, UserDefaults(suiteName: AppGroupConfig.appGroupID)].compactMap { $0 }
+        let cleanupPolicyChanged = previous.iCloudCleanupPolicy != sanitized.iCloudCleanupPolicy
+        if cleanupPolicyChanged {
+            sanitized.iCloudCleanupPolicy.saveAndSyncToICloud(targets: targets)
+        }
+        if previous.relayURL != sanitized.relayURL {
+            ICloudRelayURLSync.saveAndSyncToICloud(sanitized.relayURL, targets: targets)
+        }
+
+        let transportsChanged =
+            previous.lanEnabled != sanitized.lanEnabled
+            || previous.lanPreferPeerToPeer != sanitized.lanPreferPeerToPeer
+            || previous.relayEnabled != sanitized.relayEnabled
+            || previous.relayURL != sanitized.relayURL
+            || previous.cloudKitEnabled != sanitized.cloudKitEnabled
+
+        if !transportsChanged {
+            if cleanupPolicyChanged {
+                if let activeCloudKit = cloudKitTransport {
+                    let policy = sanitized.iCloudCleanupPolicy
+                    Task {
+                        await activeCloudKit.updateCleanupPolicy(policy, triggerImmediateCleanup: false)
+                        await refreshRuntimeStatus()
+                    }
+                } else {
+                    iCloudDiagnostics = ICloudDiagnostics(
+                        accountStatus: "已关闭",
+                        cleanupPolicy: sanitized.iCloudCleanupPolicy,
+                        lastCleanupResult: sanitized.iCloudCleanupPolicy.isEnabled ? "等待开启 iCloud" : "已关闭"
+                    )
+                }
+            }
+            showToast("设置已保存", systemImage: "checkmark", tone: .success)
+            return
+        }
 
         let invalidRelay = sanitized.relayEnabled && sanitized.normalizedRelayURL == nil
         let message = invalidRelay
@@ -530,6 +928,76 @@ final class IOSClipViewModel {
             systemImage: invalidRelay ? "exclamationmark.triangle" : "checkmark",
             tone: invalidRelay ? .warning : .success
         )
+    }
+
+    func reconcileICloudSettingsFromCloud() {
+        if let syncedPolicy = ICloudCleanupPolicy.reconcileWithICloudKVS() {
+            applyRemoteICloudCleanupPolicy(syncedPolicy)
+        }
+        if let syncedRelayURL = ICloudRelayURLSync.reconcileWithICloudKVS() {
+            applyRemoteRelayURL(syncedRelayURL)
+        }
+    }
+
+    private func applyRemoteRelayURL(_ remoteURL: String) {
+        let trimmed = remoteURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, syncPreferences.relayURL != trimmed else { return }
+        syncPreferences.relayURL = trimmed
+        if syncPreferences.relayEnabled {
+            restartCoordinator(
+                with: syncPreferences,
+                toast: "已从 iCloud 同步云中继地址",
+                systemImage: "icloud",
+                tone: .info
+            )
+        }
+    }
+
+    private func applyRemoteICloudCleanupPolicy(_ policy: ICloudCleanupPolicy) {
+        guard syncPreferences.iCloudCleanupPolicy != policy else { return }
+        syncPreferences.iCloudCleanupPolicy = policy
+        if let activeCloudKit = cloudKitTransport {
+            Task {
+                if await activeCloudKit.currentCleanupPolicy() != policy {
+                    await activeCloudKit.updateCleanupPolicy(policy, triggerImmediateCleanup: false)
+                }
+                await refreshRuntimeStatus()
+            }
+        } else {
+            iCloudDiagnostics = ICloudDiagnostics(
+                accountStatus: "已关闭",
+                cleanupPolicy: policy,
+                lastCleanupResult: policy.isEnabled ? "等待开启 iCloud" : "已关闭"
+            )
+        }
+    }
+
+    func runICloudCleanupNow(policy: ICloudCleanupPolicy) async -> ICloudCleanupReport? {
+        guard policy.isEnabled else { return nil }
+        let changed = syncPreferences.iCloudCleanupPolicy != policy
+        var updatedPrefs = syncPreferences
+        updatedPrefs.iCloudCleanupPolicy = policy
+        updatedPrefs.save()
+        syncPreferences = updatedPrefs
+        if changed {
+            let targets = [UserDefaults.standard, UserDefaults(suiteName: AppGroupConfig.appGroupID)].compactMap { $0 }
+            policy.saveAndSyncToICloud(targets: targets)
+        }
+
+        if let activeCloudKit = cloudKitTransport {
+            await activeCloudKit.updateCleanupPolicy(policy, triggerImmediateCleanup: false)
+            let report = await activeCloudKit.runCleanupNow()
+            await refreshRuntimeStatus()
+            return report
+        }
+
+        let temporary = CloudKitTransport(cleanupPolicy: policy)
+        try? await temporary.start()
+        let report = await temporary.runCleanupNow()
+        let diagnostics = await temporary.diagnostics()
+        await temporary.stop()
+        iCloudDiagnostics = diagnostics
+        return report
     }
 
     func copySyncKeyToPasteboard() {
@@ -562,7 +1030,7 @@ final class IOSClipViewModel {
         do {
             try crypto.importMasterKeyBase64(payload)
             roomFingerprint = crypto.roomFingerprint()
-            keyMismatchWarning = false
+            setKeyMismatchWarning(false)
             successFeedbackCount += 1
             restartCoordinator(
                 with: syncPreferences,
@@ -596,7 +1064,7 @@ final class IOSClipViewModel {
                     try activeCrypto.applyPassphrase(trimmed)
                 }.value
                 roomFingerprint = crypto.roomFingerprint()
-                keyMismatchWarning = false
+                setKeyMismatchWarning(false)
                 successFeedbackCount += 1
                 restartCoordinator(
                     with: syncPreferences,
@@ -623,14 +1091,32 @@ final class IOSClipViewModel {
         let requestedQuery = query ?? searchText
         guard !Task.isCancelled, requestedQuery == searchText else { return }
         let refreshedItems = (try? await coordinator.recentItems(
-            limit: 120,
+            limit: 500,
             query: requestedQuery.isEmpty ? nil : requestedQuery,
             pinnedOnly: false
         )) ?? []
         guard !Task.isCancelled else { return }
         if requestedQuery == searchText {
             let now = Date()
-            items = refreshedItems.filter { $0.canUseContent(at: now) }
+            var nextItems = refreshedItems.filter { $0.canUseContent(at: now) }
+            // Keep any tile currently playing its copy-veil anchored until commitDeferredPromotion glides it to #1.
+            if !deferredPromotionTasks.isEmpty {
+                let currentByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+                for idx in nextItems.indices {
+                    let id = nextItems[idx].id
+                    if deferredPromotionTasks[id] != nil, let existing = currentByID[id] {
+                        nextItems[idx].createdAt = existing.createdAt
+                        nextItems[idx].updatedAt = existing.updatedAt
+                    }
+                }
+            }
+            if items != nextItems {
+                let transitionAnim = query != nil ? ClipMotion.fluid : ClipMotion.reorder
+                animate(transitionAnim) {
+                    items = nextItems
+                }
+            }
+            prefetchVisibleMediaThumbnails()
         }
         if query == nil {
             WidgetCenter.shared.reloadAllTimelines()
@@ -645,6 +1131,12 @@ final class IOSClipViewModel {
         await reconnectTransports()
         if let pendingLocal {
             await publishPendingLocalPasteboard(pendingLocal)
+        }
+        if syncPreferences.lanEnabled {
+            _ = await coordinator.pullFromLANPeers(
+                discoveryWait: .milliseconds(500),
+                responseTimeout: .milliseconds(700)
+            )
         }
         if syncPreferences.relayEnabled,
            let relayURL = syncPreferences.normalizedRelayURL,
@@ -671,23 +1163,49 @@ final class IOSClipViewModel {
     }
 
     func refreshRuntimeStatus() async {
-        runtimeStatus = await coordinator.runtimeStatus()
-        roomFingerprint = crypto.roomFingerprint()
+        let nextStatus = await coordinator.runtimeStatus()
+        if runtimeStatus != nextStatus {
+            animate(ClipMotion.gentle) {
+                runtimeStatus = nextStatus
+            }
+        }
+        let nextFingerprint = crypto.roomFingerprint()
+        if roomFingerprint != nextFingerprint {
+            animate(ClipMotion.gentle) {
+                roomFingerprint = nextFingerprint
+            }
+        }
+        let nextDiagnostics: ICloudDiagnostics
         if let activeCloudKit = cloudKitTransport {
-            iCloudDiagnostics = await activeCloudKit.diagnostics()
+            nextDiagnostics = await activeCloudKit.diagnostics()
         } else {
-            iCloudDiagnostics = ICloudDiagnostics(accountStatus: "已关闭")
+            nextDiagnostics = ICloudDiagnostics(
+                accountStatus: "已关闭",
+                cleanupPolicy: syncPreferences.iCloudCleanupPolicy,
+                lastCleanupResult: syncPreferences.iCloudCleanupPolicy.isEnabled ? "等待开启 iCloud" : "已关闭"
+            )
+        }
+        if iCloudDiagnostics != nextDiagnostics {
+            iCloudDiagnostics = nextDiagnostics
         }
     }
 
     func copyICloudDiagnostics() {
+        let lanIface = runtimeStatus.lanDetails.interfaceNames.isEmpty
+            ? ""
+            : " [\(runtimeStatus.lanDetails.interfaceNames.joined(separator: ", "))]"
+        let lanDesc = runtimeStatus.lanConnected
+            ? "\(runtimeStatus.lanDetails.detailLabel)（\(runtimeStatus.lanDetails.readyPeerCount) 台\(lanIface)）"
+            : (syncPreferences.lanEnabled ? "等待设备" : "已关闭")
         let text = """
         [ClipNest iOS Debug]
         房间指纹: \(roomFingerprint)
         已开启通道: \(syncPreferences.activeChannelsSummary)
-        连接状态: 局域网=\(runtimeStatus.lanConnected) · 云中继=\(runtimeStatus.relayConnected) · iCloud=\(runtimeStatus.cloudKitAvailable)
+        连接状态: 局域网=\(lanDesc) · 云中继=\(runtimeStatus.relayConnected) · iCloud=\(runtimeStatus.cloudKitAvailable)
         iCloud 账户: \(iCloudDiagnostics.accountStatus)
         iCloud 缓存键数: \(iCloudDiagnostics.kvsKeyCount)
+        iCloud 自动清理: \(syncPreferences.iCloudCleanupPolicy.summaryText)
+        iCloud 最近清理: \(iCloudDiagnostics.lastCleanupResult)
         iCloud 最近上传: \(iCloudDiagnostics.lastUploadResult)
         iCloud 最近拉取: \(iCloudDiagnostics.lastPullResult)
         """
@@ -696,6 +1214,70 @@ final class IOSClipViewModel {
         lastLocalUserCopyAt = Date()
         successFeedbackCount += 1
         showToast("已复制调试信息", systemImage: "doc.on.doc", tone: .success)
+    }
+
+    func pushCurrentPasteboard() {
+        guard !isUploadingMedia else { return }
+        Task {
+            setUploadingMedia(true)
+            defer { setUploadingMedia(false) }
+
+            let pasteboard = UIPasteboard.general
+            let currentCount = pasteboard.changeCount
+
+            if pasteboard.hasStrings || pasteboard.hasURLs,
+               let text = pasteboard.string {
+                let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    guard !ClipItem.isExcludedSecretText(trimmed) else {
+                        warningFeedbackCount += 1
+                        showToast("检测到同步密钥，已忽略推送", systemImage: "exclamationmark.triangle", tone: .warning)
+                        return
+                    }
+                    markPasteboardHandled(currentCount)
+                    lastLocalUserCopyAt = Date()
+                    let report = try? await coordinator.captureLocalText(text)
+                    await reload()
+                    await refreshRuntimeStatus()
+                    if let report, let label = formattedChannelNames(for: report) {
+                        successFeedbackCount += 1
+                        showToast("已推送剪贴板（\(label)）", systemImage: "arrow.up", tone: .success)
+                    } else if report?.cloudError != nil {
+                        warningFeedbackCount += 1
+                        showToast("已保存到本地（云端暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
+                    } else {
+                        selectionFeedbackCount += 1
+                        showToast("已保存到本地", systemImage: "checkmark", tone: .info)
+                    }
+                    return
+                }
+            }
+
+            if pasteboard.hasImages, let image = pasteboard.image {
+                let maxBytes = (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
+                    ? 260 * 1024
+                    : Self.maxImageBytes
+                if let data = Self.compressedJPEGData(from: image, maxBytes: maxBytes) {
+                    markPasteboardHandled(currentCount)
+                    lastLocalUserCopyAt = Date()
+                    showToast("正在加密推送图片…", systemImage: "lock", tone: .info)
+                    let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
+                    let report = try? await coordinator.captureLocalImage(data, thumbnailData: thumb, fileName: "clipboard.jpg")
+                    await reload()
+                    await refreshRuntimeStatus()
+                    if let report, let label = formattedChannelNames(for: report) {
+                        successFeedbackCount += 1
+                        showToast("图片已推送（\(label)）", systemImage: "arrow.up", tone: .success)
+                    } else {
+                        showToast("图片已保存到本地", systemImage: "tray.and.arrow.down", tone: .info)
+                    }
+                    return
+                }
+            }
+
+            warningFeedbackCount += 1
+            showToast("当前系统剪贴板为空或未允许粘贴", systemImage: "exclamationmark.triangle", tone: .warning)
+        }
     }
 
     func savePastedStrings(_ strings: [String]) {
@@ -727,11 +1309,17 @@ final class IOSClipViewModel {
         if item.kind == .video {
             openMediaPreview(item)
         } else {
-            copy(item)
+            copy(item, showBannerToast: false)
         }
     }
 
-    func copy(_ item: ClipItem, cleanURL: Bool = false, localOnly: Bool = false, silent: Bool = false) {
+    func copy(
+        _ item: ClipItem,
+        cleanURL: Bool = false,
+        localOnly: Bool = false,
+        silent: Bool = false,
+        showBannerToast: Bool = true
+    ) {
         guard item.canUseContent() else { return }
         if item.kind == .image {
             Task {
@@ -743,8 +1331,18 @@ final class IOSClipViewModel {
                     markPasteboardHandled()
                     if !silent {
                         lastLocalUserCopyAt = Date()
+                        markRecentlyCopied(
+                            item.id,
+                            title: "已复制图片",
+                            subtitle: item.formattedMediaSize ?? "已写入系统剪贴板"
+                        )
                         successFeedbackCount += 1
-                        showToast("已复制图片", systemImage: "doc.on.doc", tone: .success)
+                        if showBannerToast {
+                            showToast("已复制图片", systemImage: "doc.on.doc", tone: .success)
+                        }
+                        if !localOnly {
+                            schedulePromoteAndPushAfterAnimation(item, imageData: data)
+                        }
                     }
                 } else if !silent {
                     showToast("图片正在加载中…", systemImage: "arrow.down", tone: .info)
@@ -769,14 +1367,154 @@ final class IOSClipViewModel {
         markPasteboardHandled()
         if !silent {
             lastLocalUserCopyAt = Date()
+            let cardTitle = cleanURL ? "已复制净化链接" : "已复制"
+            let cardSubtitle: String?
+            if cleanURL {
+                cardSubtitle = "已移除追踪参数"
+            } else if item.kind == .url {
+                cardSubtitle = ClipFormatting.extractedHost(from: text)
+            } else if item.kind == .color {
+                cardSubtitle = text.uppercased()
+            } else {
+                cardSubtitle = "已写入系统剪贴板"
+            }
+            markRecentlyCopied(item.id, title: cardTitle, subtitle: cardSubtitle)
             successFeedbackCount += 1
-            showToast(cleanURL ? "已复制净化链接" : "已复制到剪贴板", systemImage: "doc.on.doc", tone: .success)
+            if showBannerToast {
+                showToast(cleanURL ? "已复制净化链接" : "已复制到剪贴板", systemImage: "doc.on.doc", tone: .success)
+            }
+            if !localOnly {
+                let updatedText = cleanURL ? text : item.text
+                schedulePromoteAndPushAfterAnimation(item, overrideText: updatedText)
+            }
+        }
+    }
+
+    /// Automatically pushes the copied item to all connected devices right away,
+    /// and smoothly slides the tile to position #1 only AFTER the full-card
+    /// bottom-up -> top-down copy animation has completely finished.
+    private func schedulePromoteAndPushAfterAnimation(
+        _ item: ClipItem,
+        overrideText: String? = nil,
+        imageData: Data? = nil
+    ) {
+        let now = Date()
+        let nextUpdatedAt = max(now, item.updatedAt.addingTimeInterval(1.1))
+        let nextCreatedAt = max(now, (items.map(\.createdAt).max() ?? now).addingTimeInterval(0.05))
+
+        var promoted = item
+        if let overrideText {
+            promoted.text = overrideText
+            promoted.contentHash = ClipItem.computeHash(kind: promoted.kind, text: overrideText, payloadData: promoted.payloadData)
+        }
+        promoted.createdAt = nextCreatedAt
+        promoted.updatedAt = nextUpdatedAt
+        promoted.originDeviceID = deviceID
+        promoted.originDeviceName = deviceName
+
+        // 1. Immediately push/sync to other devices in the background (no UI jump yet).
+        Task {
+            if promoted.kind == .image, promoted.remoteBlobID == nil, let imageData {
+                if imageData.count <= SyncCoordinator.inlineRelayThresholdBytes {
+                    var wirePromoted = promoted
+                    wirePromoted.payloadData = imageData
+                    _ = try? await coordinator.captureLocalItem(wirePromoted)
+                } else {
+                    let thumb = promoted.thumbnailData ?? UIImage(data: imageData).flatMap { Self.thumbnailJPEGData(from: $0, maxDimension: 240) }
+                    _ = try? await coordinator.captureLocalImage(
+                        imageData,
+                        thumbnailData: thumb,
+                        fileName: promoted.mediaFileName ?? "clipboard.jpg",
+                        mimeType: promoted.mediaMimeType ?? "image/jpeg"
+                    )
+                    try? await store.delete(id: promoted.id)
+                }
+            } else {
+                _ = try? await coordinator.captureLocalItem(promoted)
+            }
+            WidgetCenter.shared.reloadAllTimelines()
+            await refreshRuntimeStatus()
+        }
+
+        // 2. If another card was mid-veil when the user rapidly tapped this card,
+        //    promote that previous card smoothly as soon as its veil finishes draining (~320ms),
+        //    while this card waits for its full rise + hold + drain (~1240ms) before gliding to #1.
+        for (otherID, existingTask) in deferredPromotionTasks where otherID != promoted.id {
+            existingTask.cancel()
+            if let otherPromoted = pendingPromotedItems[otherID] {
+                deferredPromotionTasks[otherID] = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(320))
+                    guard !Task.isCancelled, let self else { return }
+                    self.commitDeferredPromotion(otherPromoted)
+                }
+            }
+        }
+
+        deferredPromotionTasks[promoted.id]?.cancel()
+        pendingPromotedItems[promoted.id] = promoted
+        deferredPromotionTasks[promoted.id] = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1240))
+            guard !Task.isCancelled, let self else { return }
+            self.commitDeferredPromotion(promoted)
+        }
+    }
+
+    private func commitDeferredPromotion(_ promoted: ClipItem) {
+        deferredPromotionTasks.removeValue(forKey: promoted.id)
+        pendingPromotedItems.removeValue(forKey: promoted.id)
+        if let idx = items.firstIndex(where: { $0.id == promoted.id }) {
+            var next = items
+            var merged = promoted
+            // Preserve any pin change that occurred while the copy veil was animating.
+            merged.isPinned = next[idx].isPinned
+            next[idx] = merged
+            animate(ClipMotion.reorder) {
+                items = next
+            }
+        } else {
+            Task { await reload() }
+        }
+    }
+
+    func copyText(_ text: String, toastMessage: String = "已复制到剪贴板") {
+        guard !text.isEmpty, !ClipItem.isExcludedSecretText(text) else { return }
+        UIPasteboard.general.string = text
+        markPasteboardHandled()
+        lastLocalUserCopyAt = Date()
+        successFeedbackCount += 1
+        showToast(toastMessage, systemImage: "doc.on.doc", tone: .success)
+    }
+
+    private func markRecentlyCopied(_ itemID: UUID, title: String, subtitle: String?) {
+        copiedResetTask?.cancel()
+        let nextFeedback = ClipCopyFeedback(itemID: itemID, title: title, subtitle: subtitle)
+        animate(ClipMotion.fluid) {
+            copyFeedback = nextFeedback
+        }
+        copiedResetTask = Task { [weak self] in
+            // 0.28s bottom-up rise + ~0.68s crisp hold before 0.28s top-down drain begins
+            try? await Task.sleep(for: .milliseconds(960))
+            guard !Task.isCancelled, let self else { return }
+            if self.copyFeedback?.itemID == itemID {
+                self.animate(ClipMotion.fluid) {
+                    self.copyFeedback = nil
+                }
+            }
         }
     }
 
     func togglePin(_ item: ClipItem) {
         guard item.canUseContent() else { return }
         selectionFeedbackCount += 1
+        // Optimistic instant animated mutation so pin badge and Pinned tab respond at 0ms latency.
+        if let idx = items.firstIndex(where: { $0.id == item.id }) {
+            var next = items
+            next[idx].isPinned.toggle()
+            next[idx].updatedAt = Date()
+            animate(ClipMotion.fluid) {
+                items = next
+            }
+        }
         Task {
             _ = try? await store.togglePin(id: item.id)
             await reload()
@@ -786,9 +1524,33 @@ final class IOSClipViewModel {
     func delete(_ item: ClipItem) {
         guard item.canUseContent() else { return }
         selectionFeedbackCount += 1
+
+        // Cancel any in-flight feedback/promotion for the deleted item and animate it out immediately.
+        deferredPromotionTasks.removeValue(forKey: item.id)?.cancel()
+        pendingPromotedItems.removeValue(forKey: item.id)
+        if copyFeedback?.itemID == item.id {
+            copiedResetTask?.cancel()
+            animate(ClipMotion.gentle) {
+                copyFeedback = nil
+            }
+        }
+        if previewTarget?.item.id == item.id {
+            animate(ClipMotion.gentle) {
+                previewTarget = nil
+            }
+        }
+        thumbnailSlots.removeValue(forKey: item.id)
+        thumbnailSlotKeys.removeValue(forKey: item.id)
+
+        if items.contains(where: { $0.id == item.id }) {
+            let next = items.filter { $0.id != item.id }
+            animate(ClipMotion.reorder) {
+                items = next
+            }
+        }
+
         Task {
             await coordinator.cancelMediaDownload(for: item.id)
-            guard item.canUseContent() else { return }
             if let localName = item.localMediaFileName {
                 mediaStore.delete(fileName: localName)
             }
@@ -871,6 +1633,18 @@ final class IOSClipViewModel {
         await activeCoordinator.setOnDiagnosticEvent { [weak self] event in
             await self?.handleDiagnosticEvent(event)
         }
+        if let activeCloudKit {
+            await activeCloudKit.setOnCleanupPolicySynced { [weak self] policy in
+                await MainActor.run {
+                    self?.applyRemoteICloudCleanupPolicy(policy)
+                }
+            }
+            await activeCloudKit.setOnRelayURLSynced { [weak self] url in
+                await MainActor.run {
+                    self?.applyRemoteRelayURL(url)
+                }
+            }
+        }
         await activeCoordinator.start()
         if let activeCloudKit {
             Task {
@@ -882,7 +1656,7 @@ final class IOSClipViewModel {
     private func handleDiagnosticEvent(_ event: SyncDiagnosticEvent) async {
         switch event {
         case .decryptionFailed:
-            keyMismatchWarning = true
+            setKeyMismatchWarning(true)
             warningFeedbackCount += 1
             showToast("设备密钥不一致，请在设置中统一口令", systemImage: "exclamationmark.triangle", tone: .warning)
         case .mediaReady(let itemID, let localFileName):
@@ -910,7 +1684,7 @@ final class IOSClipViewModel {
 
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
         guard item.canUseContent() else { return }
-        keyMismatchWarning = false
+        setKeyMismatchWarning(false)
         let ch = channelDisplayName(channel)
         let canAutoWrite = shouldAutoWriteRemoteItemToPasteboard(item)
 
@@ -952,15 +1726,27 @@ final class IOSClipViewModel {
         await refreshRuntimeStatus()
     }
 
+    private func clearToast() {
+        toastTask?.cancel()
+        guard toast != nil else { return }
+        animate(ClipMotion.fluid) {
+            toast = nil
+        }
+    }
+
     private func showToast(_ message: String, systemImage: String, tone: ToastBanner.Tone) {
         toastTask?.cancel()
         let next = ToastBanner(message: message, systemImage: systemImage, tone: tone)
-        toast = next
-        toastTask = Task {
+        animate(ClipMotion.fluid) {
+            toast = next
+        }
+        toastTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(2.4))
-            guard !Task.isCancelled else { return }
-            if toast?.id == next.id {
-                toast = nil
+            guard !Task.isCancelled, let self else { return }
+            if self.toast?.id == next.id {
+                self.animate(ClipMotion.fluid) {
+                    self.toast = nil
+                }
             }
         }
     }
@@ -1027,7 +1813,11 @@ final class IOSClipViewModel {
         let credentials = try? crypto.transportCredentials()
 
         let lan: LANTransport? = if preferences.lanEnabled, let credentials {
-            LANTransport(deviceID: deviceID, credentials: credentials.lan)
+            LANTransport(
+                deviceID: deviceID,
+                credentials: credentials.lan,
+                preferPeerToPeer: preferences.lanPreferPeerToPeer
+            )
         } else {
             nil
         }
@@ -1048,7 +1838,7 @@ final class IOSClipViewModel {
         }
 
         let cloudKit: CloudKitTransport? = preferences.cloudKitEnabled && credentials != nil
-            ? CloudKitTransport()
+            ? CloudKitTransport(cleanupPolicy: preferences.iCloudCleanupPolicy)
             : nil
 
         let coordinator = SyncCoordinator(

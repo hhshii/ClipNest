@@ -25,4 +25,18 @@ public struct SyncEnvelope: Codable, Hashable, Sendable {
         self.sentAt = sentAt
         self.ciphertext = ciphertext
     }
+
+    /// Lightweight LAN control envelope requesting peers on the same TLS-authenticated room
+    /// to reply with their most recent clipboard items. Real AES-GCM payloads are always >= 28 bytes.
+    public var isLANPullRequest: Bool {
+        ciphertext.isEmpty
+    }
+
+    public static func lanPullRequest(roomID: String, senderDeviceID: String) -> SyncEnvelope {
+        SyncEnvelope(
+            roomID: roomID,
+            senderDeviceID: senderDeviceID,
+            ciphertext: Data()
+        )
+    }
 }

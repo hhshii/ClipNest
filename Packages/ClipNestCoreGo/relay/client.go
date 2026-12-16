@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
 )
 
 // HTTPError is returned when the Relay returns a non-2xx HTTP status code.

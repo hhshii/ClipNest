@@ -101,15 +101,31 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
             hasher.update(data: payloadData)
         }
         let digest = hasher.finalize()
-        return digest.map { String(format: "%02x", $0) }.joined()
+        return Self.hexString(from: digest)
+    }
+
+    static func hexString<S: Sequence>(from bytes: S) -> String where S.Element == UInt8 {
+        let hexDigits: [UInt8] = [
+            0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+            0x38, 0x39, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66,
+        ]
+        var out: [UInt8] = []
+        out.reserveCapacity(64)
+        for byte in bytes {
+            out.append(hexDigits[Int(byte >> 4)])
+            out.append(hexDigits[Int(byte & 0x0F)])
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     public var formattedMediaSize: String? {
         guard let bytes = mediaByteSize ?? payloadData?.count, bytes > 0 else { return nil }
-        let formatter = ByteCountFormatter()
-        formatter.allowedUnits = [.useKB, .useMB]
-        formatter.countStyle = .file
-        return formatter.string(fromByteCount: Int64(bytes))
+        if bytes < 1_000_000 {
+            let kb = max(1, (bytes + 500) / 1_000)
+            return "\(kb) KB"
+        }
+        let mb = Double(bytes) / 1_000_000.0
+        return String(format: "%.1f MB", mb)
     }
 
     public var displayPreview: String {

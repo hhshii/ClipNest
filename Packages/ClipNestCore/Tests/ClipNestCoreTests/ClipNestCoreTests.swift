@@ -407,7 +407,7 @@ struct ClipNestCoreTests {
 
     @Test("RelayTransport attaches X-ClipNest-Room-Auth header to WebSocket requests")
     func relayWebSocketRequestHeader() throws {
-        let baseURL = URL(string: "https://clipnest-relay.fawen.workers.dev")!
+        let baseURL = URL(string: "https://relay.example.test")!
         let wsURL = try RelayTransport.makeWebSocketURL(baseURL: baseURL, roomID: "0123456789abcdef", deviceID: "mac-1")
         let req = RelayTransport.makeWebSocketRequest(wsURL: wsURL, roomAuthToken: "deadbeef0123456789abcdef01234567")
         #expect(req.value(forHTTPHeaderField: "X-ClipNest-Room-Auth") == "deadbeef0123456789abcdef01234567")

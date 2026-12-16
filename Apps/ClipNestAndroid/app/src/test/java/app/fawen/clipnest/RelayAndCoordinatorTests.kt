@@ -45,8 +45,8 @@ class RelayAndCoordinatorTests {
 
     @Test
     fun relayEndpointValidationMatchesSwift() {
-        assertTrue(RelayEndpoint.isValid("wss://clipnest-relay.fawen.workers.dev"))
-        assertTrue(RelayEndpoint.isValid("https://clipnest-relay.fawen.workers.dev"))
+        assertTrue(RelayEndpoint.isValid("wss://relay.example.test"))
+        assertTrue(RelayEndpoint.isValid("https://relay.example.test"))
         assertTrue(RelayEndpoint.isValid("ws://localhost:8787"))
         assertTrue(RelayEndpoint.isValid("http://127.0.0.1:8787"))
         assertTrue(RelayEndpoint.isValid("ws://[::1]:8787"))
@@ -59,13 +59,13 @@ class RelayAndCoordinatorTests {
 
         assertTrue(
             RelayEndpoint.allowsRedirect(
-                "https://clipnest-relay.fawen.workers.dev/recent",
-                "https://clipnest-relay.fawen.workers.dev/v2/recent"
+                "https://relay.example.test/recent",
+                "https://relay.example.test/v2/recent"
             )
         )
         assertFalse(
             RelayEndpoint.allowsRedirect(
-                "https://clipnest-relay.fawen.workers.dev/recent",
+                "https://relay.example.test/recent",
                 "https://evil.example.com/recent"
             )
         )

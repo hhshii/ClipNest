@@ -16,8 +16,11 @@ build/
 *.perspectivev3
 !default.perspectivev3
 
-# Local signing overrides
+# Local signing & environment overrides
 *.local.xcconfig
+Config/Local.xcconfig
+.env.local
+Relay/.env.local
 
 # Node / Cloudflare Relay
 Relay/node_modules/

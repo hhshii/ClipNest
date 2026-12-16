@@ -1,5 +1,5 @@
 import { E2EECrypto } from '../core/E2EECrypto';
-import { DEFAULT_RELAY_URL, validateRelayBaseURL } from '../core/RelayEndpoint';
+import { DEFAULT_RELAY_URL, RELAY_URL_PLACEHOLDER, validateRelayBaseURL } from '../core/RelayEndpoint';
 import { ChannelState } from '../core/SyncCoordinator';
 import { HarmonySyncPreferences } from '../core/SyncSettings';
 import { ChannelPill } from './ChannelPill';
@@ -8,7 +8,7 @@ import { ChannelPill } from './ChannelPill';
  * HarmonyOS NEXT Sync Settings sheet (`bindSheet`):
  * - Independent instant LAN / Relay toggles (noting iCloud is Apple-only)
  * - Auto-write remote clips to system pasteboard toggle
- * - Relay URL input + live validation + reset default (`wss://clipnest-relay.fawen.workers.dev`)
+ * - Relay URL input + live validation + optional reset default
  * - Room Fingerprint tap-to-copy
  * - Passphrase input (min 8 chars)
  * - Copy sync key (`clipnest-key:...`) + HarmonyOS `PasteButton` import sync key
@@ -228,7 +228,7 @@ export struct SettingsSheet {
               .width('100%')
 
             TextInput({
-              placeholder: DEFAULT_RELAY_URL,
+              placeholder: RELAY_URL_PLACEHOLDER,
               text: this.relayUrlDraft,
             })
               .type(InputType.Normal)
@@ -259,17 +259,19 @@ export struct SettingsSheet {
                   this.inlineFeedback = '已保存并应用新的中继地址';
                 })
 
-              Button('恢复默认')
-                .type(ButtonType.Capsule)
-                .height(34)
-                .fontSize(13)
-                .fontColor('#475569')
-                .backgroundColor('#F1F5F9')
-                .onClick(() => {
-                  this.relayUrlDraft = DEFAULT_RELAY_URL;
-                  this.onResetRelayUrl();
-                  this.inlineFeedback = '已恢复默认官方中继地址';
-                })
+              if (DEFAULT_RELAY_URL.length > 0) {
+                Button('恢复默认')
+                  .type(ButtonType.Capsule)
+                  .height(34)
+                  .fontSize(13)
+                  .fontColor('#475569')
+                  .backgroundColor('#F1F5F9')
+                  .onClick(() => {
+                    this.relayUrlDraft = DEFAULT_RELAY_URL;
+                    this.onResetRelayUrl();
+                    this.inlineFeedback = '已恢复默认中继地址';
+                  })
+              }
             }
             .width('100%')
           }

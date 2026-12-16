@@ -15,6 +15,7 @@ struct SyncSettingsTests {
         #expect(loaded.isLANEnabled == true)
         #expect(loaded.isRelayEnabled == false)
         #expect(loaded.isCloudKitEnabled == true)
+        #expect(loaded.iCloudCleanupPolicy == .disabled)
         #expect(loaded.relayBaseURLString == nil)
         #expect(loaded.relayBaseURL == nil)
         #expect(loaded.autoCleanTrackingURLs == true)
@@ -31,6 +32,7 @@ struct SyncSettingsTests {
             isLANEnabled: false,
             isRelayEnabled: true,
             isCloudKitEnabled: false,
+            iCloudCleanupPolicy: ICloudCleanupPolicy(mode: .byDays, maxCount: 50, maxDays: 14),
             relayBaseURLString: "  wss://clipnest-relay.example.workers.dev  ",
             autoCleanTrackingURLs: false,
             maxHistoryCount: 250
@@ -40,6 +42,7 @@ struct SyncSettingsTests {
         let loaded = SyncSettings.load(from: defaults)
 
         #expect(loaded == custom)
+        #expect(loaded.iCloudCleanupPolicy == ICloudCleanupPolicy(mode: .byDays, maxCount: 50, maxDays: 14))
         #expect(loaded.relayBaseURLString == "wss://clipnest-relay.example.workers.dev")
         #expect(loaded.relayBaseURL == URL(string: "wss://clipnest-relay.example.workers.dev"))
         #expect(loaded.isChannelEnabled(.lan) == false)
@@ -71,6 +74,7 @@ struct SyncSettingsTests {
         #expect(partial.isRelayEnabled == true)
         #expect(partial.isLANEnabled == true)
         #expect(partial.isCloudKitEnabled == true)
+        #expect(partial.iCloudCleanupPolicy == .disabled)
         #expect(partial.maxHistoryCount == SyncSettings.defaultMaxHistoryCount)
     }
 }

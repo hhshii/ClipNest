@@ -139,7 +139,7 @@ fun SettingsSheet(
                     modifier = Modifier.fillMaxWidth(),
                     singleLine = true,
                     label = { Text("Relay URL") },
-                    placeholder = { Text(SyncSettings.DEFAULT_RELAY_URL) },
+                    placeholder = { Text(SyncSettings.RELAY_URL_PLACEHOLDER) },
                     isError = relayUrlInput.isNotBlank() && !isRelayUrlValid,
                     supportingText = {
                         Text(

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hhshii/clip-nest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
 )
 
 func TestFileClipStoreDedupPinExpirySecretExclusionAndConcurrency(t *testing.T) {
@@ -142,7 +142,7 @@ func TestMediaFileStorePersistenceAndPathTraversalGuard(t *testing.T) {
 func TestPreferencesStoreRoundTrip(t *testing.T) {
 	ps := NewPreferencesStore(filepath.Join(t.TempDir(), "prefs.json"))
 	def, err := ps.Load()
-	if err != nil || !def.IsLANEnabled || !def.IsRelayEnabled {
+	if err != nil || !def.IsLANEnabled || def.IsRelayEnabled != (model.DefaultRelayURLFromEnv() != "") {
 		t.Fatalf("unexpected default prefs: %+v err=%v", def, err)
 	}
 	def.IsLANEnabled = false
