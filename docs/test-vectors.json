@@ -1,0 +1,69 @@
+{
+  "description": "ClipNest cross-platform E2EE & wire protocol test vectors verified against Swift ClipNestCore",
+  "kdf": {
+    "blobKeyHex": "fc2a284f5e310c9c450d06738293633df44d88f9b1554189687db035737cd2cc",
+    "encKeyHex": "fbda47d6950a5135060a21ddb5a22adfaabf92c20c6501abc92e5bec7771207a",
+    "lanPSKHex": "9425d253b44a575aef2b0fe3f2c835ee716899c9bab052c51616b0ad57c2fde7",
+    "lanRoomTag": "2681ba461ae0",
+    "masterKeyBase64": "1LHbT6ol8745eaA9iI+7Qg0Lzl72iOe0cOg/QBu4TEA=",
+    "masterKeyHex": "d4b1db4faa25f3be3979a03d888fbb420d0bce5ef688e7b470e83f401bb84c40",
+    "passphrase": "clipnest-test-passphrase-2026",
+    "pbkdf2Iterations": 600000,
+    "pbkdf2Salt": "clipnest.passphrase.pbkdf2.salt.v2",
+    "roomAuthToken": "acaa56c603c20619b06037676ae9cebe91eaccd562d3ec3596cf885f91e218c5",
+    "roomFingerprint": "914CE359",
+    "roomID": "914ce3599ea78fc6841b6a413e07241fc79de080fadd4b3c"
+  },
+  "mediaBlob": {
+    "aadUTF8": "clipnest.blob:914ce3599ea78fc6841b6a413e07241fc79de080fadd4b3c:99998888-7777-4666-8555-444433332222",
+    "blobID": "99998888-7777-4666-8555-444433332222",
+    "ciphertextBase64": "EBESExQVFhcYGRobp8KD9BRO24ODXaQdxuifUiD6JJcxN81thqCXIcwwICiZDOGaexc358r5b1bRuKs0",
+    "contentHash": "4a127be6ea1161ac3db05323387d1c6bcf434de61fb75ee2eb4c924df5a0cfff",
+    "itemID": "99998888-7777-4666-8555-444433332222",
+    "kind": "image",
+    "mediaFileName": "sample.png",
+    "mediaMimeType": "image/png",
+    "nonceHex": "101112131415161718191a1b",
+    "plaintextBase64": "iVBORw0KGgoAAQIDBAUGBxAgMEBQYHCA3q2+78r+ur4="
+  },
+  "secretExclusion": {
+    "allowed": [
+      "Hello clipnest-key: inside text",
+      "clipnest-key",
+      "normal clipboard text"
+    ],
+    "excluded": [
+      "clipnest-key:abc123",
+      "  CLIPNEST-KEY:XYZ==\n",
+      "\tClIpNeSt-KeY:test"
+    ]
+  },
+  "textClipItem": {
+    "canonicalJSON": "{\"contentHash\":\"24b617fa42b6a6023bec7c8850a7e084695bd8886c3cf310e4e32f8f9e1bab04\",\"createdAt\":\"2026-04-01T12:34:56Z\",\"id\":\"A1B2C3D4-E5F6-4789-ABCD-EF0123456789\",\"isPinned\":true,\"kind\":\"text\",\"originDeviceID\":\"device-mac-test-01\",\"originDeviceName\":\"MacBook Pro\",\"tags\":[\"greeting\",\"test\"],\"text\":\"Hello ClipNest 剪存 2026!\",\"updatedAt\":\"2026-04-01T12:35:00Z\"}",
+    "contentHash": "24b617fa42b6a6023bec7c8850a7e084695bd8886c3cf310e4e32f8f9e1bab04",
+    "createdAt": "2026-04-01T12:34:56Z",
+    "envelope": {
+      "canonicalJSON": "{\"ciphertext\":\"AAECAwQFBgcICQoLescOTprfOkTDqP9dIhauyWHkSPVx2TclKZCA1VSFEtIhSBymte92cSigaYVLV12XPuHGFotCNviIgysAC36A6d4vy2hSx7jgZljJXdc0ZSdXuSUpov2MZuLdQPDw7FGI0iUWVy4eL2XkGF2kE5F9VBGVHgyZIAKFbr9gkeJWujjnAi7cLJwbq2qPZc3JTg46MVymox4nXYtElfcdbQVMJF6TkJ8s65OSutBP7x7AOpk8Ltfad8DwSmUKg4L/YVeY8MQoZZv2Q+8yF6VinXW5ucRC2tZoEOJZpomSReb052uA4cjLeuoiOrBeq425huHy4pG9UIzWtnB8J9c2weJr4QVb5vEhYiuNYvzIEWdo7/ZzUDHZ3/GhsGviki45TEH42xz/cvsIFaeMMEjRFLoUexZfgt74lmc8MmvsPV7CD+fXKlHl9nB91HmF2LQ2TQQKt6JKt3R4k0AaNRVeqKWsFufRJsUJUW7NKGTwnptUCF33mgLvqsWa7DA=\",\"messageID\":\"11112222-3333-4444-5555-666677778888\",\"roomID\":\"914ce3599ea78fc6841b6a413e07241fc79de080fadd4b3c\",\"senderDeviceID\":\"device-mac-test-01\",\"sentAt\":\"2026-04-01T12:35:01Z\",\"version\":1}",
+      "ciphertextBase64": "AAECAwQFBgcICQoLescOTprfOkTDqP9dIhauyWHkSPVx2TclKZCA1VSFEtIhSBymte92cSigaYVLV12XPuHGFotCNviIgysAC36A6d4vy2hSx7jgZljJXdc0ZSdXuSUpov2MZuLdQPDw7FGI0iUWVy4eL2XkGF2kE5F9VBGVHgyZIAKFbr9gkeJWujjnAi7cLJwbq2qPZc3JTg46MVymox4nXYtElfcdbQVMJF6TkJ8s65OSutBP7x7AOpk8Ltfad8DwSmUKg4L/YVeY8MQoZZv2Q+8yF6VinXW5ucRC2tZoEOJZpomSReb052uA4cjLeuoiOrBeq425huHy4pG9UIzWtnB8J9c2weJr4QVb5vEhYiuNYvzIEWdo7/ZzUDHZ3/GhsGviki45TEH42xz/cvsIFaeMMEjRFLoUexZfgt74lmc8MmvsPV7CD+fXKlHl9nB91HmF2LQ2TQQKt6JKt3R4k0AaNRVeqKWsFufRJsUJUW7NKGTwnptUCF33mgLvqsWa7DA=",
+      "lanFrameBase64": "AAAC2nsiY2lwaGVydGV4dCI6IkFBRUNBd1FGQmdjSUNRb0xlc2NPVHByZk9rVERxUDlkSWhhdXlXSGtTUFZ4MlRjbEtaQ0ExVlNGRXRJaFNCeW10ZTkyY1NpZ2FZVkxWMTJYUHVIR0ZvdENOdmlJZ3lzQUMzNkE2ZDR2eTJoU3g3amdabGpKWGRjMFpTZFh1U1Vwb3YyTVp1TGRRUER3N0ZHSTBpVVdWeTRlTDJYa0dGMmtFNUY5VkJHVkhneVpJQUtGYnI5Z2tlSld1ampuQWk3Y0xKd2JxMnFQWmMzSlRnNDZNVnltb3g0blhZdEVsZmNkYlFWTUpGNlRrSjhzNjVPU3V0QlA3eDdBT3BrOEx0ZmFkOER3U21VS2c0TC9ZVmVZOE1Rb1padjJRKzh5RjZWaW5YVzV1Y1JDMnRab0VPSlpwb21TUmViMDUydUE0Y2pMZXVvaU9yQmVxNDI1aHVIeTRwRzlVSXpXdG5COEo5YzJ3ZUpyNFFWYjV2RWhZaXVOWXZ6SUVXZG83L1p6VURIWjMvR2hzR3Zpa2k0NVRFSDQyeHovY3ZzSUZhZU1NRWpSRkxvVWV4WmZndDc0bG1jOE1tdnNQVjdDRCtmWEtsSGw5bkI5MUhtRjJMUTJUUVFLdDZKS3QzUjRrMEFhTlJWZXFLV3NGdWZSSnNVSlVXN05LR1R3bnB0VUNGMzNtZ0x2cXNXYTdEQT0iLCJtZXNzYWdlSUQiOiIxMTExMjIyMi0zMzMzLTQ0NDQtNTU1NS02NjY2Nzc3Nzg4ODgiLCJyb29tSUQiOiI5MTRjZTM1OTllYTc4ZmM2ODQxYjZhNDEzZTA3MjQxZmM3OWRlMDgwZmFkZDRiM2MiLCJzZW5kZXJEZXZpY2VJRCI6ImRldmljZS1tYWMtdGVzdC0wMSIsInNlbnRBdCI6IjIwMjYtMDQtMDFUMTI6MzU6MDFaIiwidmVyc2lvbiI6MX0=",
+      "messageID": "11112222-3333-4444-5555-666677778888",
+      "nonceHex": "000102030405060708090a0b",
+      "roomID": "914ce3599ea78fc6841b6a413e07241fc79de080fadd4b3c",
+      "senderDeviceID": "device-mac-test-01",
+      "sentAt": "2026-04-01T12:35:01Z",
+      "version": 1
+    },
+    "id": "A1B2C3D4-E5F6-4789-ABCD-EF0123456789",
+    "isPinned": true,
+    "kind": "text",
+    "originDeviceID": "device-mac-test-01",
+    "originDeviceName": "MacBook Pro",
+    "tags": [
+      "greeting",
+      "test"
+    ],
+    "text": "Hello ClipNest 剪存 2026!",
+    "updatedAt": "2026-04-01T12:35:00Z"
+  },
+  "version": 1
+}
