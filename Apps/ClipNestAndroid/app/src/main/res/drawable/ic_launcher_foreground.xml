@@ -4,7 +4,39 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M68,28h-6.8c-1.1,-3.5 -4.4,-6 -8.2,-6s-7.1,2.5 -8.2,6H38c-3.3,0 -6,2.7 -6,6v42c0,3.3 2.7,6 6,6h30c3.3,0 6,-2.7 6,-6V34c0,-3.3 -2.7,-6 -6,-6zM53,27c1.7,0 3,1.3 3,3s-1.3,3 -3,3 -3,-1.3 -3,-3 1.3,-3 3,-3zM64,68H42v-5h22v5zM64,57H42v-5h22v5zM64,46H42v-5h22v5z" />
+    <group
+        android:translateX="18"
+        android:translateY="18"
+        android:scaleX="0.140625"
+        android:scaleY="0.140625">
+        <!-- Back woven nest arc -->
+        <path
+            android:pathData="M126,322C160,368 206,388 256,388C306,388 352,368 386,322"
+            android:strokeColor="#7393C5FD"
+            android:strokeWidth="24"
+            android:strokeLineCap="round" />
+        <!-- Origami Swift -->
+        <path
+            android:fillColor="#FFFFFFFF"
+            android:pathData="M98,184L412,104L276,298L222,232L98,184Z" />
+        <path
+            android:fillColor="#FFBAE6FD"
+            android:pathData="M412,104L222,232L236,312L276,298L412,104Z" />
+        <path
+            android:fillColor="#FF3B82F6"
+            android:pathData="M222,232L236,312L294,264L222,232Z" />
+        <!-- Front Nest Cradle -->
+        <path
+            android:pathData="M100,306C134,374 192,408 256,408C320,408 378,374 412,306"
+            android:strokeColor="#FFFFFFFF"
+            android:strokeWidth="34"
+            android:strokeLineCap="round" />
+        <!-- Warm sync spark -->
+        <path
+            android:fillColor="#3DFDE047"
+            android:pathData="M388,206a26,26 0 1,0 0,52a26,26 0 1,0 0,-52z" />
+        <path
+            android:fillColor="#FFFEF08A"
+            android:pathData="M388,218a14,14 0 1,0 0,28a14,14 0 1,0 0,-28z" />
+    </group>
 </vector>

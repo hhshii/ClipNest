@@ -7,17 +7,17 @@ interface BrandMarkProps {
 }
 
 /**
- * Vector ClipNest brand mark matching Apps/SharedAssets AppIcon:
- * royal-blue-to-cyan gradient, layered frosted liquid-glass clipboard sheets,
- * and a luminous mint-cyan sparkle.
+ * Vector ClipNest brand mark (5A Sky Classic — Origami Swift):
+ * sky-to-royal-blue gradient, crisp white origami swift gliding into
+ * a layered pearl-white nest cradle, with a warm sync spark.
  */
 export function BrandMark({ size = 36, variant = "icon", className = "" }: BrandMarkProps) {
   const uid = useId();
   const bgId = `cn-bg-${uid}`;
-  const backId = `cn-back-${uid}`;
-  const frontId = `cn-front-${uid}`;
-  const clipId = `cn-clip-${uid}`;
-  const glowId = `cn-glow-${uid}`;
+  const bloomId = `cn-bloom-${uid}`;
+  const w1Id = `cn-w1-${uid}`;
+  const w2Id = `cn-w2-${uid}`;
+  const n1Id = `cn-n1-${uid}`;
   const shadowId = `cn-sh-${uid}`;
 
   if (variant === "mark") {
@@ -25,49 +25,41 @@ export function BrandMark({ size = 36, variant = "icon", className = "" }: Brand
       <svg
         width={size}
         height={size}
-        viewBox="190 150 670 720"
+        viewBox="64 72 384 368"
         fill="none"
         xmlns="http://www.w3.org/2000/svg"
         className={className}
         aria-hidden="true"
       >
         <defs>
-          <linearGradient id={backId} x1="0.15" y1="0" x2="0.85" y2="1">
-            <stop offset="0%" stopColor="#38E6DD" />
-            <stop offset="100%" stopColor="#1B9BF5" />
+          <linearGradient id={w1Id} x1="98" y1="104" x2="412" y2="298" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#38BDF8" />
+            <stop offset="100%" stopColor="#2563EB" />
           </linearGradient>
-          <linearGradient id={frontId} x1="0.1" y1="0.05" x2="0.9" y2="0.95">
-            <stop offset="0%" stopColor="#2691FF" />
-            <stop offset="100%" stopColor="#0055D4" />
+          <linearGradient id={n1Id} x1="100" y1="306" x2="412" y2="408" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#38BDF8" />
+            <stop offset="100%" stopColor="#1D4ED8" />
           </linearGradient>
         </defs>
-        <rect
-          x="252"
-          y="256"
-          width="408"
-          height="496"
-          rx="58"
-          fill={`url(#${backId})`}
-          fillOpacity="0.92"
-        />
-        <rect x="404" y="196" width="104" height="58" rx="28" fill={`url(#${backId})`} />
-        <rect x="342" y="228" width="228" height="60" rx="30" fill="#70EAFA" fillOpacity="0.9" />
-        <rect
-          x="342"
-          y="338"
-          width="408"
-          height="488"
-          rx="58"
-          fill={`url(#${frontId})`}
-          fillOpacity="0.9"
-          stroke="#FFFFFF"
-          strokeOpacity="0.45"
-          strokeWidth="12"
+        <path
+          d="M98 184L412 104L276 298L222 232L98 184Z"
+          fill={`url(#${w1Id})`}
         />
         <path
-          d="M758 190 C762 226 780 244 816 248 C780 252 762 270 758 306 C754 270 736 252 700 248 C736 244 754 226 758 190 Z"
-          fill="#38E6DD"
+          d="M412 104L222 232L236 312L276 298L412 104Z"
+          fill="#60A5FA"
         />
+        <path
+          d="M222 232L236 312L294 264L222 232Z"
+          fill="#1D4ED8"
+        />
+        <path
+          d="M100 306C134 374 192 408 256 408C320 408 378 374 412 306"
+          stroke={`url(#${n1Id})`}
+          strokeWidth="34"
+          strokeLinecap="round"
+        />
+        <circle cx="388" cy="232" r="14" fill="#F59E0B" />
       </svg>
     );
   }
@@ -76,110 +68,82 @@ export function BrandMark({ size = 36, variant = "icon", className = "" }: Brand
     <svg
       width={size}
       height={size}
-      viewBox="0 0 1024 1024"
+      viewBox="0 0 512 512"
       fill="none"
       xmlns="http://www.w3.org/2000/svg"
       className={className}
       aria-hidden="true"
     >
       <defs>
-        <linearGradient id={bgId} x1="0.1" y1="0.95" x2="0.92" y2="0.05">
-          <stop offset="0%" stopColor="#192872" />
-          <stop offset="48%" stopColor="#0E55BD" />
-          <stop offset="100%" stopColor="#12A7E8" />
+        <linearGradient id={bgId} x1="48" y1="24" x2="464" y2="488" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#4CC9FF" />
+          <stop offset="52%" stopColor="#2563EB" />
+          <stop offset="100%" stopColor="#1E3A8A" />
         </linearGradient>
-        <linearGradient id={backId} x1="0.2" y1="0" x2="0.8" y2="1">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.92" />
-          <stop offset="58%" stopColor="#E4F0FF" stopOpacity="0.84" />
-          <stop offset="100%" stopColor="#BDD4F4" stopOpacity="0.8" />
-        </linearGradient>
-        <linearGradient id={frontId} x1="0.12" y1="0.08" x2="0.88" y2="0.95">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.88" />
-          <stop offset="52%" stopColor="#D8EAFF" stopOpacity="0.54" />
-          <stop offset="100%" stopColor="#9BC5F5" stopOpacity="0.46" />
-        </linearGradient>
-        <linearGradient id={clipId} x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor="#FFFFFF" stopOpacity="0.96" />
-          <stop offset="100%" stopColor="#C8DCF8" stopOpacity="0.76" />
-        </linearGradient>
-        <radialGradient id={glowId} cx="50%" cy="50%" r="50%">
-          <stop offset="0%" stopColor="#7AFEF2" stopOpacity="0.72" />
-          <stop offset="100%" stopColor="#7AFEF2" stopOpacity="0" />
+        <radialGradient id={bloomId} cx="28%" cy="20%" r="58%">
+          <stop offset="0%" stopColor="#E0F2FE" stopOpacity="0.42" />
+          <stop offset="100%" stopColor="#38BDF8" stopOpacity="0" />
         </radialGradient>
-        <filter id={shadowId} x="-16%" y="-14%" width="134%" height="136%">
-          <feDropShadow dx="0" dy="22" stdDeviation="24" floodColor="#071338" floodOpacity="0.34" />
+        <linearGradient id={w1Id} x1="104" y1="112" x2="408" y2="270" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFFFFF" />
+          <stop offset="100%" stopColor="#E0F2FE" />
+        </linearGradient>
+        <linearGradient id={w2Id} x1="210" y1="168" x2="390" y2="306" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#BAE6FD" />
+          <stop offset="100%" stopColor="#7DD3FC" />
+        </linearGradient>
+        <linearGradient id={n1Id} x1="102" y1="304" x2="410" y2="416" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#FFFFFF" />
+          <stop offset="100%" stopColor="#BAE6FD" stopOpacity="0.86" />
+        </linearGradient>
+        <filter id={shadowId} x="-16%" y="-16%" width="132%" height="136%">
+          <feDropShadow dx="0" dy="16" stdDeviation="15" floodColor="#0F172A" floodOpacity="0.28" />
         </filter>
       </defs>
 
-      <rect width="1024" height="1024" rx="228" fill={`url(#${bgId})`} />
-      <rect
-        x="10"
-        y="10"
-        width="1004"
-        height="1004"
-        rx="218"
-        stroke="#FFFFFF"
-        strokeOpacity="0.18"
-        strokeWidth="16"
+      <rect width="512" height="512" rx="116" fill={`url(#${bgId})`} />
+      <rect width="512" height="512" rx="116" fill={`url(#${bloomId})`} />
+
+      <path
+        d="M126 322C160 368 206 388 256 388C306 388 352 368 386 322"
+        stroke="#93C5FD"
+        strokeOpacity="0.45"
+        strokeWidth="24"
+        strokeLinecap="round"
       />
 
-      {/* Back clipboard body & clasp */}
       <g filter={`url(#${shadowId})`}>
-        <rect
-          x="266"
-          y="258"
-          width="408"
-          height="498"
-          rx="52"
-          fill={`url(#${backId})`}
+        <path d="M98 184L412 104L276 298L222 232L98 184Z" fill={`url(#${w1Id})`} />
+        <path d="M412 104L222 232L236 312L276 298L412 104Z" fill={`url(#${w2Id})`} />
+        <path d="M222 232L236 312L294 264L222 232Z" fill="#3B82F6" />
+        <path
+          d="M104 183L404 107"
           stroke="#FFFFFF"
-          strokeOpacity="0.65"
-          strokeWidth="10"
-        />
-        <rect
-          x="416"
-          y="198"
-          width="108"
-          height="60"
-          rx="28"
-          fill={`url(#${clipId})`}
-          stroke="#FFFFFF"
-          strokeOpacity="0.72"
-          strokeWidth="8"
-        />
-        <rect
-          x="352"
-          y="228"
-          width="236"
-          height="64"
-          rx="32"
-          fill={`url(#${clipId})`}
-          stroke="#FFFFFF"
-          strokeOpacity="0.78"
-          strokeWidth="9"
+          strokeWidth="3"
+          strokeOpacity="0.85"
+          strokeLinecap="round"
         />
       </g>
 
-      {/* Overlapping foreground frosted glass sheet */}
-      <g filter={`url(#${shadowId})`}>
-        <rect
-          x="350"
-          y="338"
-          width="408"
-          height="488"
-          rx="52"
-          fill={`url(#${frontId})`}
-          stroke="#FFFFFF"
-          strokeOpacity="0.78"
-          strokeWidth="11"
-        />
-      </g>
-
-      {/* Mint-cyan 4-point sparkle */}
-      <circle cx="750" cy="248" r="96" fill={`url(#${glowId})`} />
       <path
-        d="M750 190 C754 226 772 244 808 248 C772 252 754 270 750 306 C746 270 728 252 692 248 C728 244 746 226 750 190 Z"
-        fill="#9CFFF6"
+        d="M100 306C134 374 192 408 256 408C320 408 378 374 412 306"
+        stroke={`url(#${n1Id})`}
+        strokeWidth="34"
+        strokeLinecap="round"
+      />
+
+      <circle cx="388" cy="232" r="26" fill="#FDE047" fillOpacity="0.24" />
+      <circle cx="388" cy="232" r="14" fill="#FEF08A" />
+
+      <rect
+        x="6"
+        y="6"
+        width="500"
+        height="500"
+        rx="110"
+        stroke="#FFFFFF"
+        strokeOpacity="0.24"
+        strokeWidth="2"
       />
     </svg>
   );

@@ -102,6 +102,27 @@ private enum MacClipTransition {
     }
 }
 
+private extension View {
+    @ViewBuilder
+    func macMatchedGeometry<ID: Hashable>(
+        id: ID,
+        in namespace: Namespace.ID,
+        enabled: Bool
+    ) -> some View {
+        if enabled {
+            self.matchedGeometryEffect(id: id, in: namespace)
+        } else {
+            self
+        }
+    }
+
+    func macSymbolReplace(reduceMotion: Bool) -> some View {
+        self
+            .contentTransition(reduceMotion ? .opacity : .symbolEffect(.replace.downUp))
+            .symbolEffectsRemoved(reduceMotion)
+    }
+}
+
 // MARK: - Tactile Pointer Hover & Press Button Styles
 
 private struct MacScalePressButtonStyle: ButtonStyle {
@@ -291,6 +312,10 @@ private struct MacLiveStatusDot: View {
 @Observable
 final class MacThumbnailSlot {
     var image: NSImage?
+
+    init(image: NSImage? = nil) {
+        self.image = image
+    }
 }
 
 private enum MacThumbnailDecoder {
@@ -591,7 +616,8 @@ final class MacAppViewModel {
     @ObservationIgnored private var statusPollTask: Task<Void, Never>?
     @ObservationIgnored private var copiedRowResetTask: Task<Void, Never>?
     @ObservationIgnored private var copiedTargetResetTask: Task<Void, Never>?
-    @ObservationIgnored private var deferredPromotionTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredPromotionTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored private var pendingPromotedItems: [UUID: ClipItem] = [:]
     @ObservationIgnored private var inlineFeedbackResetTask: Task<Void, Never>?
     @ObservationIgnored private var statusToneResetTask: Task<Void, Never>?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
@@ -909,24 +935,29 @@ final class MacAppViewModel {
         "\(item.id.uuidString)|\(item.contentHash)|\(item.localMediaFileName ?? "")"
     }
 
-    /// Pure O(1) slot lookup — never decodes images or reads disk on `@MainActor`.
+    /// Pure O(1) slot lookup — never decodes images or reads disk on `@MainActor`,
+    /// and never mutates an already-observed `MacThumbnailSlot` synchronously during `body`.
     /// Each `MacMediaThumbnail` observes only its own `MacThumbnailSlot`, eliminating dictionary broadcast storms.
     func thumbnailSlot(for item: ClipItem) -> MacThumbnailSlot {
         let key = thumbnailCacheKey(for: item)
+        let cached = thumbnailCache.object(forKey: key as NSString)
+
         let slot: MacThumbnailSlot
         if let existing = thumbnailSlots[key] {
             slot = existing
+            if existing.image == nil, let cached {
+                Task { @MainActor in
+                    guard existing.image == nil else { return }
+                    existing.image = cached
+                }
+                return existing
+            }
         } else {
-            slot = MacThumbnailSlot()
+            slot = MacThumbnailSlot(image: cached)
             thumbnailSlots[key] = slot
         }
 
         if slot.image != nil {
-            return slot
-        }
-
-        if let cached = thumbnailCache.object(forKey: key as NSString) {
-            slot.image = cached
             return slot
         }
 
@@ -1662,15 +1693,22 @@ final class MacAppViewModel {
 
         guard !alreadyTopOfGroup else { return }
 
-        deferredPromotionTask?.cancel()
-        deferredPromotionTask = Task { [weak self] in
+        pendingPromotedItems[promoted.id] = promoted
+        deferredPromotionTasks[promoted.id]?.cancel()
+        deferredPromotionTasks[promoted.id] = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1120))
             guard !Task.isCancelled, let self else { return }
-            guard let idx = self.items.firstIndex(where: { $0.id == promoted.id }) else { return }
+            self.deferredPromotionTasks.removeValue(forKey: promoted.id)
+            let pending = self.pendingPromotedItems.removeValue(forKey: promoted.id) ?? promoted
+            guard let idx = self.items.firstIndex(where: { $0.id == pending.id }) else { return }
             var next = self.items
-            // Preserve any pin change that might have happened while waiting
-            var merged = promoted
+            // Preserve any pin or local media change that arrived while waiting
+            var merged = pending
             merged.isPinned = next[idx].isPinned
+            if let localMedia = next[idx].localMediaFileName {
+                merged.localMediaFileName = localMedia
+                merged.mediaByteSize = next[idx].mediaByteSize
+            }
             next[idx] = merged
             next.sort(by: Self.isOrderedBefore)
             withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.reorder)) {
@@ -1714,6 +1752,8 @@ final class MacAppViewModel {
 
     func delete(_ item: ClipItem) {
         guard item.canUseContent() else { return }
+        deferredPromotionTasks.removeValue(forKey: item.id)?.cancel()
+        pendingPromotedItems.removeValue(forKey: item.id)
         if recentlyCopiedItemID == item.id {
             recentlyCopiedItemID = nil
         }
@@ -1739,7 +1779,26 @@ final class MacAppViewModel {
     func reload() async {
         let recent = (try? await coordinator.recentItems(limit: 50)) ?? []
         let now = Date()
-        let nextItems = recent.filter { $0.canUseContent(at: now) }
+        var nextItems = recent.filter { $0.canUseContent(at: now) }
+
+        // Anchor rows with an active deferred copy promotion so an interleaved reload
+        // never jumps a copied row out from under the cursor mid-confirmation.
+        if !pendingPromotedItems.isEmpty {
+            let currentByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+            var adjusted = false
+            for idx in nextItems.indices {
+                let id = nextItems[idx].id
+                if pendingPromotedItems[id] != nil, let existing = currentByID[id] {
+                    nextItems[idx].createdAt = existing.createdAt
+                    nextItems[idx].updatedAt = existing.updatedAt
+                    adjusted = true
+                }
+            }
+            if adjusted {
+                nextItems.sort(by: Self.isOrderedBefore)
+            }
+        }
+
         if items != nextItems {
             withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.reorder)) {
                 items = nextItems
@@ -2027,7 +2086,7 @@ struct ClipNestMacApp: App {
     @State private var viewModel = MacAppViewModel()
 
     var body: some Scene {
-        MenuBarExtra("剪存", systemImage: "doc.on.clipboard") {
+        MenuBarExtra("剪存", image: "MenuBarIcon") {
             MacMenuBarRootView(viewModel: viewModel)
         }
         .menuBarExtraStyle(.window)
@@ -2157,8 +2216,8 @@ private struct MacMenuBarRootView: View {
                         HStack(spacing: 4) {
                             Image(systemName: viewModel.isPulling ? "arrow.clockwise" : "arrow.down.circle")
                                 .font(.system(size: 12, weight: .medium))
-                                .contentTransition(.symbolEffect(.replace.downUp))
                                 .symbolEffect(.rotate, options: .repeating, isActive: viewModel.isPulling && !reduceMotion)
+                                .macSymbolReplace(reduceMotion: reduceMotion)
                                 .frame(width: 14, height: 14)
 
                             Text(viewModel.isPulling ? "拉取中" : "拉取")
@@ -2185,10 +2244,11 @@ private struct MacMenuBarRootView: View {
                         HStack(spacing: 4) {
                             Image(systemName: viewModel.isMonitoring ? "pause.circle" : "play.circle.fill")
                                 .font(.system(size: 12, weight: .medium))
-                                .contentTransition(.symbolEffect(.replace.downUp))
+                                .macSymbolReplace(reduceMotion: reduceMotion)
                                 .frame(width: 14, height: 14)
                             Text(viewModel.isMonitoring ? "暂停" : "恢复")
                                 .font(.callout)
+                                .contentTransition(.interpolate)
                         }
                         .foregroundStyle(viewModel.isMonitoring ? Color.primary : Color.orange)
                     }
@@ -2224,7 +2284,7 @@ private struct MacMenuBarRootView: View {
             } label: {
                 Image(systemName: viewModel.showingSettings ? "xmark" : "gearshape")
                     .font(.system(size: 13, weight: .medium))
-                    .contentTransition(.symbolEffect(.replace.downUp))
+                    .macSymbolReplace(reduceMotion: reduceMotion)
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(
@@ -2301,7 +2361,7 @@ private struct MacMenuBarRootView: View {
                 HStack(spacing: 4) {
                     Image(systemName: isFingerprintCopied ? "checkmark" : "doc.on.doc")
                         .font(.system(size: 9.5, weight: .semibold))
-                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .macSymbolReplace(reduceMotion: reduceMotion)
                         .foregroundStyle(isFingerprintCopied ? .green : .secondary)
 
                     Text(isFingerprintCopied ? "已复制 \(viewModel.roomFingerprint)" : "房间 \(viewModel.roomFingerprint)")
@@ -2403,8 +2463,8 @@ private struct MacStatusBanner: View {
             Image(systemName: tone.symbol)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(tone.tint)
-                .contentTransition(.symbolEffect(.replace.downUp))
                 .symbolEffect(.rotate, options: .repeating, isActive: tone == .progress && !reduceMotion)
+                .macSymbolReplace(reduceMotion: reduceMotion)
                 .frame(width: 13, height: 13)
 
             ZStack(alignment: .leading) {
@@ -2686,7 +2746,11 @@ private struct MacCategoryChip: View {
                                 Capsule()
                                     .strokeBorder(Color.accentColor.opacity(0.28), lineWidth: 0.75)
                             }
-                            .matchedGeometryEffect(id: "macActiveCategoryPill", in: namespace)
+                            .macMatchedGeometry(
+                                id: "macActiveCategoryPill",
+                                in: namespace,
+                                enabled: !reduceMotion
+                            )
                     } else {
                         Capsule()
                             .fill(Color.primary.opacity(isHovered ? 0.08 : 0.035))
@@ -2873,8 +2937,8 @@ private struct MacClipItemRow: View {
                 Image(systemName: item.isPinned ? "pin.fill" : "pin")
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(item.isPinned ? .orange : .secondary)
-                    .contentTransition(.symbolEffect(.replace.downUp))
-                    .rotationEffect(.degrees(item.isPinned ? 0 : 12))
+                    .macSymbolReplace(reduceMotion: reduceMotion)
+                    .rotationEffect(.degrees(item.isPinned || reduceMotion ? 0 : 12))
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(
@@ -2915,7 +2979,7 @@ private struct MacClipItemRow: View {
                 HStack(spacing: 3.5) {
                     Image(systemName: "checkmark")
                         .font(.system(size: 10, weight: .bold))
-                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .macSymbolReplace(reduceMotion: reduceMotion)
                     Text("已复制")
                         .font(.caption2.weight(.semibold))
                 }
@@ -3037,7 +3101,7 @@ private struct MacChannelIconButton: View {
                     Image(systemName: symbol)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(iconColor)
-                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .macSymbolReplace(reduceMotion: reduceMotion)
                         .frame(width: 24, height: 20)
 
                     if enabled {
@@ -3070,7 +3134,11 @@ private struct MacChannelIconButton: View {
                         Capsule()
                             .fill(iconColor)
                             .frame(width: 14, height: 2)
-                            .matchedGeometryEffect(id: "macSelectedChannelBar", in: indicatorNamespace)
+                            .macMatchedGeometry(
+                                id: "macSelectedChannelBar",
+                                in: indicatorNamespace,
+                                enabled: !reduceMotion
+                            )
                             .transition(
                                 reduceMotion
                                     ? .opacity
@@ -3085,7 +3153,7 @@ private struct MacChannelIconButton: View {
         .animation(MacClipMotion.hover(isHovered, reduceMotion: reduceMotion), value: isHovered)
         .animation(MacClipMotion.adaptive(MacClipMotion.smooth, reduceMotion: reduceMotion), value: enabled)
         .animation(MacClipMotion.adaptive(MacClipMotion.smooth, reduceMotion: reduceMotion), value: connected)
-        .animation(MacClipMotion.adaptive(MacClipMotion.tactile, reduceMotion: reduceMotion), value: isSelected)
+        .animation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion), value: isSelected)
         .onHover { hovering in
             isHovered = hovering
         }
@@ -3171,7 +3239,7 @@ private struct MacChannelDetailCard: View {
                 Image(systemName: symbol)
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(isEnabled ? (isConnected ? .green : .green.opacity(0.8)) : .secondary)
-                    .contentTransition(.symbolEffect(.replace.downUp))
+                    .macSymbolReplace(reduceMotion: reduceMotion)
 
                 Text(title)
                     .font(.caption.weight(.semibold))
@@ -3330,7 +3398,7 @@ private struct MacChannelDetailCard: View {
                         Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 9, weight: .semibold))
                             .foregroundStyle(isCopied ? .green : .secondary)
-                            .contentTransition(.symbolEffect(.replace.downUp))
+                            .macSymbolReplace(reduceMotion: reduceMotion)
                     }
                 }
             }
@@ -3407,7 +3475,7 @@ private struct ChannelSettingCard<ExtraContent: View>: View {
                     Image(systemName: icon)
                         .font(.callout)
                         .foregroundStyle(isOn ? statusColor : .secondary)
-                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .macSymbolReplace(reduceMotion: reduceMotion)
                         .frame(width: 20)
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -3656,7 +3724,7 @@ private struct MacSyncSettingsView: View {
                         Image(systemName: feedback.symbol)
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(feedback.tone.tint)
-                            .contentTransition(.symbolEffect(.replace.downUp))
+                            .macSymbolReplace(reduceMotion: reduceMotion)
                         Text(feedback.message)
                             .font(.caption2.weight(.medium))
                             .foregroundStyle(feedback.tone == .warning ? .orange : .primary)
@@ -3964,6 +4032,7 @@ private struct MacSyncSettingsView: View {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 10, weight: .semibold))
                         .symbolEffect(.rotate, options: .repeating, isActive: !reduceMotion)
+                        .symbolEffectsRemoved(reduceMotion)
                         .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
                 }
                 Text(viewModel.isCleaningICloud ? "清理中" : "立即清理")
@@ -3994,7 +4063,7 @@ private struct MacSyncSettingsView: View {
                     HStack(spacing: 3.5) {
                         Image(systemName: isFingerprintCopied ? "checkmark" : "doc.on.doc")
                             .font(.system(size: 9.5, weight: .semibold))
-                            .contentTransition(.symbolEffect(.replace.downUp))
+                            .macSymbolReplace(reduceMotion: reduceMotion)
                         Text(isFingerprintCopied ? "已复制" : "复制指纹")
                             .font(.caption2.weight(.medium))
                             .contentTransition(.interpolate)
@@ -4036,6 +4105,7 @@ private struct MacSyncSettingsView: View {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 10, weight: .semibold))
                                 .symbolEffect(.rotate, options: .repeating, isActive: !reduceMotion)
+                        .symbolEffectsRemoved(reduceMotion)
                                 .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
                         }
                         Text(viewModel.isApplyingPassphrase ? "派生中" : "应用口令")
@@ -4061,7 +4131,7 @@ private struct MacSyncSettingsView: View {
                         Image(systemName: isSyncKeyCopied ? "checkmark" : "key")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(isSyncKeyCopied ? .green : .primary)
-                            .contentTransition(.symbolEffect(.replace.downUp))
+                            .macSymbolReplace(reduceMotion: reduceMotion)
                         Text(isSyncKeyCopied ? "已复制密钥" : "复制同步密钥")
                             .foregroundStyle(isSyncKeyCopied ? .green : .primary)
                             .contentTransition(.interpolate)
@@ -4178,7 +4248,7 @@ private struct MacSyncSettingsView: View {
                             Image(systemName: isDebugCopied ? "checkmark" : "doc.on.doc")
                                 .font(.system(size: 9.5, weight: .semibold))
                                 .foregroundStyle(isDebugCopied ? .green : .primary)
-                                .contentTransition(.symbolEffect(.replace.downUp))
+                                .macSymbolReplace(reduceMotion: reduceMotion)
                             Text(isDebugCopied ? "已复制调试信息" : "复制调试信息")
                                 .foregroundStyle(isDebugCopied ? .green : .primary)
                                 .contentTransition(.interpolate)
