@@ -3,6 +3,10 @@ import ClipNestCore
 import UIKit
 import WidgetKit
 
+extension Notification.Name {
+    static let clipNestIntentDidUpdateStore = Notification.Name("app.fawen.clipnest.intentDidUpdateStore")
+}
+
 enum ClipNestIntentHelper {
     private static let pasteboardChangeCountKey = "clipnest.pasteboard.lastHandledChangeCount"
 
@@ -70,11 +74,28 @@ enum ClipNestIntentHelper {
         return RelayBlobClient(relayBaseURL: url, roomAuthToken: roomAuthToken)
     }
 
-    static func compressedJPEGData(from image: UIImage) -> Data? {
+    static func compressedJPEGData(from image: UIImage, maxBytes: Int = 25 * 1024 * 1024) -> Data? {
         for quality in [0.85, 0.72, 0.55, 0.35] {
             if let data = image.jpegData(compressionQuality: quality),
-               data.count <= 25 * 1024 * 1024 {
+               data.count <= maxBytes {
                 return data
+            }
+        }
+        for maxDim in [1440.0, 1080.0, 800.0] {
+            let size = image.size
+            let longest = max(size.width, size.height)
+            guard longest > 0 else { return nil }
+            let scale = min(1.0, maxDim / longest)
+            let target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
+            let renderer = UIGraphicsImageRenderer(size: target)
+            let resized = renderer.image { _ in
+                image.draw(in: CGRect(origin: .zero, size: target))
+            }
+            for quality in [0.72, 0.55, 0.4] {
+                if let data = resized.jpegData(compressionQuality: quality),
+                   data.count <= maxBytes {
+                    return data
+                }
             }
         }
         return nil
@@ -108,12 +129,12 @@ enum ClipNestIntentHelper {
     }
 }
 
-/// One-tap background intent: captures current iOS/iPadOS clipboard (text or image),
-/// saves to shared history, and pushes immediately to Mac/iPad over E2EE Relay without opening ClipNest.
+/// One-tap foreground intent: brings the main app to foreground so iOS grants `UIPasteboard.general`
+/// read access and full iCloud KVS + Relay entitlements, captures text/image, syncs, and reloads widgets.
 struct SaveClipboardIntent: AppIntent {
     static let title: LocalizedStringResource = "推送当前剪贴板到电脑"
-    static let description = IntentDescription("不用打开剪存，直接将当前剪贴板的文字或图片加密同步到其他设备。")
-    static let openAppWhenRun: Bool = false
+    static let description = IntentDescription("立即读取当前剪贴板的文字或图片，加密同步到其他设备并刷新小组件。")
+    static let openAppWhenRun: Bool = true
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let store = FileClipStore()
@@ -169,11 +190,17 @@ struct SaveClipboardIntent: AppIntent {
                     }
                 }
                 WidgetCenter.shared.reloadAllTimelines()
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)
+                }
                 return .result(dialog: synced ? "已保存并同步到其他设备。" : "已保存到本地剪贴板历史。")
             }
         }
 
-        if let image = pasteImage, let jpeg = ClipNestIntentHelper.compressedJPEGData(from: image) {
+        let imageMaxBytes = (blobClient == nil && ClipNestIntentHelper.isCloudKitEnabled())
+            ? 260 * 1024
+            : 25 * 1024 * 1024
+        if let image = pasteImage, let jpeg = ClipNestIntentHelper.compressedJPEGData(from: image, maxBytes: imageMaxBytes) {
             ClipNestIntentHelper.markPasteboardChangeCountHandled(changeCount)
             let itemID = UUID()
             let localName = try mediaStore.save(data: jpeg, id: itemID, fileExtension: "jpg")
@@ -243,6 +270,9 @@ struct SaveClipboardIntent: AppIntent {
                 }
             }
             WidgetCenter.shared.reloadAllTimelines()
+            await MainActor.run {
+                NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)
+            }
             return .result(dialog: synced ? "图片已加密同步到其他设备。" : "图片已保存到剪存。")
         }
 
@@ -250,12 +280,12 @@ struct SaveClipboardIntent: AppIntent {
     }
 }
 
-/// One-tap background intent: fetches the latest clip pushed from Mac/other devices via E2EE Relay,
-/// decrypts locally, saves to shared history, and writes straight into iOS/iPadOS system pasteboard.
+/// One-tap foreground intent: fetches the latest clip via Relay and/or iCloud KVS inside the main app
+/// (where both iCloud KVS and pasteboard write entitlements are guaranteed), updates widgets, and writes to pasteboard.
 struct PullLatestClipIntent: AppIntent {
     static let title: LocalizedStringResource = "拉取电脑最新剪贴板"
-    static let description = IntentDescription("不用打开剪存，直接从其他设备拉取最新复制的文字或图片并写入本机剪贴板。")
-    static let openAppWhenRun: Bool = false
+    static let description = IntentDescription("从其他设备拉取最新复制的文字或图片，写入本机剪贴板并刷新小组件。")
+    static let openAppWhenRun: Bool = true
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
         let store = FileClipStore()
@@ -308,6 +338,9 @@ struct PullLatestClipIntent: AppIntent {
 
         if newest.text != nil, await ClipNestIntentHelper.writeToPasteboard(newest) {
             WidgetCenter.shared.reloadAllTimelines()
+            await MainActor.run {
+                NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)
+            }
             return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的文本，可直接粘贴。")
         }
 

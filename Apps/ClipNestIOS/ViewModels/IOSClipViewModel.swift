@@ -40,6 +40,7 @@ final class IOSClipViewModel {
     private var cloudKitTransport: CloudKitTransport?
     private var toastTask: Task<Void, Never>?
     private var statusPollTask: Task<Void, Never>?
+    private var intentObserver: NSObjectProtocol?
     private var lastHandledPasteboardChangeCount: Int
     private var lastLocalUserCopyAt: Date?
     private var isCapturingPasteboard = false
@@ -113,6 +114,16 @@ final class IOSClipViewModel {
         )
         self.coordinator = initialCoordinator
         self.cloudKitTransport = initialCloudKit
+        self.intentObserver = NotificationCenter.default.addObserver(
+            forName: .clipNestIntentDidUpdateStore,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.reload()
+                await self?.refreshRuntimeStatus()
+            }
+        }
     }
 
     func startIfNeeded() async {
