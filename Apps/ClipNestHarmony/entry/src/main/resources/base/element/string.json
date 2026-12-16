@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "ClipNest 剪存端到端加密剪贴板同步模块"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "剪存主界面与系统分享接收入口"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "剪存"
+    }
+  ]
+}

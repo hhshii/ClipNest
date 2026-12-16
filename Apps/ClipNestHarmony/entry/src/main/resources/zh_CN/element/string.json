@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "剪存端到端加密跨设备剪贴板同步"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "剪存主入口与系统分享接收"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "剪存"
+    }
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "modelVersion": "5.0.0",
+  "description": "ClipNest (剪存) — End-to-End Encrypted Cross-Platform Clipboard Sync for HarmonyOS NEXT",
+  "dependencies": {},
+  "devDependencies": {
+    "@ohos/hypium": "1.0.19"
+  }
+}
