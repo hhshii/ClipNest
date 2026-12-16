@@ -2,7 +2,7 @@
 
 Version: `1`  
 Reference Implementation: `Packages/ClipNestCore` (Swift 6)  
-Cross-Platform Implementations: `Packages/ClipNestCoreGo` (Go), `Apps/ClipNestAndroid` (Kotlin)  
+Cross-Platform Implementations: `Packages/ClipNestCoreGo` (Go), `Apps/ClipNestAndroid` (Kotlin), `Apps/ClipNestHarmony` (ArkTS/TypeScript)  
 Test Vectors: [`docs/test-vectors.json`](./test-vectors.json) (verified by `ProtocolVectorTests.swift`)
 
 ---

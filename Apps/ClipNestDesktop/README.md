@@ -5,7 +5,7 @@ Cross-platform desktop client for **ClipNest (剪存)** built with pure-Go **[My
 ## Features
 - **System Tray + Compact Popover Window** (`400×560`, light & dark mode aware, hide-to-tray on close, single-instance lock, tray menu with Show/Hide, Pause/Resume monitoring, Quit).
 - **Instant Channel Toggle Pills (`LAN` & `Relay`)** in the header with live 3-state indicators (green = connected, amber = connecting/waiting, gray = off), persisted immediately.
-- **Zero-Knowledge E2EE Compatible with ClipNest macOS / iOS / Android**:
+- **Zero-Knowledge E2EE Compatible with ClipNest macOS / iOS / Android / HarmonyOS NEXT**:
   - PBKDF2-HMAC-SHA256 (600,000 iterations, salt `clipnest.passphrase.pbkdf2.salt.v2`)
   - HKDF-SHA256 derived `encKey`, `blobKey`, `roomAuthToken`, `lanRoomTag`, `lanPSK`, `roomID`, and 8-char `roomFingerprint`
   - AES-256-GCM combined format (`12B nonce || ciphertext || 16B tag`) and AAD `clipnest.blob:<roomID>:<blobID>`

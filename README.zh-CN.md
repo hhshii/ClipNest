@@ -21,10 +21,10 @@
 
 ## 主要功能
 
-- **三种同步通道**。同 Wi-Fi 下通过局域网直连（Bonjour / mDNS + TLS-PSK）点对点传输，跨网络由 Cloudflare Workers 加密中继实时转发，Apple 设备还可选开启 iCloud 同步。每个通道都可以独立开关。
-- **全平台原生体验**。macOS 菜单栏常驻监听；iPhone 与 iPad 提供主屏幕小组件、系统分享扩展、`PasteButton` 与 App Intents；同时提供 Windows、Android 和 HarmonyOS NEXT 原生客户端。
+- **三种同步通道**。同 Wi-Fi 下通过局域网直连（Bonjour / mDNS + TLS-PSK）点对点传输，跨网络由自托管 Cloudflare Workers 加密中继实时转发，Apple 设备还可选开启 iCloud 同步（端到端加密的 iCloud KVS 实时同步、CloudKit 归档与媒体同步，以及可配置的自动清理策略）。每个通道都可以独立开关。
+- **全平台原生体验**。macOS 菜单栏常驻监听，支持原生开机自启（`SMAppService`）与全通道一键拉取（Pull-All）；iPhone 与 iPad 提供最新记录大卡（Hero Latest Card）、iPad 分栏侧边栏、大爆炸分词选词（Big Bang）、主屏幕小组件、控制中心控件、系统分享扩展、`PasteButton` 与 App Intents；同时提供 Windows、Android 和 HarmonyOS NEXT 原生客户端。
 - **历史记录与媒体**。支持文本、链接、颜色、图片与视频的搜索、置顶收藏、自动分类和链接参数清理。
-- **支持自托管中继**。你可以将 `Relay/` 中的 Cloudflare Workers + Durable Objects 中继部署到自己的账号，通过 `wss://` 或 `https://` 接入，也可以直接使用默认中继。
+- **自托管中继**。Release 构建不内置默认中继地址。将 `Relay/` 中的 Cloudflare Workers + Durable Objects 中继部署到自己的账号后，在客户端填入 `wss://` 或 `https://` 地址即可使用；Apple 设备之间会通过 iCloud KVS 自动同步中继地址。
 
 ## 隐私
 
@@ -32,12 +32,13 @@
 
 ## 本地开发
 
-在 Xcode 中打开 `ClipNest.xcodeproj`，选择 `ClipNestMac` 或 `ClipNestIOS` 方案。首次真机调试时，请在 Signing & Capabilities 中配置 Apple Development Team、App Group、iCloud Keychain 与 CloudKit Container。
+在 Xcode 中打开 `ClipNest.xcodeproj`，选择 `ClipNestMac` 或 `ClipNestIOS` 方案。首次真机调试时，请在 Signing & Capabilities 中配置 Apple Development Team、App Group、iCloud Keychain 与 CloudKit Container。如需在本地开发时配置默认中继地址，可复制 `Config/Local.xcconfig.example` 为 `Config/Local.xcconfig`（供 Debug Xcode 构建使用）或复制 `.env.local.example` 为 `.env.local`（供中继与跨平台开发使用）。
 
-在仓库根目录运行共享 Swift 核心包的单元测试：
+在仓库根目录运行共享 Swift 核心包单元测试或带缓存的 Xcode 命令行构建：
 
 ```sh
 swift test --package-path Packages/ClipNestCore
+./scripts/xcode-cached-build.sh -project ClipNest.xcodeproj -scheme ClipNestMac build
 ```
 
 - **其他平台客户端**：[Windows（`Apps/ClipNestDesktop`）](Apps/ClipNestDesktop/README.md)、[Android（`Apps/ClipNestAndroid`）](Apps/ClipNestAndroid/README.md) 与 [HarmonyOS NEXT（`Apps/ClipNestHarmony`）](Apps/ClipNestHarmony/README.md) 的构建与测试方式见各自目录的 README。

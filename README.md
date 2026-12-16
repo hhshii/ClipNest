@@ -21,10 +21,10 @@ ClipNest pushes clipboard items as soon as you copy them instead of waiting unti
 
 ## Features
 
-- **Three sync channels.** Direct peer-to-peer sync over local Wi-Fi (Bonjour/mDNS with TLS-PSK), a Cloudflare Workers relay for cross-network sync, and optional iCloud sync on Apple devices. Each channel can be toggled independently.
-- **Native apps everywhere.** Menu bar watcher on macOS; iPhone and iPad app with Home Screen widgets, Share Extension, `PasteButton`, and App Intents; plus native clients for Windows, Android, and HarmonyOS NEXT.
+- **Three sync channels.** Direct peer-to-peer sync over local Wi-Fi (Bonjour/mDNS + TLS-PSK), a self-hosted Cloudflare Workers relay for cross-network sync, and optional Apple iCloud sync (E2EE iCloud KVS realtime sync, CloudKit archive and media, plus configurable auto-cleanup). Each channel can be toggled independently.
+- **Native apps everywhere.** macOS menu bar watcher with native launch-at-login (`SMAppService`) and Pull-All; iPhone and iPad app with a Hero Latest Card, iPad split-view sidebar, Big Bang text splitting, Home Screen widgets, Control Center controls, Share Extension, `PasteButton`, and App Intents; plus native clients for Windows, Android, and HarmonyOS NEXT.
 - **History and media.** Keep searchable clipboard history and pinned items for plain text, URLs, colors, images, and videos, with automatic content tagging and link cleanup.
-- **Self-hostable relay.** Run the Cloudflare Workers and Durable Objects relay in `Relay/` on your own account using `wss://` or `https://`, or connect to the default relay.
+- **Self-hosted relay.** Release builds ship with no embedded default relay URL. Deploy the Cloudflare Workers and Durable Objects relay in `Relay/` to your own account and configure your `wss://` or `https://` endpoint; on Apple devices, the Relay URL syncs automatically across devices via iCloud KVS.
 
 ## Privacy
 
@@ -32,12 +32,13 @@ Every clipboard item and media file is encrypted on-device with AES-256-GCM befo
 
 ## Development
 
-Open `ClipNest.xcodeproj` in Xcode and select the `ClipNestMac` or `ClipNestIOS` scheme. For first-time device builds, configure your Apple Development Team, App Group, iCloud Keychain, and CloudKit container under Signing & Capabilities.
+Open `ClipNest.xcodeproj` in Xcode and select the `ClipNestMac` or `ClipNestIOS` scheme. For first-time device builds, configure your Apple Development Team, App Group, iCloud Keychain, and CloudKit container under Signing & Capabilities. For local development with a default Relay URL, copy `Config/Local.xcconfig.example` to `Config/Local.xcconfig` (Debug Xcode builds) or `.env.local.example` to `.env.local` (Relay / cross-platform dev).
 
-Run the shared Swift core tests from the repository root:
+Run the shared Swift core tests or cached CLI Xcode builds from the repository root:
 
 ```sh
 swift test --package-path Packages/ClipNestCore
+./scripts/xcode-cached-build.sh -project ClipNest.xcodeproj -scheme ClipNestMac build
 ```
 
 - **Other clients:** Build and test instructions live in [Windows (`Apps/ClipNestDesktop`)](Apps/ClipNestDesktop/README.md), [Android (`Apps/ClipNestAndroid`)](Apps/ClipNestAndroid/README.md), and [HarmonyOS NEXT (`Apps/ClipNestHarmony`)](Apps/ClipNestHarmony/README.md).

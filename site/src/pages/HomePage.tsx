@@ -23,15 +23,15 @@ export function HomePage() {
           name: "Cloudflare 零知识中继",
           tech: "Workers + Durable Objects",
           latency: "100–300 ms",
-          desc: "Mac / iOS / Windows / Android / 鸿蒙全端跨网 5G 实时接力，密文热缓存 10 分钟自动过期。",
+          desc: "Mac / iOS / Windows / Android / 鸿蒙全端跨网 5G 实时接力，支持自托管中继，密文热缓存 10 分钟自动过期。",
           badgeClass: "bg-[var(--soft)] text-[var(--action)]",
         },
         {
           tier: "03",
-          name: "iCloud 私有归档",
-          tech: "Apple CloudKit",
-          latency: "持久同步",
-          desc: "苹果生态可选长期历史、置顶收藏与换机恢复，无中继时亦可跨网兜底。",
+          name: "iCloud 实时与私有归档",
+          tech: "iCloud KVS + CloudKit",
+          latency: "实时 + 归档",
+          desc: "苹果生态端到端加密 iCloud KVS 实时同步与 CloudKit 长期历史/媒体归档，支持自定义自动清理策略与中继地址自动同步。",
           badgeClass: "bg-[var(--amber-soft)] text-[var(--amber)]",
         },
       ]
@@ -49,15 +49,15 @@ export function HomePage() {
           name: "Zero-Knowledge Relay",
           tech: "Cloudflare Workers + DO",
           latency: "100–300 ms",
-          desc: "Real-time across macOS, iOS, Windows, Android & HarmonyOS over 5G/VPN. Encrypted cache expires in 10 min.",
+          desc: "Real-time across macOS, iOS, Windows, Android & HarmonyOS over 5G/VPN via your self-hosted relay. Encrypted cache expires in 10 min.",
           badgeClass: "bg-[var(--soft)] text-[var(--action)]",
         },
         {
           tier: "03",
-          name: "iCloud Archive",
-          tech: "Apple CloudKit",
-          latency: "Persistent",
-          desc: "Optional long-term history, pinned favorites, and seamless Apple device restore.",
+          name: "iCloud Realtime & Archive",
+          tech: "iCloud KVS + CloudKit",
+          latency: "Realtime + Archive",
+          desc: "Optional Apple-ecosystem E2EE iCloud KVS realtime sync, CloudKit archive/media, configurable auto-cleanup & Relay URL sync.",
           badgeClass: "bg-[var(--amber-soft)] text-[var(--amber)]",
         },
       ];
@@ -65,7 +65,11 @@ export function HomePage() {
   const pasteboardFilters = isZh
     ? [
         { name: "1Password 密码项", type: "com.agilebits.onepassword", blocked: true },
-        { name: "系统隐藏凭据（macOS / Win）", type: "ConcealedType / ExcludeHistory", blocked: true },
+        {
+          name: "系统隐藏凭据（macOS / Win）",
+          type: "ConcealedType / ExcludeHistory",
+          blocked: true,
+        },
         { name: "同步密钥防泄露", type: "clipnest-key: 前缀自动拦截", blocked: true },
         { name: "日常文本 / 链接 / 图文视频", type: "AES-256-GCM 加密同步", blocked: false },
       ]
@@ -81,12 +85,12 @@ export function HomePage() {
         {
           title: "macOS 菜单栏常驻",
           tag: "Swift 6",
-          desc: "⌘C → ⌘V 后台监听，顶部 LAN / Relay / iCloud 三通道胶囊一键开关。",
+          desc: "⌘C → ⌘V 后台监听、原生开机自启、顶部 LAN / Relay / iCloud 三通道胶囊与一键全通道拉取（Pull-All）。",
         },
         {
           title: "iOS & iPadOS 原生",
           tag: "Liquid Glass",
-          desc: "自定义键盘、交互小组件、控制中心、操作按钮与免弹窗 PasteButton。",
+          desc: "Hero 最新卡片、大爆炸分词、iPad 分栏视图、系统分享扩展、交互小组件、控制中心与免弹窗 PasteButton。",
         },
         {
           title: "Windows 轻量托盘",
@@ -113,12 +117,12 @@ export function HomePage() {
         {
           title: "macOS Menu Bar",
           tag: "Swift 6",
-          desc: "Background ⌘C → ⌘V watcher with instant LAN, Relay & iCloud toggle pills.",
+          desc: "Background ⌘C → ⌘V watcher, native launch-at-login, instant LAN/Relay/iCloud toggle pills & Pull-All.",
         },
         {
           title: "iOS & iPadOS Native",
           tag: "Liquid Glass",
-          desc: "Custom Keyboard, Interactive Widgets, Control Center, App Intents & PasteButton.",
+          desc: "Hero Latest Card, Big Bang text splitting, iPad split view, Share Extension, Widgets, Control Center & PasteButton.",
         },
         {
           title: "Windows Tray App",
@@ -187,8 +191,8 @@ export function HomePage() {
 
             <p className="hero-support-1 mx-auto mt-4 max-w-2xl text-[15.5px] leading-[1.7] text-[var(--ink-secondary)] sm:mt-5 sm:text-[18px]">
               {isZh
-                ? "剪存（ClipNest）打通 macOS、iOS/iPadOS、Windows、Android 与鸿蒙 HarmonyOS NEXT。复制即推送、默认 AES-256-GCM 端到端加密，局域网 10–50ms 秒传图文视频，跨网 5G 由开源 Cloudflare 中继接力，三种连接方式随时自由开关。"
-                : "ClipNest bridges macOS, iOS/iPadOS, Windows, Android, and HarmonyOS NEXT under one open-source AES-256-GCM protocol. Push-first 10–50ms LAN sync, 5G Cloudflare Relay, and optional iCloud archive—with instant per-channel toggles."}
+                ? "剪存（ClipNest）打通 macOS、iOS/iPadOS、Windows、Android 与鸿蒙 HarmonyOS NEXT。复制即推送、默认 AES-256-GCM 端到端加密，局域网 10–50ms 秒传图文视频，跨网 5G 可由自托管开源 Cloudflare 中继接力，三种连接方式随时自由开关。"
+                : "ClipNest bridges macOS, iOS/iPadOS, Windows, Android, and HarmonyOS NEXT under one open-source AES-256-GCM protocol. Push-first 10–50ms LAN sync, self-hosted 5G Cloudflare Relay, and optional Apple iCloud KVS/CloudKit sync—with instant per-channel toggles."}
             </p>
 
             {/* Primary CTAs */}
@@ -388,7 +392,9 @@ export function HomePage() {
               <div className="mt-6 rounded-2xl border border-[var(--hairline)] bg-[var(--bg-canvas)] p-4">
                 <div className="flex items-center justify-between rounded-xl bg-[var(--bg-surface)] px-3 py-2 border border-[var(--hairline)]">
                   <span className="text-[12px] font-semibold text-[var(--ink)]">
-                    {isZh ? "Keychain / DPAPI / 口令派生主密钥" : "Keychain / DPAPI / Passphrase Master Key"}
+                    {isZh
+                      ? "Keychain / DPAPI / 口令派生主密钥"
+                      : "Keychain / DPAPI / Passphrase Master Key"}
                   </span>
                   <span className="font-code text-[11px] font-bold text-[var(--action)]">
                     256-bit
@@ -466,8 +472,8 @@ export function HomePage() {
                   </h3>
                   <p className="mt-3 text-[14.5px] sm:text-[15.5px] leading-[1.7] text-[#a1a1a1]">
                     {isZh
-                      ? "除了文本、链接与色值，剪存还支持图片与视频（MP4 / MOV / M4V）的端到端分片加密传输。中继媒体密文单文件上限为 SQLite 16 MiB 或 R2 50 MiB，1 小时后过期。中继代码位于仓库 Relay/ 目录，可部署到你自己的 Cloudflare 账号。"
-                      : "Beyond text, URLs, and color swatches, ClipNest encrypts and streams images and videos (MP4/MOV/M4V) in chunks. The relay limits each encrypted media file to 16 MiB with SQLite or 50 MiB with R2 and expires it after 1 hour. The relay code lives in Relay/ and can be deployed to your own Cloudflare account."}
+                      ? "除了文本、链接与色值，剪存还支持图片与视频（MP4 / MOV / M4V）的端到端分片加密传输。中继媒体密文单文件上限为 SQLite 16 MiB 或 R2 50 MiB，1 小时后过期。正式版不内置默认中继地址，开源中继代码位于仓库 Relay/ 目录，可快速部署到你自己的 Cloudflare 账号。"
+                      : "Beyond text, URLs, and color swatches, ClipNest encrypts and streams images and videos (MP4/MOV/M4V) in chunks. The relay limits each encrypted media file to 16 MiB with SQLite or 50 MiB with R2 and expires it after 1 hour. Release builds ship with no embedded default relay URL—deploy Relay/ to your own Cloudflare account in under a minute."}
                   </p>
 
                   <div className="mt-6 flex flex-wrap gap-2.5">

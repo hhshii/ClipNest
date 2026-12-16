@@ -256,8 +256,8 @@ export function SiteLayout({ active, children }: SiteLayoutProps) {
                 </div>
                 <div className="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
                   {isZh
-                    ? `专为 ${SITE_CONFIG.minMacOS}+ 与 ${SITE_CONFIG.minIOS}+ 打造 · 三层互补加密同步`
-                    : `Built for ${SITE_CONFIG.minMacOS}+ & ${SITE_CONFIG.minIOS}+ · Three-Tier Encrypted Sync`}
+                    ? `${SITE_CONFIG.minMacOS}+ · ${SITE_CONFIG.minIOS}+ · Windows 10+ · Android 8+ · 鸿蒙 NEXT · 三层互补加密同步`
+                    : `${SITE_CONFIG.minMacOS}+ · iOS/iPadOS 18+ · Windows 10+ · Android 8+ · ${SITE_CONFIG.minHarmony} · Three-Tier E2EE Sync`}
                 </div>
               </div>
             </div>

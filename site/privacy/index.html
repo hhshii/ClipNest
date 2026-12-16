@@ -7,7 +7,7 @@
     <title>隐私政策 · Privacy Policy — ClipNest 剪存</title>
     <meta
       name="description"
-      content="ClipNest 剪存隐私政策：默认 AES-256-GCM 端到端加密，密钥仅保存在您的 iCloud Keychain，中继短期存储密文和路由元数据，自动屏蔽密码管理器敏感剪贴板，无账号追踪与第三方 SDK。"
+      content="ClipNest 剪存隐私政策：覆盖 macOS、iOS/iPadOS、Windows、Android 与鸿蒙，默认 AES-256-GCM 端到端加密，密钥由各平台原生安全库托管，支持自托管中继，自动屏蔽密码管理器敏感剪贴板，无账号追踪与第三方 SDK。"
     />
     <meta property="og:type" content="article" />
     <meta property="og:title" content="ClipNest 隐私政策 · Privacy Policy" />
@@ -34,20 +34,24 @@
       >
         <h1>ClipNest Privacy Policy / 隐私政策</h1>
         <p>
-          <strong>Zero Plaintext Collection & End-to-End Encryption:</strong> ClipNest encrypts all
-          synced clipboard text, images, and videos on your device with AES-256-GCM before anything
-          leaves your Mac or iPhone. Encryption keys are stored solely in your iCloud Keychain (or
-          derived from your own passphrase) and never touch any developer server. The optional
-          Cloudflare Workers relay briefly persists ciphertext and routing metadata and can be
-          self-hosted. ClipNest has no user accounts, no analytics, and no third-party tracking
-          SDKs.
+          <strong>Zero Plaintext Collection & End-to-End Encryption:</strong> ClipNest (macOS,
+          iOS/iPadOS, Windows, Android, and HarmonyOS NEXT) encrypts all synced clipboard text,
+          images, and videos on your device with AES-256-GCM before anything leaves it. Encryption
+          keys are stored solely in your platform’s native secure vault (iCloud Keychain, Windows
+          DPAPI, Android Keystore, or HarmonyOS AssetStore) or derived locally from your own
+          passphrase (PBKDF2-HMAC-SHA256) and never touch any developer server. Release builds embed
+          no default relay URL—you configure your own self-hosted Cloudflare Workers relay, which
+          briefly persists ciphertext and routing metadata. ClipNest has no user accounts, no
+          analytics, and no third-party tracking SDKs.
         </p>
         <p>
-          <strong>零明文收集与默认端到端加密：</strong
-          >剪存（ClipNest）在任何文本、图片或视频离开您的 Mac 或 iPhone 前，均在端侧使用 AES-256-GCM
-          完成加密。主密钥仅存放在您的 iCloud Keychain
-          中（或由自定义口令派生），永不上传开发者服务器；可选加密中继短期存储密文和路由元数据，支持完全自托管，无账号体系、无统计追踪、无第三方
-          SDK。
+          <strong>零明文收集与默认端到端加密：</strong>剪存（ClipNest，覆盖
+          macOS、iOS/iPadOS、Windows、Android 与鸿蒙 HarmonyOS
+          NEXT）在任何文本、图片或视频离开您的设备前，均在端侧使用 AES-256-GCM
+          完成加密。主密钥仅存放在各平台原生安全库（iCloud Keychain / Windows DPAPI / Android
+          Keystore / HarmonyOS
+          AssetStore）或由自定义口令本地派生，永不上传开发者服务器；正式版不内置默认中继地址，支持自托管
+          Cloudflare Workers 加密中继，无账号体系、无统计追踪、无第三方 SDK。
         </p>
         <p>
           Contact / 联系方式: <a href="mailto:sngfw123@gmail.com">sngfw123@gmail.com</a> ·

@@ -217,8 +217,8 @@ const SOURCE_NODES: {
     id: "iphone",
     nameZh: "iPhone",
     nameEn: "iPhone",
-    subZh: "小组件 · 分享 · 键盘",
-    subEn: "Widget · Share · Keyboard",
+    subZh: "小组件 · 分享 · 控制中心",
+    subEn: "Widget · Share · Control Center",
     icon: "phone",
   },
 ];
@@ -249,10 +249,10 @@ const STRATEGY_NODES: {
   },
   {
     id: "icloud",
-    nameZh: "iCloud 私有归档",
-    nameEn: "iCloud Archive",
-    subZh: "Apple CloudKit · 收藏恢复",
-    subEn: "Apple CloudKit · Restore",
+    nameZh: "iCloud 实时与归档",
+    nameEn: "iCloud KVS & Archive",
+    subZh: "KVS 实时 + CloudKit 归档",
+    subEn: "KVS Realtime + CloudKit",
     tone: "amber",
   },
 ];
@@ -269,8 +269,8 @@ const TARGET_NODES: {
     id: "dst-apple",
     nameZh: "iPhone / iPad",
     nameEn: "iPhone / iPad",
-    subZh: "自定义键盘 · 小组件 · iCloud",
-    subEn: "Keyboard · Widget · iCloud",
+    subZh: "大爆炸分词 · 小组件 · iCloud",
+    subEn: "Big Bang · Widget · iCloud",
     icon: "tablet",
   },
   {

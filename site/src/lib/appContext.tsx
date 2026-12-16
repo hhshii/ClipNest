@@ -20,8 +20,8 @@ export const SITE_CONFIG = {
   issuesUrl: "https://github.com/hhshii/ClipNest/issues",
   supportEmail: "sngfw123@gmail.com",
   developerName: "Fawen",
-  effectiveDateZh: "2026 年 12 月 16 日",
-  effectiveDateEn: "December 16, 2026",
+  effectiveDateZh: "2026 年 12 月 17 日",
+  effectiveDateEn: "December 17, 2026",
 } as const;
 
 interface AppContextValue {
