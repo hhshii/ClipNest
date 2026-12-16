@@ -1,6 +1,7 @@
 import AppKit
 import ClipNestCore
 import OSLog
+import ServiceManagement
 import SwiftUI
 
 private let syncLogger = Logger(subsystem: "app.fawen.clipnest", category: "mac-sync")
@@ -71,6 +72,8 @@ final class MacAppViewModel {
     var relayEnabled: Bool
     var relayURL: String
     var cloudKitEnabled: Bool
+    var launchAtLoginEnabled = false
+    var launchAtLoginRequiresApproval = false
     var passphraseInput = ""
     private(set) var appliedRelayURL: String
 
@@ -122,6 +125,7 @@ final class MacAppViewModel {
         self.coordinator = initialCoordinator
         self.cloudKitTransport = initialCloudKit
         self.statusText = "同步就绪：\(prefs.activeChannelsSummary)"
+        self.refreshLaunchAtLoginStatus()
 
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
@@ -392,6 +396,47 @@ final class MacAppViewModel {
         pb.setString(roomFingerprint, forType: .string)
         monitor.markCurrentPasteboardHandled()
         statusText = "已复制房间指纹 \(roomFingerprint)"
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            launchAtLoginEnabled = true
+            launchAtLoginRequiresApproval = false
+        case .requiresApproval:
+            launchAtLoginEnabled = true
+            launchAtLoginRequiresApproval = true
+        case .notRegistered, .notFound:
+            launchAtLoginEnabled = false
+            launchAtLoginRequiresApproval = false
+        @unknown default:
+            launchAtLoginEnabled = false
+            launchAtLoginRequiresApproval = false
+        }
+    }
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            refreshLaunchAtLoginStatus()
+            if launchAtLoginRequiresApproval {
+                statusText = "请在「系统设置 → 登录项」中允许剪存开机启动"
+            } else {
+                statusText = launchAtLoginEnabled ? "已开启开机自动启动" : "已关闭开机自动启动"
+            }
+        } catch {
+            refreshLaunchAtLoginStatus()
+            statusText = "开机启动设置失败：\(error.localizedDescription)"
+            syncLogger.error("Failed to update SMAppService.mainApp (\(enabled, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    func openLoginItemsSettings() {
+        SMAppService.openSystemSettingsLoginItems()
     }
 
     func thumbnailImage(for item: ClipItem) -> NSImage? {
@@ -1111,6 +1156,18 @@ private struct MacSyncSettingsView: View {
         )
     }
 
+    private var launchAtLoginBinding: Binding<Bool> {
+        Binding(
+            get: { viewModel.launchAtLoginEnabled },
+            set: { viewModel.setLaunchAtLogin($0) }
+        )
+    }
+
+    private var launchAtLoginStatus: (String, Color) {
+        if viewModel.launchAtLoginRequiresApproval { return ("需系统允许", .orange) }
+        return viewModel.launchAtLoginEnabled ? ("已开启", .green) : ("已关闭", .secondary)
+    }
+
     private var lanStatus: (String, Color) {
         guard viewModel.lanEnabled else { return ("已关闭", .secondary) }
         return viewModel.runtimeStatus.lanConnected ? ("已连接", .green) : ("等待设备", .orange)
@@ -1239,6 +1296,34 @@ private struct MacSyncSettingsView: View {
 
                 Divider()
 
+                Text("通用设置")
+                    .font(.caption.weight(.semibold))
+
+                ChannelSettingCard(
+                    icon: "power",
+                    title: "开机自动启动",
+                    subtitle: "登录 macOS 后自动在菜单栏后台常驻",
+                    statusLabel: launchAtLoginStatus.0,
+                    statusColor: launchAtLoginStatus.1,
+                    isOn: launchAtLoginBinding
+                ) {
+                    if viewModel.launchAtLoginRequiresApproval {
+                        HStack {
+                            Text("需要在系统「登录项与扩展」中允许剪存。")
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                            Spacer()
+                            Button("打开系统设置") {
+                                viewModel.openLoginItemsSettings()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+
+                Divider()
+
                 HStack {
                     Text("多设备配对（房间指纹：\(viewModel.roomFingerprint)）")
                         .font(.caption.weight(.semibold))
@@ -1291,6 +1376,9 @@ private struct MacSyncSettingsView: View {
             }
             .padding(.trailing, 2)
         }
-        .frame(height: 365)
+        .frame(height: 390)
+        .onAppear {
+            viewModel.refreshLaunchAtLoginStatus()
+        }
     }
 }
