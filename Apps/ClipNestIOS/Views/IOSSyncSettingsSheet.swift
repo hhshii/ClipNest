@@ -10,8 +10,9 @@ struct IOSSyncSettingsSheet: View {
     @State private var showDebugSection = false
     @State private var copiedTarget: CopiedTarget?
     @State private var feedbackTrigger = 0
+    @State private var selectionTrigger = 0
     @State private var isCleaningICloud = false
-    @State private var cleanupFeedbackMessage: String?
+    @State private var cleanupFeedback: CleanupFeedback?
     @State private var expandedChannels: Set<SyncChannelKind> = []
 
     private struct InlineFeedback: Equatable, Identifiable {
@@ -19,9 +20,24 @@ struct IOSSyncSettingsSheet: View {
         let message: String
     }
 
+    private struct CleanupFeedback: Equatable, Identifiable {
+        enum Tone: Equatable {
+            case running
+            case success
+            case warning
+            case info
+        }
+
+        let id = UUID()
+        let tone: Tone
+        let message: String
+    }
+
     private enum CopiedTarget: Equatable {
         case fingerprint
         case syncKey
+        case importedKey
+        case passphrase
         case diagnostics
     }
 
@@ -104,14 +120,68 @@ struct IOSSyncSettingsSheet: View {
         draft.relayURL.trimmingCharacters(in: .whitespacesAndNewlines) == AppGroupConfig.defaultRelayURLString
     }
 
+    private var canApplyPassphrase: Bool {
+        !passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    private func animatedBinding<Value>(
+        _ binding: Binding<Value>,
+        motion: Animation = ClipMotion.fluid,
+        haptic: Bool = false
+    ) -> Binding<Value> {
+        Binding(
+            get: { binding.wrappedValue },
+            set: { newValue in
+                withAnimation(ClipMotion.adaptive(motion, reduceMotion: reduceMotion)) {
+                    binding.wrappedValue = newValue
+                }
+                if haptic {
+                    selectionTrigger += 1
+                }
+            }
+        )
+    }
+
+    private func channelEnabledBinding(for channel: SyncChannelKind) -> Binding<Bool> {
+        Binding(
+            get: {
+                switch channel {
+                case .lan: return draft.lanEnabled
+                case .relay: return draft.relayEnabled
+                case .cloudKit: return draft.cloudKitEnabled
+                }
+            },
+            set: { enabled in
+                withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
+                    switch channel {
+                    case .lan:
+                        draft.lanEnabled = enabled
+                        if !enabled { expandedChannels.remove(.lan) }
+                    case .relay:
+                        draft.relayEnabled = enabled
+                        if !enabled {
+                            expandedChannels.remove(.relay)
+                        } else if draft.normalizedRelayURL == nil {
+                            expandedChannels.insert(.relay)
+                        }
+                    case .cloudKit:
+                        draft.cloudKitEnabled = enabled
+                        if !enabled { expandedChannels.remove(.cloudKit) }
+                    }
+                }
+            }
+        )
+    }
+
     private func toggleChannelExpansion(_ channel: SyncChannelKind) {
-        withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
+        withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
             if expandedChannels.contains(channel) {
                 expandedChannels.remove(channel)
             } else {
                 expandedChannels.insert(channel)
             }
         }
+        selectionTrigger += 1
     }
 
     @ViewBuilder
@@ -122,44 +192,59 @@ struct IOSSyncSettingsSheet: View {
         subtitle: String?,
         isOn: Binding<Bool>
     ) -> some View {
+        let enabled = isOn.wrappedValue
         let isExpanded = expandedChannels.contains(channel)
+        let isInvalidRelay = channel == .relay && draft.normalizedRelayURL == nil
+
         HStack(spacing: 10) {
             Button {
-                guard isOn.wrappedValue else { return }
+                guard enabled else { return }
                 toggleChannelExpansion(channel)
             } label: {
                 HStack(spacing: 10) {
                     Image(systemName: icon)
                         .font(.subheadline.weight(.medium))
-                        .foregroundStyle(isOn.wrappedValue ? Color.accentColor : .secondary)
+                        .foregroundStyle(enabled ? Color.accentColor : .secondary)
+                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .symbolEffectsRemoved(reduceMotion)
                         .frame(width: 22)
 
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title)
                             .foregroundStyle(.primary)
-                        if isOn.wrappedValue, let subtitle {
+                        if enabled, let subtitle {
                             Text(subtitle)
                                 .font(.caption)
-                                .foregroundStyle(
-                                    (channel == .relay && draft.normalizedRelayURL == nil) ? Color.orange : Color.secondary
-                                )
+                                .foregroundStyle(isInvalidRelay ? Color.orange : Color.secondary)
+                                .contentTransition(.interpolate)
                                 .lineLimit(1)
+                                .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                         }
                     }
 
                     Spacer(minLength: 4)
 
-                    if isOn.wrappedValue {
+                    if enabled {
                         Image(systemName: "chevron.right")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.tertiary)
                             .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                            .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.65))
                     }
                 }
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
-            .accessibilityHint(isOn.wrappedValue ? "轻点展开或收起配置" : "")
+            .buttonStyle(
+                ScalePressButtonStyle(
+                    pressedScale: enabled ? 0.985 : 1.0,
+                    pressedOpacity: enabled ? 0.86 : 1.0
+                )
+            )
+            .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: isExpanded)
+            .animation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion), value: enabled)
+            .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: subtitle)
+            .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: isInvalidRelay)
+            .accessibilityHint(enabled ? "轻点展开或收起配置" : "")
 
             Toggle("", isOn: isOn)
                 .labelsHidden()
@@ -195,20 +280,24 @@ struct IOSSyncSettingsSheet: View {
                         onCopyFingerprint()
                         triggerCopied(.fingerprint, message: "已复制房间指纹 \(roomFingerprint)")
                     } label: {
+                        let isCopied = copiedTarget == .fingerprint
                         LabeledContent("房间指纹") {
                             HStack(spacing: 6) {
                                 Text(roomFingerprint)
                                     .font(.callout.monospaced())
-                                    .foregroundStyle(.secondary)
-                                Image(systemName: copiedTarget == .fingerprint ? "checkmark" : "doc.on.doc")
+                                    .foregroundStyle(isCopied ? Color.green : .secondary)
+                                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
                                     .font(.caption.weight(.semibold))
-                                    .foregroundStyle(copiedTarget == .fingerprint ? Color.green : Color.accentColor)
+                                    .foregroundStyle(isCopied ? Color.green : Color.accentColor)
                                     .contentTransition(.symbolEffect(.replace.downUp))
                                     .symbolEffectsRemoved(reduceMotion)
                             }
                         }
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(ScalePressButtonStyle(pressedScale: 0.985, pressedOpacity: 0.86))
                     .foregroundStyle(.primary)
+                    .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: copiedTarget == .fingerprint)
                 }
 
                 Section {
@@ -216,10 +305,14 @@ struct IOSSyncSettingsSheet: View {
                     Toggle("收到远程内容自动写入剪贴板", isOn: $draft.autoWriteRemoteToPasteboard)
 
                     Button {
+                        selectionTrigger += 1
                         onOpenAppSettings()
                     } label: {
                         Label("系统设置：从其他 App 粘贴 → 允许", systemImage: "hand.raised")
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(ScalePressButtonStyle(pressedScale: 0.985, pressedOpacity: 0.86))
                 } header: {
                     Text("自动同步行为")
                 } footer: {
@@ -232,11 +325,11 @@ struct IOSSyncSettingsSheet: View {
                         title: "局域网",
                         icon: draft.lanPreferPeerToPeer ? "dot.radiowaves.left.and.right" : "wifi",
                         subtitle: lanSummarySubtitle,
-                        isOn: $draft.lanEnabled
+                        isOn: channelEnabledBinding(for: .lan)
                     )
 
                     if draft.lanEnabled && expandedChannels.contains(.lan) {
-                        Toggle(isOn: $draft.lanPreferPeerToPeer) {
+                        Toggle(isOn: animatedBinding($draft.lanPreferPeerToPeer, motion: ClipMotion.snappy)) {
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("P2P 优先（不尝试 Wi-Fi）")
                                 Text("开启后仅使用近距离 AWDL 点对点直连，跳过 Wi-Fi / 局域网")
@@ -245,6 +338,7 @@ struct IOSSyncSettingsSheet: View {
                             }
                         }
                         .padding(.leading, 8)
+                        .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                     }
 
                     expandableChannelHeader(
@@ -252,10 +346,11 @@ struct IOSSyncSettingsSheet: View {
                         title: "云中继",
                         icon: draft.relayEnabled ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle",
                         subtitle: relaySummarySubtitle,
-                        isOn: $draft.relayEnabled
+                        isOn: channelEnabledBinding(for: .relay)
                     )
 
                     if draft.relayEnabled && expandedChannels.contains(.relay) {
+                        let isRelayInvalid = draft.normalizedRelayURL == nil
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 8) {
                                 TextField(
@@ -269,26 +364,52 @@ struct IOSSyncSettingsSheet: View {
                                 .font(.callout)
 
                                 if AppGroupConfig.hasDefaultRelayURL && !isDefaultRelayURL {
-                                    Button("默认") {
-                                        draft.relayURL = AppGroupConfig.defaultRelayURLString
+                                    Button {
+                                        withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
+                                            draft.relayURL = AppGroupConfig.defaultRelayURLString
+                                        }
+                                        selectionTrigger += 1
+                                    } label: {
+                                        Text("默认")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundStyle(Color.accentColor)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(Color.accentColor.opacity(0.12), in: Capsule())
                                     }
-                                    .buttonStyle(.borderless)
-                                    .font(.caption.weight(.medium))
+                                    .buttonStyle(ScalePressButtonStyle(pressedScale: 0.93))
+                                    .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.8))
                                 }
                             }
+                            .animation(
+                                ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion),
+                                value: isDefaultRelayURL
+                            )
 
-                            if draft.normalizedRelayURL == nil {
-                                Text("请输入有效的 wss:// 或 https:// 地址。明文 ws:// 和 http:// 仅限本机回环地址。")
+                            Group {
+                                if isRelayInvalid {
+                                    Label(
+                                        "请输入有效的 wss:// 或 https:// 地址。明文 ws:// 和 http:// 仅限本机回环地址。",
+                                        systemImage: "exclamationmark.triangle.fill"
+                                    )
                                     .font(.caption)
                                     .foregroundStyle(.orange)
-                            } else {
-                                Text("跨网络实时转发密文，所有内容均在本机 AES-256-GCM 加密后再发出；此地址会自动通过 iCloud 同步至你的其他 Apple 设备。")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
+                                    .transition(ClipTransition.softScale(reduceMotion: reduceMotion, scale: 0.98, anchor: .leading))
+                                } else {
+                                    Text("跨网络实时转发密文，所有内容均在本机 AES-256-GCM 加密后再发出；此地址会自动通过 iCloud 同步至你的其他 Apple 设备。")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .transition(ClipTransition.softScale(reduceMotion: reduceMotion, scale: 0.98, anchor: .leading))
+                                }
                             }
+                            .animation(
+                                ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
+                                value: isRelayInvalid
+                            )
                         }
                         .padding(.leading, 8)
                         .padding(.vertical, 2)
+                        .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                     }
 
                     expandableChannelHeader(
@@ -296,7 +417,7 @@ struct IOSSyncSettingsSheet: View {
                         title: "iCloud",
                         icon: draft.cloudKitEnabled ? "icloud.fill" : "icloud",
                         subtitle: "自动清理：\(draft.iCloudCleanupPolicy.summaryText)",
-                        isOn: $draft.cloudKitEnabled
+                        isOn: channelEnabledBinding(for: .cloudKit)
                     )
 
                     if draft.cloudKitEnabled && expandedChannels.contains(.cloudKit) {
@@ -304,7 +425,10 @@ struct IOSSyncSettingsSheet: View {
                             Text("自动清理")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                            Picker("清理方式", selection: $draft.iCloudCleanupPolicy.mode) {
+                            Picker(
+                                "清理方式",
+                                selection: animatedBinding($draft.iCloudCleanupPolicy.mode, motion: ClipMotion.fluid, haptic: true)
+                            ) {
                                 ForEach(ICloudCleanupMode.allCases, id: \.self) { mode in
                                     Text(mode.displayName).tag(mode)
                                 }
@@ -316,45 +440,76 @@ struct IOSSyncSettingsSheet: View {
                         }
                         .padding(.leading, 8)
                         .padding(.vertical, 2)
+                        .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
 
                         if draft.iCloudCleanupPolicy.mode == .byCount {
-                            Picker("保留最新", selection: $draft.iCloudCleanupPolicy.maxCount) {
+                            Picker(
+                                "保留最新",
+                                selection: animatedBinding($draft.iCloudCleanupPolicy.maxCount, motion: ClipMotion.snappy)
+                            ) {
                                 ForEach(iCloudCountOptions, id: \.self) { count in
                                     Text("\(count) 条").tag(count)
                                 }
                             }
                             .padding(.leading, 8)
+                            .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                         } else if draft.iCloudCleanupPolicy.mode == .byDays {
-                            Picker("保留最近", selection: $draft.iCloudCleanupPolicy.maxDays) {
+                            Picker(
+                                "保留最近",
+                                selection: animatedBinding($draft.iCloudCleanupPolicy.maxDays, motion: ClipMotion.snappy)
+                            ) {
                                 ForEach(iCloudDaysOptions, id: \.self) { days in
                                     Text("\(days) 天").tag(days)
                                 }
                             }
                             .padding(.leading, 8)
+                            .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                         }
 
                         if draft.iCloudCleanupPolicy.isEnabled {
-                            VStack(alignment: .leading, spacing: 4) {
+                            VStack(alignment: .leading, spacing: 6) {
                                 Button {
                                     triggerImmediateICloudCleanup()
                                 } label: {
-                                    HStack {
-                                        Label("立即清理 iCloud 旧记录", systemImage: "trash.slash")
+                                    HStack(spacing: 8) {
+                                        Label {
+                                            Text(isCleaningICloud ? "正在清理 iCloud 旧记录…" : "立即清理 iCloud 旧记录")
+                                                .contentTransition(.interpolate)
+                                        } icon: {
+                                            Image(systemName: cleanupButtonSymbol)
+                                                .foregroundStyle(cleanupButtonTint)
+                                                .contentTransition(.symbolEffect(.replace.downUp))
+                                                .symbolEffectsRemoved(reduceMotion)
+                                        }
                                         Spacer()
                                         if isCleaningICloud {
                                             ProgressView()
+                                                .controlSize(.small)
+                                                .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.72))
                                         }
                                     }
+                                    .contentShape(Rectangle())
                                 }
+                                .buttonStyle(ScalePressButtonStyle(pressedScale: 0.985, pressedOpacity: 0.86))
                                 .disabled(isCleaningICloud)
 
-                                if let cleanupFeedbackMessage {
-                                    Text(cleanupFeedbackMessage)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
+                                if let cleanupFeedback {
+                                    HStack(spacing: 5) {
+                                        Image(systemName: cleanupFeedbackSymbol(for: cleanupFeedback.tone))
+                                            .font(.caption2.weight(.semibold))
+                                            .foregroundStyle(cleanupFeedbackColor(for: cleanupFeedback.tone))
+                                        Text(cleanupFeedback.message)
+                                            .font(.caption)
+                                            .foregroundStyle(cleanupFeedbackColor(for: cleanupFeedback.tone))
+                                    }
+                                    .id(cleanupFeedback.id)
+                                    .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                                 }
                             }
                             .padding(.leading, 8)
+                            .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: isCleaningICloud)
+                            .animation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion), value: cleanupFeedback?.id)
+                            .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                         }
                     }
                 } header: {
@@ -371,12 +526,38 @@ struct IOSSyncSettingsSheet: View {
                                 applyPassphraseIfValid()
                             }
 
-                        Button("应用") {
+                        let isApplied = copiedTarget == .passphrase
+                        Button {
                             applyPassphraseIfValid()
+                        } label: {
+                            HStack(spacing: 4) {
+                                if isApplied {
+                                    Image(systemName: "checkmark")
+                                        .font(.caption.weight(.bold))
+                                        .contentTransition(.symbolEffect(.replace.downUp))
+                                        .symbolEffectsRemoved(reduceMotion)
+                                        .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.65))
+                                }
+                                Text(isApplied ? "已应用" : "应用")
+                                    .font(.subheadline.weight(.semibold))
+                                    .contentTransition(.interpolate)
+                            }
+                            .foregroundStyle(
+                                isApplied || canApplyPassphrase ? Color.white : Color.secondary
+                            )
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(
+                                isApplied
+                                    ? Color.green
+                                    : (canApplyPassphrase ? Color.accentColor : Color(.tertiarySystemFill)),
+                                in: Capsule()
+                            )
                         }
-                        .buttonStyle(.borderless)
-                        .fontWeight(.semibold)
-                        .disabled(passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .buttonStyle(ScalePressButtonStyle(pressedScale: 0.93))
+                        .disabled(!canApplyPassphrase && !isApplied)
+                        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: canApplyPassphrase)
+                        .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: isApplied)
                     }
                     .alignmentGuide(.listRowSeparatorLeading) { dimensions in
                         dimensions[.leading]
@@ -386,29 +567,46 @@ struct IOSSyncSettingsSheet: View {
                         onCopyKey()
                         triggerCopied(.syncKey, message: "已复制同步密钥到剪贴板")
                     } label: {
+                        let isCopied = copiedTarget == .syncKey
                         Label {
-                            Text(copiedTarget == .syncKey ? "已复制同步密钥" : "复制同步密钥")
+                            Text(isCopied ? "已复制同步密钥" : "复制同步密钥")
+                                .foregroundStyle(isCopied ? Color.green : .primary)
+                                .contentTransition(.interpolate)
                         } icon: {
-                            Image(systemName: copiedTarget == .syncKey ? "checkmark" : "key")
-                                .foregroundStyle(copiedTarget == .syncKey ? Color.green : Color.accentColor)
+                            Image(systemName: isCopied ? "checkmark" : "key")
+                                .foregroundStyle(isCopied ? Color.green : Color.accentColor)
                                 .contentTransition(.symbolEffect(.replace.downUp))
                                 .symbolEffectsRemoved(reduceMotion)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(ScalePressButtonStyle(pressedScale: 0.985, pressedOpacity: 0.86))
+                    .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: copiedTarget == .syncKey)
                     .alignmentGuide(.listRowSeparatorLeading) { dimensions in
                         dimensions[.leading]
                     }
 
                     HStack(spacing: 12) {
-                        Label("从剪贴板导入密钥", systemImage: "square.and.arrow.down")
-                            .foregroundStyle(.primary)
+                        let isImported = copiedTarget == .importedKey
+                        Label {
+                            Text(isImported ? "已尝试导入密钥" : "从剪贴板导入密钥")
+                                .foregroundStyle(isImported ? Color.green : .primary)
+                                .contentTransition(.interpolate)
+                        } icon: {
+                            Image(systemName: isImported ? "checkmark" : "square.and.arrow.down")
+                                .foregroundStyle(isImported ? Color.green : Color.accentColor)
+                                .contentTransition(.symbolEffect(.replace.downUp))
+                                .symbolEffectsRemoved(reduceMotion)
+                        }
+                        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: isImported)
 
                         Spacer()
 
                         PasteButton(payloadType: String.self) { strings in
                             if let first = strings.first {
                                 onImportKey(first)
-                                showInlineFeedback("已尝试导入剪贴板中的密钥")
+                                triggerCopied(.importedKey, message: "已尝试导入剪贴板中的密钥")
                             }
                         }
                         .labelStyle(.titleAndIcon)
@@ -421,29 +619,37 @@ struct IOSSyncSettingsSheet: View {
                 } header: {
                     Text("多设备端到端加密配对")
                 } footer: {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 8) {
                         if let inlineFeedback {
                             Label(inlineFeedback.message, systemImage: "checkmark.circle.fill")
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(.green)
-                                .transition(
-                                    reduceMotion
-                                        ? .opacity
-                                        : .move(edge: .top).combined(with: .opacity)
-                                )
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(Color.green.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 10)
+                                        .strokeBorder(Color.green.opacity(0.24), lineWidth: 0.75)
+                                }
+                                .id(inlineFeedback.id)
+                                .transition(ClipTransition.banner(reduceMotion: reduceMotion, edge: .top))
                         }
                         Text("若 Mac 与 iPhone / iPad 的「房间指纹」不一致，在两端输入相同口令，或一端复制密钥、另一端点击粘贴导入即可立即互通。")
                     }
-                    .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: inlineFeedback?.id)
+                    .animation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion), value: inlineFeedback?.id)
                 }
 
                 Section {
-                    DisclosureGroup("Debug 调试信息", isExpanded: $showDebugSection) {
+                    DisclosureGroup(
+                        "Debug 调试信息",
+                        isExpanded: animatedBinding($showDebugSection, motion: ClipMotion.fluid, haptic: true)
+                    ) {
                         LabeledContent("连接状态") {
                             Text("局域网 \(runtimeStatus.lanConnected ? "✓ (\(runtimeStatus.lanDetails.shortLabel))" : "✗") · 云中继 \(runtimeStatus.relayConnected ? "✓" : "✗") · iCloud \(runtimeStatus.cloudKitAvailable ? "✓" : "✗")")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.trailing)
+                                .contentTransition(.interpolate)
                         }
                         if runtimeStatus.lanConnected {
                             LabeledContent("局域网链路") {
@@ -451,75 +657,91 @@ struct IOSSyncSettingsSheet: View {
                                     ? ""
                                     : " · \(runtimeStatus.lanDetails.interfaceNames.joined(separator: ", "))"
                                 Text("\(runtimeStatus.lanDetails.detailLabel)（\(runtimeStatus.lanDetails.readyPeerCount) 台\(ifaces)）")
-                                    .font(.caption)
+                                    .font(.caption.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.trailing)
+                                    .contentTransition(.numericText())
                             }
+                            .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                         }
                         LabeledContent("iCloud 账户") {
                             Text(iCloudDiagnostics.accountStatus)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.trailing)
+                                .contentTransition(.interpolate)
                         }
                         LabeledContent("iCloud 缓存") {
                             Text("\(iCloudDiagnostics.kvsKeyCount) 条")
                                 .font(.callout.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .contentTransition(.numericText())
-                                .animation(
-                                    ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion),
-                                    value: iCloudDiagnostics.kvsKeyCount
-                                )
                         }
                         LabeledContent("自动清理") {
                             Text(draft.iCloudCleanupPolicy.summaryText)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.trailing)
+                                .contentTransition(.interpolate)
                         }
                         LabeledContent("最近清理") {
                             Text(iCloudDiagnostics.lastCleanupResult)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.trailing)
+                                .contentTransition(.interpolate)
                         }
                         LabeledContent("最近上传") {
                             Text(iCloudDiagnostics.lastUploadResult)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.trailing)
+                                .contentTransition(.interpolate)
                         }
                         LabeledContent("最近拉取") {
                             Text(iCloudDiagnostics.lastPullResult)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .multilineTextAlignment(.trailing)
+                                .contentTransition(.interpolate)
                         }
                         Button {
                             onCopyDiagnostics()
                             triggerCopied(.diagnostics, message: "已复制调试信息")
                         } label: {
+                            let isCopied = copiedTarget == .diagnostics
                             Label {
-                                Text(copiedTarget == .diagnostics ? "已复制调试信息" : "复制调试信息")
+                                Text(isCopied ? "已复制调试信息" : "复制调试信息")
+                                    .foregroundStyle(isCopied ? Color.green : .primary)
+                                    .contentTransition(.interpolate)
                             } icon: {
-                                Image(systemName: copiedTarget == .diagnostics ? "checkmark" : "doc.on.doc")
-                                    .foregroundStyle(copiedTarget == .diagnostics ? Color.green : Color.accentColor)
+                                Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
+                                    .foregroundStyle(isCopied ? Color.green : Color.accentColor)
                                     .contentTransition(.symbolEffect(.replace.downUp))
                                     .symbolEffectsRemoved(reduceMotion)
                             }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(ScalePressButtonStyle(pressedScale: 0.985, pressedOpacity: 0.86))
+                        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: copiedTarget == .diagnostics)
                     }
+                    .animation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion), value: runtimeStatus)
+                    .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: iCloudDiagnostics)
+                    .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: draft.iCloudCleanupPolicy)
                 }
             }
             .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
+                    Button("取消") {
+                        dismiss()
+                    }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("保存") {
+                        feedbackTrigger += 1
                         onSave(draft)
                         dismiss()
                     }
@@ -527,42 +749,24 @@ struct IOSSyncSettingsSheet: View {
                 }
             }
             .sensoryFeedback(.success, trigger: feedbackTrigger)
+            .sensoryFeedback(.selection, trigger: selectionTrigger)
             .onAppear {
                 if draft.relayEnabled && draft.normalizedRelayURL == nil {
                     expandedChannels.insert(.relay)
                 }
             }
-            .onChange(of: draft.lanEnabled) { _, enabled in
-                if !enabled {
-                    withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
-                        _ = expandedChannels.remove(.lan)
-                    }
-                }
-            }
-            .onChange(of: draft.relayEnabled) { _, enabled in
-                withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
-                    if !enabled {
-                        _ = expandedChannels.remove(.relay)
-                    } else if draft.normalizedRelayURL == nil {
-                        _ = expandedChannels.insert(.relay)
-                    }
-                }
-            }
-            .onChange(of: draft.cloudKitEnabled) { _, enabled in
-                if !enabled {
-                    withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
-                        _ = expandedChannels.remove(.cloudKit)
-                    }
-                }
-            }
             .onChange(of: syncedCleanupPolicy) { oldSynced, newSynced in
                 if draft.iCloudCleanupPolicy == oldSynced {
-                    draft.iCloudCleanupPolicy = newSynced
+                    withAnimation(ClipMotion.adaptive(ClipMotion.smooth, reduceMotion: reduceMotion)) {
+                        draft.iCloudCleanupPolicy = newSynced
+                    }
                 }
             }
             .onChange(of: syncedRelayURL) { oldSynced, newSynced in
                 if draft.relayURL == oldSynced {
-                    draft.relayURL = newSynced
+                    withAnimation(ClipMotion.adaptive(ClipMotion.smooth, reduceMotion: reduceMotion)) {
+                        draft.relayURL = newSynced
+                    }
                 }
             }
             .task(id: inlineFeedback?.id) {
@@ -570,30 +774,76 @@ struct IOSSyncSettingsSheet: View {
                 try? await Task.sleep(for: .seconds(3.0))
                 guard !Task.isCancelled else { return }
                 if inlineFeedback?.id == current.id {
-                    withAnimation(ClipMotion.adaptive(ClipMotion.smooth, reduceMotion: reduceMotion)) {
+                    withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
                         inlineFeedback = nil
                     }
                 }
             }
             .task(id: copiedTarget) {
                 guard copiedTarget != nil else { return }
-                try? await Task.sleep(for: .seconds(1.5))
+                try? await Task.sleep(for: .seconds(1.6))
                 guard !Task.isCancelled else { return }
                 withAnimation(ClipMotion.adaptive(ClipMotion.smooth, reduceMotion: reduceMotion)) {
                     copiedTarget = nil
+                }
+            }
+            .task(id: cleanupFeedback?.id) {
+                guard let current = cleanupFeedback, current.tone != .running else { return }
+                try? await Task.sleep(for: .seconds(5.0))
+                guard !Task.isCancelled else { return }
+                if cleanupFeedback?.id == current.id {
+                    withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
+                        cleanupFeedback = nil
+                    }
                 }
             }
         }
         .presentationSizing(.form)
     }
 
+    private var cleanupButtonSymbol: String {
+        if isCleaningICloud { return "trash.slash" }
+        switch cleanupFeedback?.tone {
+        case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        default: return "trash.slash"
+        }
+    }
+
+    private var cleanupButtonTint: Color {
+        if isCleaningICloud { return .secondary }
+        switch cleanupFeedback?.tone {
+        case .success: return .green
+        case .warning: return .orange
+        default: return Color.accentColor
+        }
+    }
+
+    private func cleanupFeedbackSymbol(for tone: CleanupFeedback.Tone) -> String {
+        switch tone {
+        case .running: return "clock.arrow.circlepath"
+        case .success: return "checkmark.circle.fill"
+        case .warning: return "exclamationmark.triangle.fill"
+        case .info: return "info.circle.fill"
+        }
+    }
+
+    private func cleanupFeedbackColor(for tone: CleanupFeedback.Tone) -> Color {
+        switch tone {
+        case .running, .info: return .secondary
+        case .success: return .green
+        case .warning: return .orange
+        }
+    }
+
     private func applyPassphraseIfValid() {
         let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         onApplyPassphrase(trimmed)
-        passphrase = ""
-        feedbackTrigger += 1
-        showInlineFeedback("已应用同步口令")
+        withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
+            passphrase = ""
+        }
+        triggerCopied(.passphrase, message: "已应用同步口令")
     }
 
     private func triggerCopied(_ target: CopiedTarget, message: String) {
@@ -605,7 +855,7 @@ struct IOSSyncSettingsSheet: View {
     }
 
     private func showInlineFeedback(_ message: String) {
-        withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
+        withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
             inlineFeedback = InlineFeedback(message: message)
         }
     }
@@ -613,20 +863,57 @@ struct IOSSyncSettingsSheet: View {
     private func triggerImmediateICloudCleanup() {
         guard !isCleaningICloud, draft.iCloudCleanupPolicy.isEnabled else { return }
         let policy = draft.iCloudCleanupPolicy
-        isCleaningICloud = true
-        cleanupFeedbackMessage = "正在清理 iCloud 旧记录…"
+        selectionTrigger += 1
+        withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
+            isCleaningICloud = true
+            cleanupFeedback = CleanupFeedback(tone: .running, message: "正在清理 iCloud 旧记录…")
+        }
         Task {
             let report = await onRunICloudCleanupNow(policy)
-            isCleaningICloud = false
-            feedbackTrigger += 1
+            let resultFeedback: CleanupFeedback
             if let error = report?.errorDescription {
-                cleanupFeedbackMessage = "清理失败：\(error)"
+                resultFeedback = CleanupFeedback(tone: .warning, message: "清理失败：\(error)")
             } else if let report, report.totalDeletedCount > 0 {
-                cleanupFeedbackMessage = "已清理 \(report.totalDeletedCount) 条 iCloud 记录"
+                resultFeedback = CleanupFeedback(tone: .success, message: "已清理 \(report.totalDeletedCount) 条 iCloud 记录")
             } else {
-                cleanupFeedbackMessage = "当前没有需要清理的 iCloud 记录"
+                resultFeedback = CleanupFeedback(tone: .info, message: "当前没有需要清理的 iCloud 记录")
             }
+            withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
+                isCleaningICloud = false
+                cleanupFeedback = resultFeedback
+            }
+            feedbackTrigger += 1
         }
+    }
+}
+
+/// Subtle amber waiting/connecting indicator dot for `SyncChannelIconBar`.
+/// Stays completely static when Reduce Motion is enabled.
+private struct SyncWaitingDot: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        ZStack {
+            if !reduceMotion {
+                PhaseAnimator([false, true]) { pulsing in
+                    Circle()
+                        .fill(Color.orange.opacity(pulsing ? 0 : 0.45))
+                        .frame(width: 5.5, height: 5.5)
+                        .scaleEffect(pulsing ? 2.1 : 1.0)
+                } animation: { pulsing in
+                    pulsing ? .easeOut(duration: 1.45) : .easeInOut(duration: 0.75)
+                }
+            }
+
+            Circle()
+                .fill(Color.orange)
+                .frame(width: 5.5, height: 5.5)
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color(.systemBackground), lineWidth: 1)
+                )
+        }
+        .accessibilityHidden(true)
     }
 }
 
@@ -650,58 +937,77 @@ struct SyncChannelIconBar: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var inspectedChannel: SyncChannelKind?
+    @State private var tapHapticTick = 0
 
     private let channels: [SyncChannelKind] = [.lan, .relay, .cloudKit]
 
+    private struct ChannelVisualKey: Equatable {
+        let enabled: Bool
+        let connected: Bool
+        let symbol: String
+    }
+
     var body: some View {
-        HStack(spacing: style == .compactHeader ? 10 : 16) {
+        HStack(spacing: style == .compactHeader ? 8 : 14) {
             ForEach(channels, id: \.self) { channel in
                 channelButton(for: channel)
             }
         }
+        .sensoryFeedback(.selection, trigger: tapHapticTick)
     }
 
     private func channelButton(for channel: SyncChannelKind) -> some View {
         let enabled = isEnabled(channel)
         let connected = isConnected(channel)
         let isWaiting = enabled && !connected
+        let isInspected = inspectedChannel == channel
+        let symbol = symbolName(for: channel)
+        let visualKey = ChannelVisualKey(enabled: enabled, connected: connected, symbol: symbol)
         let isPopoverOpen = Binding<Bool>(
             get: { inspectedChannel == channel },
             set: { newValue in
                 if !newValue && inspectedChannel == channel {
-                    inspectedChannel = nil
+                    withAnimation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion)) {
+                        inspectedChannel = nil
+                    }
                 }
             }
         )
 
         let iconSize: CGFloat = style == .compactHeader ? 15 : 17
-        let frameSize: CGFloat = style == .compactHeader ? 26 : 28
+        let frameSize: CGFloat = style == .compactHeader ? 28 : 32
 
         return Button {
-            inspectedChannel = (inspectedChannel == channel) ? nil : channel
+            withAnimation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion)) {
+                inspectedChannel = (inspectedChannel == channel) ? nil : channel
+            }
+            tapHapticTick += 1
         } label: {
             ZStack(alignment: .bottomTrailing) {
-                Image(systemName: symbolName(for: channel))
+                Circle()
+                    .fill((enabled ? Color.green : Color.secondary).opacity(isInspected ? 0.14 : 0))
+                    .frame(width: frameSize, height: frameSize)
+                    .scaleEffect(isInspected || reduceMotion ? 1.0 : 0.72)
+
+                Image(systemName: symbol)
                     .font(.system(size: iconSize, weight: .semibold))
                     .foregroundStyle(iconColor(enabled: enabled, connected: connected))
-                    .contentTransition(.symbolEffect(.replace))
+                    .contentTransition(.symbolEffect(.replace.downUp))
                     .symbolEffectsRemoved(reduceMotion)
                     .frame(width: frameSize, height: frameSize)
 
                 if isWaiting {
-                    Circle()
-                        .fill(Color.orange)
-                        .frame(width: 5.5, height: 5.5)
-                        .overlay(
-                            Circle()
-                                .strokeBorder(Color(.systemBackground), lineWidth: 1)
-                        )
-                        .offset(x: -1, y: -1)
+                    SyncWaitingDot()
+                        .offset(x: -2, y: -2)
+                        .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.35))
                 }
             }
             .contentShape(Rectangle())
         }
-        .buttonStyle(ScalePressButtonStyle(pressedScale: 0.90))
+        .buttonStyle(ScalePressButtonStyle(pressedScale: 0.88))
+        .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: visualKey)
+        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: isWaiting)
+        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: isInspected)
         .accessibilityLabel(accessibilityTitle(for: channel))
         .accessibilityHint("轻点查看通道详情")
         .popover(isPresented: isPopoverOpen, arrowEdge: .top) {
@@ -778,6 +1084,8 @@ private struct SyncChannelDetailPopover: View {
     let runtimeStatus: SyncRuntimeStatus
     let iCloudDiagnostics: ICloudDiagnostics
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var title: String {
         switch channel {
         case .lan: return "局域网直连"
@@ -836,18 +1144,32 @@ private struct SyncChannelDetailPopover: View {
     }
 
     var body: some View {
+        let iconTint: Color = isEnabled ? (isConnected ? .green : Color.green.opacity(0.8)) : .secondary
+
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 10) {
                 Image(systemName: symbolName)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(isEnabled ? (isConnected ? .green : Color.green.opacity(0.8)) : .secondary)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(iconTint)
+                    .contentTransition(.symbolEffect(.replace.downUp))
+                    .symbolEffectsRemoved(reduceMotion)
+                    .frame(width: 34, height: 34)
+                    .background(iconTint.opacity(isEnabled ? 0.13 : 0.09), in: Circle())
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     Text(title)
                         .font(.subheadline.weight(.semibold))
-                    Text(statusBadge.text)
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(statusBadge.color)
+                    HStack(spacing: 4) {
+                        LiveStatusDot(
+                            isOnline: isEnabled && isConnected,
+                            size: 6,
+                            offlineColor: isEnabled ? statusBadge.color : .secondary.opacity(0.55)
+                        )
+                        Text(statusBadge.text)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(statusBadge.color)
+                            .contentTransition(.interpolate)
+                    }
                 }
 
                 Spacer(minLength: 4)
@@ -869,9 +1191,11 @@ private struct SyncChannelDetailPopover: View {
                             : "未启用"
                     )
                     if isEnabled && runtimeStatus.lanConnected {
-                        detailRow("已连设备", value: "\(runtimeStatus.lanDetails.readyPeerCount) 台")
+                        detailRow("已连设备", value: "\(runtimeStatus.lanDetails.readyPeerCount) 台", numeric: true)
+                            .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                         if !runtimeStatus.lanDetails.interfaceNames.isEmpty {
                             detailRow("底层接口", value: runtimeStatus.lanDetails.interfaceNames.joined(separator: ", "))
+                                .transition(ClipTransition.disclosure(reduceMotion: reduceMotion))
                         }
                     }
                     detailRow("传输加密", value: "TLS 1.2 PSK · AES-256-GCM")
@@ -882,6 +1206,7 @@ private struct SyncChannelDetailPopover: View {
                     )
                     .font(.caption2)
                     .foregroundStyle(.secondary)
+                    .contentTransition(.interpolate)
                     .fixedSize(horizontal: false, vertical: true)
                     .padding(.top, 2)
 
@@ -899,7 +1224,7 @@ private struct SyncChannelDetailPopover: View {
                 case .cloudKit:
                     detailRow("开关状态", value: isEnabled ? "已开启" : "已关闭")
                     detailRow("账户状态", value: iCloudDiagnostics.accountStatus)
-                    detailRow("KVS 缓存", value: "\(iCloudDiagnostics.kvsKeyCount) 条")
+                    detailRow("KVS 缓存", value: "\(iCloudDiagnostics.kvsKeyCount) 条", numeric: true)
                     detailRow("自动清理", value: iCloudDiagnostics.cleanupPolicy.summaryText)
                     detailRow("最近清理", value: iCloudDiagnostics.lastCleanupResult)
                     detailRow("最近上传", value: iCloudDiagnostics.lastUploadResult)
@@ -909,18 +1234,33 @@ private struct SyncChannelDetailPopover: View {
         }
         .padding(14)
         .frame(width: 272, alignment: .leading)
+        .animation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion), value: isEnabled)
+        .animation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion), value: isConnected)
+        .animation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion), value: lanPreferPeerToPeer)
+        .animation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion), value: runtimeStatus)
+        .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: iCloudDiagnostics)
+        .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: relayURL)
     }
 
-    private func detailRow(_ label: String, value: String) -> some View {
+    private func detailRow(_ label: String, value: String, numeric: Bool = false) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(label)
                 .font(.caption)
                 .foregroundStyle(.secondary)
             Spacer(minLength: 8)
-            Text(value)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.trailing)
+            Group {
+                if numeric {
+                    Text(value)
+                        .font(.caption.weight(.medium).monospacedDigit())
+                        .contentTransition(.numericText())
+                } else {
+                    Text(value)
+                        .font(.caption.weight(.medium))
+                        .contentTransition(.interpolate)
+                }
+            }
+            .foregroundStyle(.primary)
+            .multilineTextAlignment(.trailing)
         }
     }
 }

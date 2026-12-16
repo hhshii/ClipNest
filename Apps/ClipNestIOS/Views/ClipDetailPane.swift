@@ -508,51 +508,53 @@ struct ClipDetailPane: View {
         return VStack(spacing: 12) {
             ZStack {
                 // Keep poster thumbnail underneath so VideoPlayer crossfades in with zero black flash or height jump
-                ZStack {
-                    Rectangle()
-                        .fill(Color(.tertiarySystemFill))
-
-                    if let previewImage {
-                        Image(uiImage: previewImage)
-                            .resizable()
-                            .scaledToFill()
-                            .transition(
-                                reduceMotion
-                                    ? .opacity
-                                    : .opacity.combined(with: .scale(scale: 0.985))
-                            )
-                    }
-
-                    ZStack {
-                        if loadingVideo {
-                            ProgressView()
-                                .tint(.white)
-                                .padding(14)
-                                .background(.black.opacity(0.5), in: Circle())
-                                .transition(ClipTransition.pop(reduceMotion: reduceMotion))
-                        } else if !hasPlayer {
-                            Button {
-                                onPreviewMedia(item)
-                            } label: {
-                                Image(systemName: "play.fill")
-                                    .font(.title2.bold())
-                                    .foregroundStyle(.white)
-                                    .padding(18)
-                                    .background(.black.opacity(0.6), in: Circle())
-                            }
-                            .buttonStyle(ScalePressButtonStyle(pressedScale: 0.92))
-                            .transition(ClipTransition.pop(reduceMotion: reduceMotion))
+                Color(.tertiarySystemFill)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 320)
+                    .overlay {
+                        if let previewImage {
+                            Image(uiImage: previewImage)
+                                .resizable()
+                                .scaledToFill()
+                                .transition(
+                                    reduceMotion
+                                        ? .opacity
+                                        : .opacity.combined(with: .scale(scale: 0.985))
+                                )
                         }
                     }
+                    .clipped()
                     .animation(
-                        ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion),
-                        value: loadingVideo
+                        ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
+                        value: hasImage
                     )
-                }
-                .animation(
-                    ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
-                    value: hasImage
-                )
+                    .overlay {
+                        ZStack {
+                            if loadingVideo {
+                                ProgressView()
+                                    .tint(.white)
+                                    .padding(14)
+                                    .background(.black.opacity(0.5), in: Circle())
+                                    .transition(ClipTransition.pop(reduceMotion: reduceMotion))
+                            } else if !hasPlayer {
+                                Button {
+                                    onPreviewMedia(item)
+                                } label: {
+                                    Image(systemName: "play.fill")
+                                        .font(.title2.bold())
+                                        .foregroundStyle(.white)
+                                        .padding(18)
+                                        .background(.black.opacity(0.6), in: Circle())
+                                }
+                                .buttonStyle(ScalePressButtonStyle(pressedScale: 0.92))
+                                .transition(ClipTransition.pop(reduceMotion: reduceMotion))
+                            }
+                        }
+                        .animation(
+                            ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion),
+                            value: loadingVideo
+                        )
+                    }
 
                 if let inlinePlayer {
                     VideoPlayer(player: inlinePlayer)

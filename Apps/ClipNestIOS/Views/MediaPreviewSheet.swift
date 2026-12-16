@@ -270,9 +270,43 @@ private final class PlayerLayerHostView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 }
 
-/// Tactile UIKit button with interruptible spring scale press for video transport controls.
+/// Tactile UIKit button with interruptible spring scale press and native SF Symbol
+/// `.replace.downUp` transitions for video transport controls.
 private final class TactileControlButton: UIButton {
+    private let iconView = UIImageView()
     private var pressAnimator: UIViewPropertyAnimator?
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        iconView.tintColor = .white
+        iconView.contentMode = .center
+        iconView.isUserInteractionEnabled = false
+        addSubview(iconView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        iconView.frame = bounds
+    }
+
+    func setSymbol(
+        _ systemName: String,
+        pointSize: CGFloat = 16,
+        weight: UIImage.SymbolWeight = .semibold,
+        animated: Bool,
+        reduceMotion: Bool
+    ) {
+        let config = UIImage.SymbolConfiguration(pointSize: pointSize, weight: weight)
+        guard let image = UIImage(systemName: systemName, withConfiguration: config) else { return }
+        if animated && !reduceMotion {
+            iconView.setSymbolImage(image, contentTransition: .replace.downUp)
+        } else {
+            iconView.image = image
+        }
+    }
 
     override var isHighlighted: Bool {
         didSet {
@@ -893,7 +927,9 @@ private final class XPhotoHeroViewController: UIViewController, UIScrollViewDele
                     to: CGPoint(x: fullRect.midX, y: fullRect.midY)
                 )
                 let timing = UISpringTimingParameters(dampingRatio: 0.84, initialVelocity: springVelocity)
-                let animator = UIViewPropertyAnimator(duration: 0.32, timingParameters: timing)
+                let animator = reduceMotion
+                    ? UIViewPropertyAnimator(duration: 0.20, curve: .easeOut)
+                    : UIViewPropertyAnimator(duration: 0.32, timingParameters: timing)
                 animator.addAnimations {
                     self.clipContainer.frame = fullRect
                     self.layoutClipContainerChildren()
@@ -1075,6 +1111,10 @@ private struct XVideoHeroRepresentable: UIViewControllerRepresentable {
         vc.onFinishedDismiss = onFinishedDismiss
         vc.handleDismissSignal(dismissSignal)
     }
+
+    static func dismantleUIViewController(_ uiViewController: XVideoHeroViewController, coordinator: ()) {
+        uiViewController.tearDownPlayer()
+    }
 }
 
 @MainActor
@@ -1112,11 +1152,11 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
 
     // Floating translucent playback transport dock
     private let controlsBarContainer = UIVisualEffectView(effect: UIBlurEffect(style: .systemChromeMaterialDark))
-    private let playPauseButton = TactileControlButton(type: .system)
+    private let playPauseButton = TactileControlButton(frame: .zero)
     private let elapsedLabel = UILabel()
     private let scrubberSlider = UISlider()
     private let durationLabel = UILabel()
-    private let muteButton = TactileControlButton(type: .system)
+    private let muteButton = TactileControlButton(frame: .zero)
 
     private var player: AVPlayer?
     private var videoDisplaySize: CGSize?
@@ -1237,7 +1277,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        tearDownPlayer()
+        player?.pause()
     }
 
     private func setupLoadingSpinner() {
@@ -1315,15 +1355,12 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
         controlsBarContainer.isUserInteractionEnabled = false
         view.addSubview(controlsBarContainer)
 
-        let buttonConfig = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        playPauseButton.tintColor = .white
-        playPauseButton.setImage(UIImage(systemName: "pause.fill", withConfiguration: buttonConfig), for: .normal)
+        playPauseButton.setSymbol("pause.fill", animated: false, reduceMotion: reduceMotion)
         playPauseButton.addTarget(self, action: #selector(togglePlayPause), for: .touchUpInside)
         playPauseButton.accessibilityLabel = "暂停"
         playPauseButton.translatesAutoresizingMaskIntoConstraints = false
 
-        muteButton.tintColor = .white
-        muteButton.setImage(UIImage(systemName: "speaker.wave.2.fill", withConfiguration: buttonConfig), for: .normal)
+        muteButton.setSymbol("speaker.wave.2.fill", animated: false, reduceMotion: reduceMotion)
         muteButton.addTarget(self, action: #selector(toggleMute), for: .touchUpInside)
         muteButton.accessibilityLabel = "静音"
         muteButton.translatesAutoresizingMaskIntoConstraints = false
@@ -1478,16 +1515,16 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
         readyForDisplayObservation = playerLayerView.playerLayer.observe(
             \.isReadyForDisplay,
             options: [.initial, .new]
-        ) { [weak self] layer, _ in
-            let ready = layer.isReadyForDisplay
+        ) { [weak self] _, change in
+            let ready = change.newValue ?? false
             Task { @MainActor [weak self] in
                 guard let self, ready, !self.isVideoReadyForDisplay else { return }
                 self.handleVideoReadyForDisplay()
             }
         }
 
-        timeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] player, _ in
-            let playing = player.timeControlStatus != .paused
+        timeControlObservation = player.observe(\.timeControlStatus, options: [.initial, .new]) { [weak self] _, change in
+            let playing = (change.newValue ?? .paused) != .paused
             Task { @MainActor [weak self] in
                 self?.updatePlayPauseAppearance(playing: playing)
             }
@@ -1593,7 +1630,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
         }
     }
 
-    private func tearDownPlayer() {
+    func tearDownPlayer() {
         metadataTask?.cancel()
         metadataTask = nil
         delayedSpinnerTask?.cancel()
@@ -1944,7 +1981,9 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
                     to: CGPoint(x: fullRect.midX, y: fullRect.midY)
                 )
                 let timing = UISpringTimingParameters(dampingRatio: 0.84, initialVelocity: springVelocity)
-                let animator = UIViewPropertyAnimator(duration: 0.32, timingParameters: timing)
+                let animator = reduceMotion
+                    ? UIViewPropertyAnimator(duration: 0.20, curve: .easeOut)
+                    : UIViewPropertyAnimator(duration: 0.32, timingParameters: timing)
                 animator.addAnimations {
                     self.clipContainer.frame = fullRect
                     self.layoutClipContainerChildren()
@@ -2016,36 +2055,22 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
         guard let player else { return }
         isMuted.toggle()
         player.isMuted = isMuted
-        let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        let image = UIImage(
-            systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
-            withConfiguration: config
+        muteButton.setSymbol(
+            isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill",
+            animated: true,
+            reduceMotion: reduceMotion
         )
-        if let image {
-            if reduceMotion {
-                muteButton.setImage(image, for: .normal)
-            } else {
-                muteButton.setSymbolImage(image, contentTransition: .replace.downUp)
-            }
-        }
         muteButton.accessibilityLabel = isMuted ? "取消静音" : "静音"
     }
 
     private func updatePlayPauseAppearance(playing: Bool) {
         guard isPlaying != playing else { return }
         isPlaying = playing
-        let config = UIImage.SymbolConfiguration(pointSize: 16, weight: .semibold)
-        let image = UIImage(
-            systemName: playing ? "pause.fill" : "play.fill",
-            withConfiguration: config
+        playPauseButton.setSymbol(
+            playing ? "pause.fill" : "play.fill",
+            animated: true,
+            reduceMotion: reduceMotion
         )
-        if let image {
-            if reduceMotion {
-                playPauseButton.setImage(image, for: .normal)
-            } else {
-                playPauseButton.setSymbolImage(image, contentTransition: .replace.downUp)
-            }
-        }
         playPauseButton.accessibilityLabel = playing ? "暂停" : "播放"
     }
 
@@ -2075,7 +2100,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
     private func scheduleSmoothSeek(
         to seconds: Double,
         exact: Bool,
-        completion: (@MainActor () -> Void)? = nil
+        completion: (@MainActor @Sendable () -> Void)? = nil
     ) {
         guard let player else {
             completion?()

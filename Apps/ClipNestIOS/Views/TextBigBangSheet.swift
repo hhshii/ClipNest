@@ -5,14 +5,20 @@ import UIKit
 /// Zero-invalidation store of token chip rects inside the `"bigbang-board"` coordinate space.
 @MainActor
 private final class BigBangTokenFrameStore {
+    private(set) var activeMode: BigBangDisplayMode
     var frames: [Int: CGRect] = [:]
 
-    func clear() {
+    init(initialMode: BigBangDisplayMode) {
+        self.activeMode = initialMode
+    }
+
+    func reset(for mode: BigBangDisplayMode) {
+        activeMode = mode
         frames.removeAll(keepingCapacity: true)
     }
 
-    func record(_ rect: CGRect, for index: Int) {
-        guard rect.width > 0, rect.height > 0 else { return }
+    func record(_ rect: CGRect, for index: Int, mode: BigBangDisplayMode) {
+        guard mode == activeMode, rect.width > 0, rect.height > 0 else { return }
         frames[index] = rect
     }
 
@@ -68,6 +74,8 @@ struct TextBigBangSheet: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @Namespace private var modePillNamespace
+
     @State private var displayMode: BigBangDisplayMode
     @State private var tokens: [TextToken] = []
     @State private var selectedIndices: Set<Int> = []
@@ -76,7 +84,7 @@ struct TextBigBangSheet: View {
     @State private var copyHapticTick = 0
 
     // Swipe-to-select state
-    @State private var frameStore = BigBangTokenFrameStore()
+    @State private var frameStore: BigBangTokenFrameStore
     @State private var dragAnchorIndex: Int?
     @State private var dragLastIndex: Int?
     @State private var dragInitialSelection: Set<Int> = []
@@ -114,6 +122,7 @@ struct TextBigBangSheet: View {
         let initialMode: BigBangDisplayMode = isURL ? .urlStructure : .smartWord
         _displayMode = State(initialValue: initialMode)
         _tokens = State(initialValue: Self.buildTokens(for: raw, mode: initialMode))
+        _frameStore = State(initialValue: BigBangTokenFrameStore(initialMode: initialMode))
     }
 
     private var availableModes: [BigBangDisplayMode] {
@@ -159,9 +168,11 @@ struct TextBigBangSheet: View {
     }
 
     var body: some View {
-        NavigationStack {
+        let previewText = assembledSelection
+
+        return NavigationStack {
             VStack(spacing: 0) {
-                selectionPreviewStage
+                selectionPreviewStage(previewText: previewText)
                     .padding(.horizontal, 16)
                     .padding(.top, 4)
                     .padding(.bottom, 10)
@@ -187,20 +198,12 @@ struct TextBigBangSheet: View {
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                bottomActionBar
+                bottomActionBar(previewText: previewText)
             }
         }
         .interactiveDismissDisabled(isCurrentlyDragging || !selectedIndices.isEmpty)
         .sensoryFeedback(.selection, trigger: selectionHapticTick)
         .sensoryFeedback(.success, trigger: copyHapticTick)
-        .onChange(of: displayMode) { _, newMode in
-            frameStore.clear()
-            selectedIndices.removeAll()
-            dragAnchorIndex = nil
-            dragLastIndex = nil
-            tokens = Self.buildTokens(for: sourceText, mode: newMode)
-            selectionHapticTick += 1
-        }
     }
 
     // MARK: - Top Mode Switcher
@@ -208,13 +211,11 @@ struct TextBigBangSheet: View {
     private var modeControlBar: some View {
         HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     ForEach(availableModes) { mode in
                         let isSelected = displayMode == mode
                         Button {
-                            withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
-                                displayMode = mode
-                            }
+                            switchDisplayMode(to: mode)
                         } label: {
                             Text(mode.title)
                                 .font(.subheadline.weight(isSelected ? .semibold : .medium))
@@ -223,25 +224,40 @@ struct TextBigBangSheet: View {
                                 .padding(.vertical, 7)
                                 .background {
                                     if isSelected {
-                                        Capsule().fill(Color.accentColor)
-                                    } else {
-                                        Capsule().fill(Color(.secondarySystemGroupedBackground))
+                                        Capsule()
+                                            .fill(Color.accentColor)
+                                            .shadow(
+                                                color: Color.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.24),
+                                                radius: 6,
+                                                x: 0,
+                                                y: 2
+                                            )
+                                            .matchedGeometryEffect(id: "bigbang-mode-pill", in: modePillNamespace)
                                     }
                                 }
-                                .overlay {
-                                    if !isSelected {
-                                        Capsule().strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
-                                    }
-                                }
+                                .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(ScalePressButtonStyle(pressedScale: 0.94))
+                        .animation(
+                            ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
+                            value: isSelected
+                        )
                     }
+                }
+                .padding(3)
+                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(
+                            Color.primary.opacity(colorScheme == .dark ? 0.11 : 0.07),
+                            lineWidth: 0.75
+                        )
                 }
             }
 
             if contentOverflowsViewport {
                 Button {
-                    withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
+                    withAnimation(ClipMotion.adaptive(ClipMotion.tactile, reduceMotion: reduceMotion)) {
                         isSwipeLockEnabled.toggle()
                     }
                     selectionHapticTick += 1
@@ -249,12 +265,15 @@ struct TextBigBangSheet: View {
                     HStack(spacing: 4) {
                         Image(systemName: isSwipeLockEnabled ? "hand.draw.fill" : "arrow.up.arrow.down")
                             .font(.caption.weight(.semibold))
+                            .contentTransition(.symbolEffect(.replace.downUp))
+                            .symbolEffectsRemoved(reduceMotion)
                         Text(isSwipeLockEnabled ? "划词" : "滚动")
                             .font(.caption.weight(.semibold))
+                            .contentTransition(.interpolate)
                     }
                     .foregroundStyle(isSwipeLockEnabled ? Color.accentColor : .secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 7)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
                     .background(
                         isSwipeLockEnabled
                             ? Color.accentColor.opacity(0.14)
@@ -268,36 +287,74 @@ struct TextBigBangSheet: View {
                         )
                     }
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(ScalePressButtonStyle(pressedScale: 0.93))
+                .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.84))
                 .accessibilityLabel(isSwipeLockEnabled ? "当前为划词模式，轻点切换滚动浏览" : "当前为滚动模式，轻点切换划词")
             }
         }
+        .animation(
+            ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion),
+            value: contentOverflowsViewport
+        )
+        .animation(
+            ClipMotion.adaptive(ClipMotion.tactile, reduceMotion: reduceMotion),
+            value: isSwipeLockEnabled
+        )
+    }
+
+    private func switchDisplayMode(to newMode: BigBangDisplayMode) {
+        guard newMode != displayMode else { return }
+        let nextTokens = Self.buildTokens(for: sourceText, mode: newMode)
+        frameStore.reset(for: newMode)
+        dragAnchorIndex = nil
+        dragLastIndex = nil
+        dragInitialSelection = []
+        withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
+            displayMode = newMode
+            selectedIndices.removeAll()
+            tokens = nextTokens
+        }
+        selectionHapticTick += 1
     }
 
     // MARK: - Fixed-Height Top Selection Preview Stage (Zero Layout Shift on Lower Token Cloud!)
 
-    private var selectionPreviewStage: some View {
-        let previewText = assembledSelection
+    private func selectionPreviewStage(previewText: String) -> some View {
         let hasSelection = !previewText.isEmpty
+        let accentHighlight: Color = copiedState ? .green : Color.accentColor
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Image(systemName: hasSelection ? "text.badge.checkmark" : "hand.draw")
+                Image(systemName: copiedState ? "checkmark.circle.fill" : (hasSelection ? "text.badge.checkmark" : "hand.draw"))
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(hasSelection ? Color.accentColor : .secondary)
+                    .foregroundStyle((hasSelection || copiedState) ? accentHighlight : .secondary)
+                    .contentTransition(.symbolEffect(.replace.downUp))
+                    .symbolEffectsRemoved(reduceMotion)
 
-                Text(
-                    hasSelection
-                        ? "已选 \(previewText.count) 字（\(selectedIndices.count) 块）"
-                        : (isDirectSwipeActive ? "轻点或手指滑动下方词块连选" : "上下滑动浏览，轻点词块或切回划词模式")
-                )
+                Group {
+                    if copiedState {
+                        Text("已复制到剪贴板并触发同步")
+                            .foregroundStyle(.green)
+                            .transition(ClipTransition.softScale(reduceMotion: reduceMotion, scale: 0.96, anchor: .leading))
+                    } else if hasSelection {
+                        Text("已选 \(previewText.count) 字（\(selectedIndices.count) 块）")
+                            .monospacedDigit()
+                            .foregroundStyle(.primary)
+                            .contentTransition(.numericText())
+                            .transition(ClipTransition.softScale(reduceMotion: reduceMotion, scale: 0.96, anchor: .leading))
+                    } else {
+                        Text(isDirectSwipeActive ? "轻点或手指滑动下方词块连选" : "上下滑动浏览，轻点词块或切回划词模式")
+                            .foregroundStyle(.secondary)
+                            .id(isDirectSwipeActive)
+                            .transition(.opacity)
+                    }
+                }
                 .font(.caption.weight(.medium))
-                .foregroundStyle(hasSelection ? .primary : .secondary)
                 .lineLimit(1)
 
                 Spacer(minLength: 4)
 
-                if hasSelection {
+                if hasSelection && !copiedState {
                     Button {
                         withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
                             selectedIndices.removeAll()
@@ -307,11 +364,12 @@ struct TextBigBangSheet: View {
                         Text("清除")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3.5)
                             .background(Color(.tertiarySystemFill), in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(ScalePressButtonStyle(pressedScale: 0.92))
+                    .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.78))
                 }
             }
 
@@ -326,11 +384,13 @@ struct TextBigBangSheet: View {
                                 .foregroundStyle(.primary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .textSelection(.enabled)
+                                .transition(.opacity)
                         } else {
                             Text("选中结果会实时显示在这里，多行时可在此区域内独立滚动，不会顶动下方词块。")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
+                                .transition(.opacity)
                         }
                         Color.clear
                             .frame(height: 1)
@@ -339,62 +399,96 @@ struct TextBigBangSheet: View {
                 }
                 .onChange(of: previewText) { _, newText in
                     guard !newText.isEmpty else { return }
-                    proxy.scrollTo("preview-bottom", anchor: .bottom)
+                    if reduceMotion {
+                        proxy.scrollTo("preview-bottom", anchor: .bottom)
+                    } else {
+                        withAnimation(.easeOut(duration: 0.14)) {
+                            proxy.scrollTo("preview-bottom", anchor: .bottom)
+                        }
+                    }
                 }
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .frame(height: 112, alignment: .topLeading)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(Color(.secondarySystemGroupedBackground))
+                RoundedRectangle(cornerRadius: 16)
+                    .fill(
+                        accentHighlight.opacity(
+                            copiedState
+                                ? (colorScheme == .dark ? 0.14 : 0.08)
+                                : (hasSelection ? (colorScheme == .dark ? 0.08 : 0.04) : 0)
+                        )
+                    )
+            }
+        }
         .overlay {
             RoundedRectangle(cornerRadius: 16)
                 .strokeBorder(
-                    hasSelection ? Color.accentColor.opacity(0.32) : Color.primary.opacity(0.07),
-                    lineWidth: hasSelection ? 1 : 0.75
+                    (hasSelection || copiedState)
+                        ? accentHighlight.opacity(copiedState ? 0.48 : 0.34)
+                        : Color.primary.opacity(0.07),
+                    lineWidth: (hasSelection || copiedState) ? 1.1 : 0.75
                 )
         }
-        .animation(.easeOut(duration: 0.14), value: hasSelection)
+        .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: hasSelection)
+        .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: copiedState)
+        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: previewText.count)
+        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: selectedIndices.count)
+        .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: isDirectSwipeActive)
     }
 
     // MARK: - Token Cloud with 120Hz Swipe Selection
 
     private var tokenScrollArea: some View {
         ScrollView {
-            tokenCloudContent
-                .padding(.horizontal, 16)
-                .padding(.top, 4)
-                .padding(.bottom, 24)
-                .coordinateSpace(name: "bigbang-board")
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.height
-                } action: { newHeight in
+            ZStack(alignment: .topLeading) {
+                tokenCloudContent
+                    .id(displayMode)
+                    .transition(ClipTransition.softScale(reduceMotion: reduceMotion, scale: 0.965, anchor: .top))
+            }
+            .padding(.horizontal, 16)
+            .padding(.top, 4)
+            .padding(.bottom, 24)
+            .coordinateSpace(name: "bigbang-board")
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { newHeight in
+                if abs(contentHeight - newHeight) > 0.5 {
                     contentHeight = newHeight
                 }
-                .contentShape(Rectangle())
-                .gesture(swipeSelectionGesture, isEnabled: isDirectSwipeActive)
+            }
+            .contentShape(Rectangle())
+            .gesture(swipeSelectionGesture, isEnabled: isDirectSwipeActive)
         }
         .scrollDisabled(isDirectSwipeActive)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.height
         } action: { newHeight in
-            viewportHeight = newHeight
+            if abs(viewportHeight - newHeight) > 0.5 {
+                viewportHeight = newHeight
+            }
         }
     }
 
     @ViewBuilder
     private var tokenCloudContent: some View {
-        if displayMode == .line {
+        let mode = displayMode
+        if mode == .line {
             VStack(alignment: .leading, spacing: 8) {
                 ForEach(tokens) { token in
-                    tokenChip(token, isFullWidth: true)
+                    makeTokenChip(token, mode: mode, isFullWidth: true)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         } else {
             BigBangFlowLayout(horizontalSpacing: 7, verticalSpacing: 8) {
                 ForEach(tokens) { token in
-                    tokenChip(token, isFullWidth: false)
+                    makeTokenChip(token, mode: mode, isFullWidth: false)
                         .layoutValue(key: BigBangLineBreakKey.self, value: token.hasLineBreakAfter)
                 }
             }
@@ -402,53 +496,29 @@ struct TextBigBangSheet: View {
         }
     }
 
-    private func tokenChip(_ token: TextToken, isFullWidth: Bool) -> some View {
+    private func makeTokenChip(_ token: TextToken, mode: BigBangDisplayMode, isFullWidth: Bool) -> some View {
         let isSelected = selectedIndices.contains(token.id)
         let isActiveFingerTarget = dragLastIndex == token.id && isCurrentlyDragging
-        let isPunct = token.kind == .punctuation
-        let isChar = token.kind == .character
-        let kindTag = urlRoleLabel(for: token.kind)
 
-        let horizontalPad: CGFloat = isFullWidth ? 13 : (isPunct ? 7.5 : (isChar ? 9.5 : 11))
-        let verticalPad: CGFloat = isFullWidth ? 10 : (isChar ? 7.5 : 7)
-
-        return HStack(spacing: 5) {
-            if let kindTag {
-                Text(kindTag)
-                    .font(.caption2.weight(.bold))
-                    .foregroundStyle(isSelected ? .white.opacity(0.85) : urlKindAccent(for: token.kind))
+        return BigBangTokenChip(
+            token: token,
+            displayMode: mode,
+            isSelected: isSelected,
+            isActiveFingerTarget: isActiveFingerTarget,
+            copiedState: copiedState,
+            isFullWidth: isFullWidth,
+            isCodeItem: isCodeItem,
+            reduceMotion: reduceMotion,
+            colorScheme: colorScheme,
+            onFrameChange: { rect in
+                frameStore.record(rect, for: token.id, mode: mode)
+            },
+            onTap: {
+                toggleSingleToken(token.id)
             }
-
-            Text(token.text)
-                .font(chipFont(for: token.kind))
-                .foregroundStyle(chipForeground(for: token.kind, isSelected: isSelected))
-                .lineLimit(isFullWidth ? 3 : 1)
-                .multilineTextAlignment(.leading)
-        }
-        .frame(maxWidth: isFullWidth ? .infinity : nil, alignment: .leading)
-        .padding(.horizontal, horizontalPad)
-        .padding(.vertical, verticalPad)
-        .frame(minHeight: 34)
-        .background {
-            RoundedRectangle(cornerRadius: isFullWidth ? 13 : 10)
-                .fill(chipBackground(for: token.kind, isSelected: isSelected))
-        }
-        .overlay {
-            RoundedRectangle(cornerRadius: isFullWidth ? 13 : 10)
-                .strokeBorder(chipBorder(for: token.kind, isSelected: isSelected), lineWidth: isSelected ? 1 : 0.75)
-        }
-        .scaleEffect(isActiveFingerTarget && !reduceMotion ? 1.05 : 1.0)
-        .animation(.easeOut(duration: 0.10), value: isSelected)
-        .animation(.easeOut(duration: 0.08), value: isActiveFingerTarget)
-        .onGeometryChange(for: CGRect.self) { proxy in
-            proxy.frame(in: .named("bigbang-board"))
-        } action: { rect in
-            frameStore.record(rect, for: token.id)
-        }
-        .onTapGesture {
-            toggleSingleToken(token.id)
-        }
-        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
+        )
+        .equatable()
+        .zIndex(isActiveFingerTarget ? 2 : (isSelected ? 1 : 0))
     }
 
     // MARK: - Swipe & Tap Mechanics
@@ -480,8 +550,10 @@ struct TextBigBangSheet: View {
                 selectionHapticTick += 1
             }
             .onEnded { _ in
-                dragAnchorIndex = nil
-                dragLastIndex = nil
+                withAnimation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion)) {
+                    dragAnchorIndex = nil
+                    dragLastIndex = nil
+                }
                 dragInitialSelection = []
             }
     }
@@ -499,41 +571,61 @@ struct TextBigBangSheet: View {
                 next.remove(idx)
             }
         }
-        selectedIndices = next
+        guard next != selectedIndices else { return }
+        withAnimation(ClipMotion.adaptive(ClipMotion.tactile, reduceMotion: reduceMotion)) {
+            selectedIndices = next
+        }
     }
 
     private func toggleSingleToken(_ id: Int) {
-        if selectedIndices.contains(id) {
-            selectedIndices.remove(id)
-        } else {
-            selectedIndices.insert(id)
+        withAnimation(ClipMotion.adaptive(ClipMotion.tactile, reduceMotion: reduceMotion)) {
+            if selectedIndices.contains(id) {
+                selectedIndices.remove(id)
+            } else {
+                selectedIndices.insert(id)
+            }
         }
         selectionHapticTick += 1
     }
 
     // MARK: - Bottom Liquid Glass Action Bar
 
-    private var bottomActionBar: some View {
+    private func bottomActionBar(previewText: String) -> some View {
+        let previewCount = previewText.count
         let hasSelection = !selectedIndices.isEmpty
         let allSelected = !tokens.isEmpty && selectedIndices.count == tokens.count
 
         return HStack(spacing: 10) {
             Button {
-                if allSelected {
-                    selectedIndices.removeAll()
-                } else {
-                    selectedIndices = Set(tokens.indices)
+                withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
+                    if allSelected {
+                        selectedIndices.removeAll()
+                    } else {
+                        selectedIndices = Set(tokens.map(\.id))
+                    }
                 }
                 selectionHapticTick += 1
             } label: {
-                Text(allSelected ? "全不选" : "全选")
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .padding(.horizontal, 14)
-                    .frame(height: 44)
-                    .background(Color(.tertiarySystemFill), in: Capsule())
+                HStack(spacing: 5) {
+                    Image(systemName: allSelected ? "checkmark.circle.fill" : "checklist")
+                        .font(.caption.weight(.semibold))
+                        .contentTransition(.symbolEffect(.replace.downUp))
+                        .symbolEffectsRemoved(reduceMotion)
+                    Text(allSelected ? "全不选" : "全选")
+                        .font(.subheadline.weight(.semibold))
+                        .contentTransition(.interpolate)
+                }
+                .foregroundStyle(allSelected ? Color.accentColor : .primary)
+                .padding(.horizontal, 14)
+                .frame(height: 44)
+                .background(
+                    allSelected ? Color.accentColor.opacity(0.14) : Color(.tertiarySystemFill),
+                    in: Capsule()
+                )
             }
-            .buttonStyle(ScalePressButtonStyle(pressedScale: 0.96))
+            .buttonStyle(ScalePressButtonStyle(pressedScale: 0.95))
+            .disabled(copiedState)
+            .opacity(copiedState ? 0.55 : 1)
 
             if let cleanableURLText {
                 Button {
@@ -550,32 +642,49 @@ struct TextBigBangSheet: View {
                     .frame(height: 44)
                     .background(Color.accentColor.opacity(0.14), in: Capsule())
                 }
-                .buttonStyle(ScalePressButtonStyle(pressedScale: 0.96))
+                .buttonStyle(ScalePressButtonStyle(pressedScale: 0.95))
+                .disabled(copiedState)
+                .opacity(copiedState ? 0.55 : 1)
             }
 
             Button {
                 if hasSelection {
-                    let result = assembledSelection
-                    triggerCopy(result, isFullCopy: result == sourceText)
+                    triggerCopy(previewText, isFullCopy: previewText == sourceText)
                 } else {
                     triggerCopy(sourceText, isFullCopy: true)
                 }
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: copiedState ? "checkmark" : "doc.on.doc.fill")
+                    Image(systemName: copiedState ? "checkmark" : (hasSelection ? "doc.on.doc.fill" : "doc.on.doc"))
                         .font(.subheadline.weight(.semibold))
                         .contentTransition(.symbolEffect(.replace.downUp))
                         .symbolEffectsRemoved(reduceMotion)
                     Text(copiedState ? "已复制并同步" : (hasSelection ? "复制选中" : "复制全文"))
                         .font(.subheadline.weight(.semibold))
+                        .contentTransition(.interpolate)
                         .lineLimit(1)
+                    if hasSelection && !copiedState {
+                        Text("\(previewCount)字")
+                            .font(.caption2.weight(.bold).monospacedDigit())
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2.5)
+                            .background(.white.opacity(0.22), in: Capsule())
+                            .contentTransition(.numericText())
+                            .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.78))
+                    }
                 }
                 .foregroundStyle(.white)
                 .frame(maxWidth: .infinity)
                 .frame(height: 44)
                 .background(copiedState ? Color.green : Color.accentColor, in: Capsule())
+                .shadow(
+                    color: (copiedState ? Color.green : Color.accentColor).opacity(0.26),
+                    radius: 8,
+                    x: 0,
+                    y: 3
+                )
             }
-            .buttonStyle(ScalePressButtonStyle(pressedScale: 0.97))
+            .buttonStyle(ScalePressButtonStyle(pressedScale: 0.965))
             .disabled(copiedState)
         }
         .padding(.horizontal, 16)
@@ -584,6 +693,10 @@ struct TextBigBangSheet: View {
         .overlay(alignment: .top) {
             Divider().opacity(0.5)
         }
+        .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: hasSelection)
+        .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: allSelected)
+        .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: copiedState)
+        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: previewCount)
     }
 
     private func triggerCopy(_ text: String, isFullCopy: Bool) {
@@ -594,10 +707,117 @@ struct TextBigBangSheet: View {
             copiedState = true
         }
         Task {
-            try? await Task.sleep(for: .milliseconds(420))
+            try? await Task.sleep(for: .milliseconds(440))
             guard !Task.isCancelled else { return }
             dismiss()
         }
+    }
+
+    private static func buildTokens(for text: String, mode: BigBangDisplayMode) -> [TextToken] {
+        switch mode {
+        case .urlStructure:
+            return TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: true)
+        case .smartWord:
+            return TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: false)
+        case .character:
+            return TextTokenizer.tokenize(text, mode: .character, preferURLBreakdown: false)
+        case .line:
+            return TextTokenizer.tokenize(text, mode: .line, preferURLBreakdown: false)
+        }
+    }
+}
+
+// MARK: - Equatable 120Hz Token Chip
+
+/// Isolated, `Equatable`-diffed token chip so continuous 120Hz drag-sweep across
+/// hundreds of tokens only re-evaluates the 1–2 chips whose selection/finger state changed.
+private struct BigBangTokenChip: View, Equatable {
+    let token: TextToken
+    let displayMode: BigBangDisplayMode
+    let isSelected: Bool
+    let isActiveFingerTarget: Bool
+    let copiedState: Bool
+    let isFullWidth: Bool
+    let isCodeItem: Bool
+    let reduceMotion: Bool
+    let colorScheme: ColorScheme
+    let onFrameChange: (CGRect) -> Void
+    let onTap: () -> Void
+
+    nonisolated static func == (lhs: BigBangTokenChip, rhs: BigBangTokenChip) -> Bool {
+        lhs.token == rhs.token
+            && lhs.displayMode == rhs.displayMode
+            && lhs.isSelected == rhs.isSelected
+            && lhs.isActiveFingerTarget == rhs.isActiveFingerTarget
+            && lhs.copiedState == rhs.copiedState
+            && lhs.isFullWidth == rhs.isFullWidth
+            && lhs.isCodeItem == rhs.isCodeItem
+            && lhs.reduceMotion == rhs.reduceMotion
+            && lhs.colorScheme == rhs.colorScheme
+    }
+
+    var body: some View {
+        let isPunct = token.kind == .punctuation
+        let isChar = token.kind == .character
+        let kindTag = urlRoleLabel(for: token.kind)
+
+        let horizontalPad: CGFloat = isFullWidth ? 13 : (isPunct ? 7.5 : (isChar ? 9.5 : 11))
+        let verticalPad: CGFloat = isFullWidth ? 10 : (isChar ? 7.5 : 7)
+        let cornerRadius: CGFloat = isFullWidth ? 13 : 10
+        let activeScale: CGFloat = isFullWidth ? 1.025 : 1.07
+        let selectedScale: CGFloat = isFullWidth ? 1.008 : 1.015
+        let chipScale: CGFloat = reduceMotion
+            ? 1.0
+            : (isActiveFingerTarget ? activeScale : (isSelected ? selectedScale : 1.0))
+        let highlightColor: Color = copiedState ? .green : Color.accentColor
+
+        HStack(spacing: 5) {
+            if let kindTag {
+                Text(kindTag)
+                    .font(.caption2.weight(.bold))
+                    .foregroundStyle(isSelected ? .white.opacity(0.85) : urlKindAccent(for: token.kind))
+            }
+
+            Text(token.text)
+                .font(chipFont(for: token.kind))
+                .foregroundStyle(chipForeground(for: token.kind, isSelected: isSelected))
+                .lineLimit(isFullWidth ? 3 : 1)
+                .multilineTextAlignment(.leading)
+        }
+        .frame(maxWidth: isFullWidth ? .infinity : nil, alignment: .leading)
+        .padding(.horizontal, horizontalPad)
+        .padding(.vertical, verticalPad)
+        .frame(minHeight: 34)
+        .background {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .fill(chipBackground(for: token.kind, isSelected: isSelected))
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: cornerRadius)
+                .strokeBorder(
+                    chipBorder(for: token.kind, isSelected: isSelected),
+                    lineWidth: isSelected ? 1.1 : 0.75
+                )
+        }
+        .shadow(
+            color: isSelected
+                ? highlightColor.opacity(colorScheme == .dark ? 0.30 : 0.22)
+                : .clear,
+            radius: isActiveFingerTarget ? 8 : (isSelected ? 5 : 0),
+            x: 0,
+            y: isActiveFingerTarget ? 3 : (isSelected ? 2 : 0)
+        )
+        .scaleEffect(chipScale)
+        .animation(ClipMotion.adaptive(ClipMotion.tactile, reduceMotion: reduceMotion), value: isSelected)
+        .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: isActiveFingerTarget)
+        .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: copiedState)
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named("bigbang-board"))
+        } action: { rect in
+            onFrameChange(rect)
+        }
+        .onTapGesture(perform: onTap)
+        .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : [.isButton])
     }
 
     // MARK: - Token Visual Styling Helpers
@@ -651,7 +871,7 @@ struct TextBigBangSheet: View {
 
     private func chipBorder(for kind: TextTokenKind, isSelected: Bool) -> Color {
         if isSelected {
-            return (copiedState ? Color.green : Color.accentColor).opacity(0.6)
+            return (copiedState ? Color.green : Color.accentColor).opacity(0.62)
         }
         switch kind {
         case .urlHost:
@@ -687,19 +907,6 @@ struct TextBigBangSheet: View {
         case .urlQueryValue: return .teal
         case .urlFragment: return .orange
         default: return .secondary
-        }
-    }
-
-    private static func buildTokens(for text: String, mode: BigBangDisplayMode) -> [TextToken] {
-        switch mode {
-        case .urlStructure:
-            return TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: true)
-        case .smartWord:
-            return TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: false)
-        case .character:
-            return TextTokenizer.tokenize(text, mode: .character, preferURLBreakdown: false)
-        case .line:
-            return TextTokenizer.tokenize(text, mode: .line, preferURLBreakdown: false)
         }
     }
 }

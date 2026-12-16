@@ -289,7 +289,7 @@ private struct MacLiveStatusDot: View {
 
 @MainActor
 @Observable
-private final class MacThumbnailSlot {
+final class MacThumbnailSlot {
     var image: NSImage?
 }
 
@@ -330,7 +330,7 @@ private enum MacThumbnailDecoder {
 
 // MARK: - Supporting Models
 
-private enum MacFilterCategory: String, CaseIterable, Identifiable {
+enum MacFilterCategory: String, CaseIterable, Identifiable {
     case all
     case pinned
     case text
@@ -375,7 +375,7 @@ private enum MacFilterCategory: String, CaseIterable, Identifiable {
     }
 }
 
-private enum MacStatusTone: Equatable {
+enum MacStatusTone: Equatable {
     case neutral
     case success
     case warning
@@ -400,14 +400,14 @@ private enum MacStatusTone: Equatable {
     }
 }
 
-private enum MacCopiedTarget: Equatable {
+enum MacCopiedTarget: Equatable {
     case roomFingerprint
     case syncKey
     case debugInfo
     case relayHost
 }
 
-private struct MacInlineFeedback: Equatable, Identifiable {
+struct MacInlineFeedback: Equatable, Identifiable {
     let id = UUID()
     let message: String
     let symbol: String
@@ -584,21 +584,21 @@ final class MacAppViewModel {
     @ObservationIgnored
     private var inFlightThumbnailKeys: Set<String> = []
 
-    private var coordinator: SyncCoordinator
-    private var cloudKitTransport: CloudKitTransport?
-    private var coordinatorGeneration: UInt64 = 0
-    private var restartTask: Task<Void, Never>?
-    private var statusPollTask: Task<Void, Never>?
-    private var copiedRowResetTask: Task<Void, Never>?
-    private var copiedTargetResetTask: Task<Void, Never>?
-    private var deferredPromotionTask: Task<Void, Never>?
-    private var inlineFeedbackResetTask: Task<Void, Never>?
-    private var statusToneResetTask: Task<Void, Never>?
-    private var wakeObserver: NSObjectProtocol?
-    private var terminationObserver: NSObjectProtocol?
-    private var iCloudPolicyObserver: NSObjectProtocol?
-    private var syncKeyPasteboardExport: (changeCount: Int, identifier: Data)?
-    private var syncKeyPasteboardExpiry: Task<Void, Never>?
+    @ObservationIgnored private var coordinator: SyncCoordinator
+    @ObservationIgnored private var cloudKitTransport: CloudKitTransport?
+    @ObservationIgnored private var coordinatorGeneration: UInt64 = 0
+    @ObservationIgnored private var restartTask: Task<Void, Never>?
+    @ObservationIgnored private var statusPollTask: Task<Void, Never>?
+    @ObservationIgnored private var copiedRowResetTask: Task<Void, Never>?
+    @ObservationIgnored private var copiedTargetResetTask: Task<Void, Never>?
+    @ObservationIgnored private var deferredPromotionTask: Task<Void, Never>?
+    @ObservationIgnored private var inlineFeedbackResetTask: Task<Void, Never>?
+    @ObservationIgnored private var statusToneResetTask: Task<Void, Never>?
+    @ObservationIgnored private var wakeObserver: NSObjectProtocol?
+    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+    @ObservationIgnored private var iCloudPolicyObserver: NSObjectProtocol?
+    @ObservationIgnored private var syncKeyPasteboardExport: (changeCount: Int, identifier: Data)?
+    @ObservationIgnored private var syncKeyPasteboardExpiry: Task<Void, Never>?
 
     init() {
         _ = ICloudCleanupPolicy.reconcileWithICloudKVS()
@@ -911,7 +911,7 @@ final class MacAppViewModel {
 
     /// Pure O(1) slot lookup — never decodes images or reads disk on `@MainActor`.
     /// Each `MacMediaThumbnail` observes only its own `MacThumbnailSlot`, eliminating dictionary broadcast storms.
-    fileprivate func thumbnailSlot(for item: ClipItem) -> MacThumbnailSlot {
+    func thumbnailSlot(for item: ClipItem) -> MacThumbnailSlot {
         let key = thumbnailCacheKey(for: item)
         let slot: MacThumbnailSlot
         if let existing = thumbnailSlots[key] {
@@ -1186,19 +1186,21 @@ final class MacAppViewModel {
     // MARK: - Settings & Channels
 
     func setChannelEnabled(_ channel: SyncChannelKind, _ enabled: Bool) {
-        let changed: Bool
         let displayName = macChannelDisplayName(channel)
-        withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.fluid)) {
+        let changed: Bool = withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.fluid)) {
             switch channel {
             case .lan:
-                changed = lanEnabled != enabled
+                let diff = lanEnabled != enabled
                 lanEnabled = enabled
+                return diff
             case .relay:
-                changed = relayEnabled != enabled
+                let diff = relayEnabled != enabled
                 relayEnabled = enabled
+                return diff
             case .cloudKit:
-                changed = cloudKitEnabled != enabled
+                let diff = cloudKitEnabled != enabled
                 cloudKitEnabled = enabled
+                return diff
             }
         }
         guard changed else { return }
@@ -2075,7 +2077,7 @@ private struct MacMenuBarRootView: View {
             Divider()
                 .opacity(0.6)
 
-            Group {
+            ZStack(alignment: .top) {
                 if viewModel.showingSettings {
                     MacSyncSettingsView(viewModel: viewModel)
                         .transition(MacClipTransition.pageSwitch(leading: false, reduceMotion: reduceMotion))
@@ -2118,10 +2120,12 @@ private struct MacMenuBarRootView: View {
     private var headerBar: some View {
         HStack(spacing: 6) {
             HStack(spacing: 6) {
-                Text(viewModel.showingSettings ? "设置" : "剪存 ClipNest")
-                    .font(.headline)
-                    .id(viewModel.showingSettings)
-                    .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
+                ZStack(alignment: .leading) {
+                    Text(viewModel.showingSettings ? "设置" : "剪存 ClipNest")
+                        .font(.headline)
+                        .id(viewModel.showingSettings)
+                        .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
+                }
 
                 if !viewModel.showingSettings && !viewModel.items.isEmpty {
                     Text("\(viewModel.items.count)")
@@ -2186,7 +2190,7 @@ private struct MacMenuBarRootView: View {
                             Text(viewModel.isMonitoring ? "暂停" : "恢复")
                                 .font(.callout)
                         }
-                        .foregroundStyle(viewModel.isMonitoring ? .primary : .orange)
+                        .foregroundStyle(viewModel.isMonitoring ? Color.primary : Color.orange)
                     }
                     .buttonStyle(
                         MacScalePressButtonStyle(
@@ -2406,7 +2410,7 @@ private struct MacStatusBanner: View {
             ZStack(alignment: .leading) {
                 Text(text)
                     .font(.caption)
-                    .foregroundStyle(tone == .neutral ? .secondary : (tone == .warning ? .orange : .primary))
+                    .foregroundStyle(tone == .neutral ? Color.secondary : (tone == .warning ? Color.orange : Color.primary))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
                     .id(text)
@@ -2481,41 +2485,45 @@ private struct MacClipboardListView: View {
                     .transition(MacClipTransition.disclosure(reduceMotion: reduceMotion))
             }
 
-            if viewModel.filteredItems.isEmpty {
-                emptyStateView
-                    .id(emptyStateKey)
-                    .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(viewModel.filteredItems) { item in
-                            MacClipItemRow(
-                                item: item,
-                                isCopied: viewModel.recentlyCopiedItemID == item.id,
-                                thumbnailSlot: (item.kind == .image || item.kind == .video)
-                                    ? viewModel.thumbnailSlot(for: item)
-                                    : nil,
-                                onCopy: { viewModel.copyToPasteboard(item) },
-                                onRevealInFinder: { viewModel.revealMediaInFinder(item) },
-                                onTogglePin: { viewModel.togglePin(item) },
-                                onDelete: { viewModel.delete(item) }
-                            )
-                            .transition(MacClipTransition.card(reduceMotion: reduceMotion))
+            ZStack(alignment: .top) {
+                if viewModel.filteredItems.isEmpty {
+                    emptyStateView
+                        .id(emptyStateKey)
+                        .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(viewModel.filteredItems) { item in
+                                MacClipItemRow(
+                                    item: item,
+                                    isCopied: viewModel.recentlyCopiedItemID == item.id,
+                                    thumbnailSlot: (item.kind == .image || item.kind == .video)
+                                        ? viewModel.thumbnailSlot(for: item)
+                                        : nil,
+                                    onCopy: { viewModel.copyToPasteboard(item) },
+                                    onRevealInFinder: { viewModel.revealMediaInFinder(item) },
+                                    onTogglePin: { viewModel.togglePin(item) },
+                                    onDelete: { viewModel.delete(item) }
+                                )
+                                .transition(MacClipTransition.card(reduceMotion: reduceMotion))
+                            }
                         }
+                        .padding(.vertical, 2)
+                        .padding(.trailing, 2)
+                        .animation(
+                            MacClipMotion.adaptive(MacClipMotion.reorder, reduceMotion: reduceMotion),
+                            value: viewModel.filteredItemIDs
+                        )
                     }
-                    .padding(.vertical, 2)
-                    .padding(.trailing, 2)
+                    .frame(height: targetScrollHeight)
                     .animation(
-                        MacClipMotion.adaptive(MacClipMotion.reorder, reduceMotion: reduceMotion),
-                        value: viewModel.filteredItemIDs
+                        MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion),
+                        value: targetScrollHeight
                     )
+                    .transition(.opacity)
                 }
-                .frame(height: targetScrollHeight)
-                .animation(
-                    MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion),
-                    value: targetScrollHeight
-                )
             }
+            .clipped()
         }
         .animation(
             MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion),
@@ -2597,6 +2605,10 @@ private struct MacClipboardListView: View {
             .animation(
                 MacClipMotion.adaptive(MacClipMotion.snappy, reduceMotion: reduceMotion),
                 value: visibleCategories
+            )
+            .animation(
+                MacClipMotion.adaptive(MacClipMotion.tactile, reduceMotion: reduceMotion),
+                value: viewModel.selectedCategory
             )
         }
     }
@@ -2837,7 +2849,68 @@ private struct MacClipItemRow: View {
 
     @ViewBuilder
     private var trailingControls: some View {
-        ZStack(alignment: .trailing) {
+        // Constant-footprint trailing actions so hovering or copying NEVER causes preview text to reflow.
+        HStack(spacing: 2) {
+            if isMedia {
+                Button(action: onRevealInFinder) {
+                    Image(systemName: "folder")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(
+                    MacScalePressButtonStyle(
+                        pressedScale: 0.88,
+                        hoverFillOpacity: 0.11,
+                        cornerRadius: 5.5
+                    )
+                )
+                .opacity(isHovered ? 1.0 : 0.72)
+                .help("在访达中显示")
+            }
+
+            Button(action: onTogglePin) {
+                Image(systemName: item.isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(item.isPinned ? .orange : .secondary)
+                    .contentTransition(.symbolEffect(.replace.downUp))
+                    .rotationEffect(.degrees(item.isPinned ? 0 : 12))
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(
+                MacScalePressButtonStyle(
+                    pressedScale: 0.86,
+                    hoverFillOpacity: 0.11,
+                    hoverTint: item.isPinned ? .orange : .primary,
+                    cornerRadius: 5.5
+                )
+            )
+            .opacity(item.isPinned || isHovered ? 1.0 : 0.62)
+            .help(item.isPinned ? "取消置顶" : "置顶")
+
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 22, height: 22)
+            }
+            .buttonStyle(
+                MacScalePressButtonStyle(
+                    pressedScale: 0.86,
+                    hoverFillOpacity: 0.14,
+                    hoverTint: .red,
+                    cornerRadius: 5.5
+                )
+            )
+            .opacity(isHovered ? 0.92 : 0)
+            .scaleEffect(isHovered || reduceMotion ? 1.0 : 0.82)
+            .allowsHitTesting(isHovered && !isCopied)
+            .help("删除此条记录")
+        }
+        .opacity(isCopied ? 0 : 1)
+        .scaleEffect(isCopied && !reduceMotion ? 0.84 : 1.0)
+        .allowsHitTesting(!isCopied)
+        .overlay(alignment: .trailing) {
             if isCopied {
                 HStack(spacing: 3.5) {
                     Image(systemName: "checkmark")
@@ -2850,65 +2923,12 @@ private struct MacClipItemRow: View {
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(Color.green.opacity(0.16), in: Capsule())
-                .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
-            } else {
-                HStack(spacing: 2) {
-                    if isMedia {
-                        Button(action: onRevealInFinder) {
-                            Image(systemName: "folder")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22, height: 22)
-                        }
-                        .buttonStyle(
-                            MacScalePressButtonStyle(
-                                pressedScale: 0.88,
-                                hoverFillOpacity: 0.11,
-                                cornerRadius: 5.5
-                            )
-                        )
-                        .opacity(isHovered ? 1.0 : 0.72)
-                        .help("在访达中显示")
-                    }
-
-                    Button(action: onTogglePin) {
-                        Image(systemName: item.isPinned ? "pin.fill" : "pin")
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(item.isPinned ? .orange : .secondary)
-                            .contentTransition(.symbolEffect(.replace.downUp))
-                            .rotationEffect(.degrees(item.isPinned ? 0 : 12))
-                            .frame(width: 22, height: 22)
-                    }
-                    .buttonStyle(
-                        MacScalePressButtonStyle(
-                            pressedScale: 0.86,
-                            hoverFillOpacity: 0.11,
-                            hoverTint: item.isPinned ? .orange : .primary,
-                            cornerRadius: 5.5
-                        )
-                    )
-                    .opacity(item.isPinned || isHovered ? 1.0 : 0.62)
-                    .help(item.isPinned ? "取消置顶" : "置顶")
-
-                    if isHovered {
-                        Button(action: onDelete) {
-                            Image(systemName: "trash")
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 22, height: 22)
-                        }
-                        .buttonStyle(
-                            MacScalePressButtonStyle(
-                                pressedScale: 0.86,
-                                hoverFillOpacity: 0.14,
-                                hoverTint: .red,
-                                cornerRadius: 5.5
-                            )
-                        )
-                        .help("删除此条记录")
-                        .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
-                    }
-                }
+                .overlay(
+                    Capsule()
+                        .strokeBorder(Color.green.opacity(0.28), lineWidth: 0.75)
+                )
+                .fixedSize()
+                .allowsHitTesting(false)
                 .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
             }
         }
@@ -3051,6 +3071,11 @@ private struct MacChannelIconButton: View {
                             .fill(iconColor)
                             .frame(width: 14, height: 2)
                             .matchedGeometryEffect(id: "macSelectedChannelBar", in: indicatorNamespace)
+                            .transition(
+                                reduceMotion
+                                    ? .opacity
+                                    : .opacity.combined(with: .scale(scale: 0.45))
+                            )
                     }
                 }
             }
@@ -3735,19 +3760,19 @@ private struct MacSyncSettingsView: View {
                             value: viewModel.isDefaultRelayURL
                         )
 
-                        Group {
+                        ZStack(alignment: .leading) {
                             if !viewModel.isRelayURLValid {
                                 Text("请输入有效的 wss:// 或 https:// 地址（明文仅限本机回环）。")
                                     .font(.caption2)
                                     .foregroundStyle(.orange)
+                                    .transition(MacClipTransition.disclosure(reduceMotion: reduceMotion))
                             } else {
                                 Text("所有文字、图片与视频均在本机完成 AES-256-GCM 端到端加密后再转发；此地址会自动通过 iCloud 同步至你的其他 Apple 设备。")
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
+                                    .transition(MacClipTransition.disclosure(reduceMotion: reduceMotion))
                             }
                         }
-                        .id(viewModel.isRelayURLValid)
-                        .transition(MacClipTransition.disclosure(reduceMotion: reduceMotion))
                         .animation(
                             MacClipMotion.adaptive(MacClipMotion.smooth, reduceMotion: reduceMotion),
                             value: viewModel.isRelayURLValid
@@ -3781,42 +3806,47 @@ private struct MacSyncSettingsView: View {
                             .frame(maxWidth: 185)
                         }
 
-                        if viewModel.iCloudCleanupPolicy.mode == .byCount {
-                            HStack(spacing: 8) {
-                                Text("保留最新")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Picker("保留条数", selection: iCloudCleanupCountBinding) {
-                                    ForEach(iCloudCountOptions, id: \.self) { count in
-                                        Text("\(count) 条").tag(count)
+                        if viewModel.iCloudCleanupPolicy.isEnabled {
+                            ZStack(alignment: .leading) {
+                                if viewModel.iCloudCleanupPolicy.mode == .byCount {
+                                    HStack(spacing: 8) {
+                                        Text("保留最新")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Picker("保留条数", selection: iCloudCleanupCountBinding) {
+                                            ForEach(iCloudCountOptions, id: \.self) { count in
+                                                Text("\(count) 条").tag(count)
+                                            }
+                                        }
+                                        .labelsHidden()
+                                        .controlSize(.small)
+                                        .frame(width: 92)
+
+                                        Spacer(minLength: 4)
+
+                                        cleanupNowButton
                                     }
-                                }
-                                .labelsHidden()
-                                .controlSize(.small)
-                                .frame(width: 92)
+                                    .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
+                                } else if viewModel.iCloudCleanupPolicy.mode == .byDays {
+                                    HStack(spacing: 8) {
+                                        Text("保留最近")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                        Picker("保留天数", selection: iCloudCleanupDaysBinding) {
+                                            ForEach(iCloudDaysOptions, id: \.self) { days in
+                                                Text("\(days) 天").tag(days)
+                                            }
+                                        }
+                                        .labelsHidden()
+                                        .controlSize(.small)
+                                        .frame(width: 92)
 
-                                Spacer(minLength: 4)
+                                        Spacer(minLength: 4)
 
-                                cleanupNowButton
-                            }
-                            .transition(MacClipTransition.disclosure(reduceMotion: reduceMotion))
-                        } else if viewModel.iCloudCleanupPolicy.mode == .byDays {
-                            HStack(spacing: 8) {
-                                Text("保留最近")
-                                    .font(.caption2)
-                                    .foregroundStyle(.secondary)
-                                Picker("保留天数", selection: iCloudCleanupDaysBinding) {
-                                    ForEach(iCloudDaysOptions, id: \.self) { days in
-                                        Text("\(days) 天").tag(days)
+                                        cleanupNowButton
                                     }
+                                    .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
                                 }
-                                .labelsHidden()
-                                .controlSize(.small)
-                                .frame(width: 92)
-
-                                Spacer(minLength: 4)
-
-                                cleanupNowButton
                             }
                             .transition(MacClipTransition.disclosure(reduceMotion: reduceMotion))
                         }
@@ -3896,30 +3926,30 @@ private struct MacSyncSettingsView: View {
             viewModel.reconcileICloudSettingsFromCloud()
             if viewModel.relayEnabled && !viewModel.isRelayURLValid {
                 withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
-                    expandedChannels.insert(.relay)
+                    _ = expandedChannels.insert(.relay)
                 }
             }
         }
         .onChange(of: viewModel.lanEnabled) { _, enabled in
             if !enabled {
                 withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
-                    expandedChannels.remove(.lan)
+                    _ = expandedChannels.remove(.lan)
                 }
             }
         }
         .onChange(of: viewModel.relayEnabled) { _, enabled in
             withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
                 if !enabled {
-                    expandedChannels.remove(.relay)
+                    _ = expandedChannels.remove(.relay)
                 } else if !viewModel.isRelayURLValid {
-                    expandedChannels.insert(.relay)
+                    _ = expandedChannels.insert(.relay)
                 }
             }
         }
         .onChange(of: viewModel.cloudKitEnabled) { _, enabled in
             if !enabled {
                 withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
-                    expandedChannels.remove(.cloudKit)
+                    _ = expandedChannels.remove(.cloudKit)
                 }
             }
         }
