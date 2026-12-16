@@ -16,53 +16,53 @@ export function SupportPage() {
     ? [
         {
           step: "1",
-          title: "在 Mac 与 iPhone 安装并自动同步密钥",
+          title: "全端安装并统一房间指纹",
           detail:
-            "在 Mac（macOS 15+）与 iPhone / iPad（iOS 18+）登录同一 Apple 账户并开启 iCloud 钥匙串，打开剪存即可自动共享同一把 256-bit 加密密钥，并比对设置页中的房间指纹。",
+            "苹果设备登录同一 Apple 账户开启 iCloud 钥匙串即可免配对自动共享密钥；Windows（MyGo）、Android 与鸿蒙端只需输入同一段自定义同步口令（或导入同步密钥），核对「房间指纹」一致即可互通。",
         },
         {
           step: "2",
-          title: "按需配置三层同步通道",
+          title: "按需自由开关三种同步通道",
           detail:
-            "默认同时开启「局域网直连（LAN）」与「加密中继（Relay）」。同 Wi-Fi 下自动走毫秒级 Bonjour 直连，跨网走 Cloudflare 加密中继；你也可以在设置中填写自托管 Relay 地址或开启 iCloud 归档。",
+            "Mac / iOS 支持顶部一键开关「局域网直连（LAN）」「加密中继（Relay）」与「iCloud 归档」；Windows / Android / 鸿蒙支持 LAN 与 Relay 独立开关，也可随时填入自托管 Cloudflare Relay 地址。",
         },
         {
           step: "3",
-          title: "添加自定义键盘、小组件与控制中心",
+          title: "启用各端原生快捷入口",
           detail:
-            "在 iPhone「系统设置 → 通用 → 键盘」中添加「剪存」并开启「允许完全访问」即可在任意输入框秒贴历史；同时可在桌面添加「剪存快捷同步」交互小组件，或在控制中心添加「推送 / 拉取」快捷按钮。",
+            "iOS 添加自定义键盘、交互小组件与控制中心按钮；Android 启用通知栏快捷磁贴与 Share Sheet；鸿蒙使用官方 PasteButton 安全控件免受限权限一键同步；Windows / macOS 常驻托盘与菜单栏后台自动监听。",
         },
         {
           step: "4",
-          title: "绑定操作按钮或轻点背面（可选）",
+          title: "绑定操作按钮或自托管中继（可选）",
           detail:
-            "在系统「操作按钮」或「辅助功能 → 触控 → 轻点背面」中选择剪存的「推送当前剪贴板到电脑」或「拉取电脑最新剪贴板」App Intent，即可真正免打开 App 完成双向秒同步。",
+            "iPhone 可将剪存 App Intents 绑到操作按钮或轻点背面；所有端均支持在设置页指向你自托管的 Cloudflare Workers 中继，实现 100% 自主可控。",
         },
       ]
     : [
         {
           step: "1",
-          title: "Install on Mac & iPhone for Zero-Pairing Keys",
+          title: "Install & Match Room Fingerprints",
           detail:
-            "Sign into the same Apple Account with iCloud Keychain enabled on Mac (macOS 15+) and iPhone/iPad (iOS 18+). Launch ClipNest on both devices—your 256-bit E2EE master key syncs automatically; verify the matching room fingerprint in Settings.",
+            "Apple devices share the 256-bit key automatically via iCloud Keychain. Windows (MyGo), Android, and HarmonyOS devices join by entering the same custom passphrase (or importing a sync key)—just verify the matching Room Fingerprint.",
         },
         {
           step: "2",
-          title: "Choose Your Sync Channels",
+          title: "Toggle Your Sync Channels Freely",
           detail:
-            "LAN Direct and Encrypted Relay are enabled by default for instant local and 5G sync. You can optionally enable iCloud (CloudKit) archival, switch to LAN-only, or paste your own self-hosted Cloudflare Workers Relay URL.",
+            "Toggle LAN Direct, Encrypted Relay, and (on Apple) iCloud Archive independently anytime. Paste your own self-hosted Cloudflare Workers Relay URL in Settings whenever you want.",
         },
         {
           step: "3",
-          title: "Enable Keyboard, Widgets & Control Center",
+          title: "Enable Native System Shortcuts",
           detail:
-            'Add ClipNest under iOS Settings → General → Keyboard and turn on "Allow Full Access" to paste history in any app. Add the ClipNest Quick Sync interactive widget to your Home Screen or Push/Pull controls to Control Center.',
+            "Add Keyboard, Interactive Widgets & Control Center on iOS; Quick Settings Tile & Share Sheet on Android; official PasteButton on HarmonyOS NEXT; and background tray/menu-bar auto-watch on Windows & macOS.",
         },
         {
           step: "4",
-          title: "Bind Action Button or Back Tap (Optional)",
+          title: "Bind Action Button or Self-Host (Optional)",
           detail:
-            'Assign ClipNest’s "Push Clipboard to Mac" or "Pull Latest Clip" App Intents to iPhone’s Action Button or Back Tap to sync text and images in the background without opening the app.',
+            "Bind ClipNest App Intents to iPhone’s Action Button or Back Tap, and optionally deploy Relay/ to your own Cloudflare account in under a minute.",
         },
       ];
 
@@ -73,8 +73,8 @@ export function SupportPage() {
           a: "Apple 通用剪贴板采用「按下粘贴时才通过蓝牙发现并经 AWDL 拉取」的按需拉取机制，常常转圈 1~5 秒甚至超时失败。剪存改为「复制即推送 + 本地预缓存」，同 Wi-Fi 下通过 Bonjour 直连 10~50ms 落库，跨网通过 Cloudflare Workers 加密中继 100~300ms 到达，粘贴时直接本地命中。",
         },
         {
-          q: "如果 Mac 和 iPhone 登录的是不同的 Apple ID，也能同步吗？",
-          a: "可以！只需在两端剪存的「设置」中输入同一段自定义同步口令，两台设备会在本地派生出完全一致的 256-bit 加密密钥与匿名房间 ID，无需登录同一 iCloud 即可通过 LAN 或加密中继互联。",
+          q: "Mac、Windows、Android 和鸿蒙怎么跨生态互通？",
+          a: "全平台共用同一套公开的端到端加密协议（docs/protocol.md）与测试向量。只需在各端设置中输入相同的自定义同步口令（PBKDF2-HMAC-SHA256 600,000 次派生）或复制/导入同步密钥，确认 8 位「房间指纹」一致，即可通过加密中继与局域网无缝互传图文视频。",
         },
         {
           q: "Mac 菜单栏常驻监听剪贴板，会把 1Password 里的密码也同步出去吗？",
@@ -90,7 +90,7 @@ export function SupportPage() {
         },
         {
           q: "如何自托管自己的 Cloudflare Workers 加密中继？",
-          a: "仓库根目录下的 Relay/ 即为完整的 Cloudflare Workers + Durable Objects（SQLite 存储）中继代码。只需在 Relay/ 目录部署到你自己的 Cloudflare 账号，然后将得到的 wss:// 地址填入 Mac 与 iPhone 剪存设置中的「中继地址」即可。",
+          a: "仓库根目录下的 Relay/ 即为完整的 Cloudflare Workers + Durable Objects（SQLite 存储）中继代码。只需在 Relay/ 目录部署到你自己的 Cloudflare 账号，然后将得到的 wss:// 地址填入各端剪存设置中的「中继地址」即可。",
         },
       ]
     : [
@@ -99,8 +99,8 @@ export function SupportPage() {
           a: "Apple Universal Clipboard waits until you paste to discover nearby devices over Bluetooth and pull over AWDL—often stalling for 1–5 seconds or timing out. ClipNest pushes immediately when you copy and pre-caches locally: 10–50ms over Bonjour LAN on the same Wi-Fi, or 100–300ms via E2EE Cloudflare Relay across networks.",
         },
         {
-          q: "Can I sync devices signed into different Apple Accounts?",
-          a: "Yes! Enter the same custom sync passphrase in Settings on both devices. ClipNest derives an identical 256-bit key and anonymous room ID locally on each device so they sync over LAN or Relay without sharing an iCloud account.",
+          q: "How do macOS, Windows, Android, and HarmonyOS sync together?",
+          a: "All five platforms implement the exact same byte-verified E2EE wire protocol (docs/protocol.md). Enter the same custom sync passphrase (PBKDF2-HMAC-SHA256, 600,000 iterations) or import a sync key on each device, confirm the 8-char Room Fingerprint matches, and sync seamlessly over Relay or LAN.",
         },
         {
           q: "Will the macOS menu bar listener sync passwords from 1Password?",
@@ -133,8 +133,8 @@ export function SupportPage() {
 
         <p className="mt-3 max-w-2xl text-[16px] leading-[1.65] text-[var(--ink-secondary)]">
           {isZh
-            ? "三分钟打通 Mac ⇄ iPhone 毫秒级端到端加密剪贴板，支持局域网直连、Cloudflare 自托管中继与全系统 iOS 快捷入口。"
-            : "Set up millisecond end-to-end encrypted clipboard sync between Mac and iPhone in minutes, with LAN direct, optional self-hosted Cloudflare Relay, and native iOS quick surfaces."}
+            ? "三分钟打通 Mac、iPhone/iPad、Windows、Android 与鸿蒙毫秒级端到端加密剪贴板，支持三通道自由开关与 Cloudflare 自托管中继。"
+            : "Set up millisecond end-to-end encrypted clipboard sync across macOS, iOS/iPadOS, Windows, Android, and HarmonyOS NEXT in minutes."}
         </p>
 
         {/* Step-by-Step Setup */}
@@ -216,15 +216,17 @@ export function SupportPage() {
             </h2>
             <dl className="mt-4 space-y-2.5 text-[14px]">
               <div className="flex justify-between gap-4">
-                <dt className="text-[var(--ink-secondary)]">{isZh ? "适用设备" : "Platforms"}</dt>
-                <dd className="m-0 font-medium text-[var(--ink)]">Mac · iPhone · iPad</dd>
+                <dt className="text-[var(--ink-secondary)]">{isZh ? "适用平台" : "Platforms"}</dt>
+                <dd className="m-0 font-medium text-[var(--ink)] text-right">
+                  macOS · iOS / iPadOS · Windows · Android · 鸿蒙
+                </dd>
               </div>
               <div className="flex justify-between gap-4">
                 <dt className="text-[var(--ink-secondary)]">
                   {isZh ? "最低系统版本" : "Minimum OS"}
                 </dt>
-                <dd className="m-0 font-medium text-[var(--ink)]">
-                  {SITE_CONFIG.minMacOS}+ / {SITE_CONFIG.minIOS}+
+                <dd className="m-0 font-medium text-[var(--ink)] text-right">
+                  {SITE_CONFIG.minMacOS}+ / {SITE_CONFIG.minIOS}+ / Win 10+ / Android 8+ / HarmonyOS NEXT
                 </dd>
               </div>
               <div className="flex justify-between gap-4">

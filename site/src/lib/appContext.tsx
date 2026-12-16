@@ -10,6 +10,9 @@ export const SITE_CONFIG = {
   version: "0.1.0",
   minMacOS: "macOS 15",
   minIOS: "iOS 18",
+  minWindows: "Windows 10/11",
+  minAndroid: "Android 8.0+",
+  minHarmony: "HarmonyOS NEXT",
   // Replace with your live App Store URL once the listing is published
   appStoreUrl: "https://apps.apple.com",
   appStoreReady: false,

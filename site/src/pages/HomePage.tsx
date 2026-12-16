@@ -13,9 +13,9 @@ export function HomePage() {
         {
           tier: "01",
           name: "LAN 局域网直连",
-          tech: "Bonjour + TCP/TLS",
+          tech: "mDNS + TLS",
           latency: "10–50 ms",
-          desc: "同 Wi-Fi 下设备点对点秒传文本与大文件，零流量不出内网。",
+          desc: "同 Wi-Fi 下设备点对点秒传文本与大文件，零流量不出内网，随时独立开关。",
           badgeClass: "bg-[var(--mint-soft)] text-[var(--mint)]",
         },
         {
@@ -23,15 +23,15 @@ export function HomePage() {
           name: "Cloudflare 零知识中继",
           tech: "Workers + Durable Objects",
           latency: "100–300 ms",
-          desc: "5G、代理或隔离网下实时接力，短期持久化存储最近 20 条以内的密文和路由元数据，10 分钟过期。",
+          desc: "Mac / iOS / Windows / Android / 鸿蒙全端跨网 5G 实时接力，密文热缓存 10 分钟自动过期。",
           badgeClass: "bg-[var(--soft)] text-[var(--action)]",
         },
         {
           tier: "03",
           name: "iCloud 私有归档",
-          tech: "CloudKit Private DB",
+          tech: "Apple CloudKit",
           latency: "持久同步",
-          desc: "可选长期历史、置顶收藏与换机恢复，无中继时亦可跨网兜底。",
+          desc: "苹果生态可选长期历史、置顶收藏与换机恢复，无中继时亦可跨网兜底。",
           badgeClass: "bg-[var(--amber-soft)] text-[var(--amber)]",
         },
       ]
@@ -39,9 +39,9 @@ export function HomePage() {
         {
           tier: "01",
           name: "LAN Direct",
-          tech: "Bonjour + TCP/TLS",
+          tech: "mDNS + TLS",
           latency: "10–50 ms",
-          desc: "Peer-to-peer over local Wi-Fi for text and large media. Zero external traffic.",
+          desc: "Peer-to-peer over local Wi-Fi for text and large media. Zero external traffic, toggleable anytime.",
           badgeClass: "bg-[var(--mint-soft)] text-[var(--mint)]",
         },
         {
@@ -49,15 +49,15 @@ export function HomePage() {
           name: "Zero-Knowledge Relay",
           tech: "Cloudflare Workers + DO",
           latency: "100–300 ms",
-          desc: "Real-time across 5G or VPNs. The relay persists up to 20 recent encrypted items and routing metadata for 10 minutes.",
+          desc: "Real-time across macOS, iOS, Windows, Android & HarmonyOS over 5G/VPN. Encrypted cache expires in 10 min.",
           badgeClass: "bg-[var(--soft)] text-[var(--action)]",
         },
         {
           tier: "03",
           name: "iCloud Archive",
-          tech: "CloudKit Private DB",
+          tech: "Apple CloudKit",
           latency: "Persistent",
-          desc: "Optional long-term history, pinned favorites, and seamless device restore.",
+          desc: "Optional long-term history, pinned favorites, and seamless Apple device restore.",
           badgeClass: "bg-[var(--amber-soft)] text-[var(--amber)]",
         },
       ];
@@ -65,14 +65,14 @@ export function HomePage() {
   const pasteboardFilters = isZh
     ? [
         { name: "1Password 密码项", type: "com.agilebits.onepassword", blocked: true },
-        { name: "系统隐藏凭据", type: "org.nspasteboard.ConcealedType", blocked: true },
-        { name: "临时敏感内容", type: "org.nspasteboard.TransientType", blocked: true },
-        { name: "日常文本 / 链接 / 截图", type: "AES-256-GCM 加密同步", blocked: false },
+        { name: "系统隐藏凭据（macOS / Win）", type: "ConcealedType / ExcludeHistory", blocked: true },
+        { name: "同步密钥防泄露", type: "clipnest-key: 前缀自动拦截", blocked: true },
+        { name: "日常文本 / 链接 / 图文视频", type: "AES-256-GCM 加密同步", blocked: false },
       ]
     : [
         { name: "1Password Secrets", type: "com.agilebits.onepassword", blocked: true },
-        { name: "Concealed Credentials", type: "org.nspasteboard.ConcealedType", blocked: true },
-        { name: "Transient Pasteboard", type: "org.nspasteboard.TransientType", blocked: true },
+        { name: "Concealed (macOS / Win)", type: "ConcealedType / ExcludeHistory", blocked: true },
+        { name: "Sync Key Guard", type: "clipnest-key: auto-excluded", blocked: true },
         { name: "Text, URLs & Media", type: "Sealed with AES-256-GCM", blocked: false },
       ];
 
@@ -80,65 +80,65 @@ export function HomePage() {
     ? [
         {
           title: "macOS 菜单栏常驻",
-          tag: "⌘C → ⌘V",
-          desc: "后台监听复制并秒推，收到手机内容直接写回系统剪贴板。",
+          tag: "Swift 6",
+          desc: "⌘C → ⌘V 后台监听，顶部 LAN / Relay / iCloud 三通道胶囊一键开关。",
         },
         {
-          title: "iOS 自定义键盘",
-          tag: "任意 App",
-          desc: "呼出键盘即见最近历史与收藏，点一下直接上屏，无需切应用。",
+          title: "iOS & iPadOS 原生",
+          tag: "Liquid Glass",
+          desc: "自定义键盘、交互小组件、控制中心、操作按钮与免弹窗 PasteButton。",
         },
         {
-          title: "桌面交互小组件",
-          tag: "WidgetKit",
-          desc: "主屏幕一键推送、拉取或点选历史条目复制，零启动延迟。",
+          title: "Windows 轻量托盘",
+          tag: "MyGo · 零 CGO",
+          desc: "原生 Win32 剪贴板事件监听、DPAPI 密钥保护与 LAN / Relay 双通道即时开关。",
         },
         {
-          title: "控制中心双按钮",
-          tag: "iOS 18+",
-          desc: "下拉控制中心直接触发「推送剪贴板」与「拉取电脑最新」。",
+          title: "Android 原生客户端",
+          tag: "Kotlin · Compose",
+          desc: "通知栏快捷磁贴、Share Sheet 图文视频分享、Keystore 加密与后台同步。",
         },
         {
-          title: "操作按钮 / 轻点背面",
-          tag: "App Intents",
-          desc: "绑定后台快捷动作，单手盲操完成图文加密双向接力。",
+          title: "鸿蒙 HarmonyOS NEXT",
+          tag: "ArkTS · ArkUI",
+          desc: "官方 PasteButton 安全控件免受限权限一键读取，AssetStore 硬件级托管密钥。",
         },
         {
-          title: "免弹窗 PasteButton",
-          tag: "Share Sheet",
-          desc: "符合 App Store 隐私规范，配合系统分享菜单随手收录万物。",
+          title: "统一零知识协议核心",
+          tag: "Swift · Go · KT · TS",
+          desc: "共享跨语言测试向量，PBKDF2 60 万次 + HKDF + AES-256-GCM 全端逐字节互通。",
         },
       ]
     : [
         {
           title: "macOS Menu Bar",
-          tag: "⌘C → ⌘V",
-          desc: "Auto-watches local copies and writes incoming iPhone clips straight to pasteboard.",
+          tag: "Swift 6",
+          desc: "Background ⌘C → ⌘V watcher with instant LAN, Relay & iCloud toggle pills.",
         },
         {
-          title: "Custom Keyboard",
-          tag: "Any App",
-          desc: "Insert recent and pinned clips inside any iOS text field without switching apps.",
+          title: "iOS & iPadOS Native",
+          tag: "Liquid Glass",
+          desc: "Custom Keyboard, Interactive Widgets, Control Center, App Intents & PasteButton.",
         },
         {
-          title: "Interactive Widgets",
-          tag: "WidgetKit",
-          desc: "Push, pull, or tap any recent clip straight from your Home or Lock Screen.",
+          title: "Windows Tray App",
+          tag: "MyGo · Zero CGO",
+          desc: "Native Win32 clipboard listener, DPAPI key protection & instant LAN/Relay toggles.",
         },
         {
-          title: "Control Center",
-          tag: "iOS 18+",
-          desc: "Native Push & Pull controls accessible with one swipe from anywhere.",
+          title: "Android Native App",
+          tag: "Kotlin · Compose",
+          desc: "Quick Settings Tile, Share Sheet media capture, Keystore vault & background sync.",
         },
         {
-          title: "Action Button & Back Tap",
-          tag: "App Intents",
-          desc: "Run background clipboard sync hands-free without opening the main app.",
+          title: "HarmonyOS NEXT",
+          tag: "ArkTS · ArkUI",
+          desc: "Official PasteButton security control for frictionless capture + AssetStore keys.",
         },
         {
-          title: "PasteButton & Share",
-          tag: "System Native",
-          desc: "Zero paste-permission nags, plus full Share Extension support for text & media.",
+          title: "Unified E2EE Protocol",
+          tag: "Swift · Go · KT · TS",
+          desc: "Shared cross-language vectors: PBKDF2 600k + HKDF + AES-256-GCM byte-for-byte.",
         },
       ];
 
@@ -162,21 +162,21 @@ export function HomePage() {
               <span className="h-2 w-2 rounded-full bg-[var(--mint)]" />
               <span className="truncate">
                 {isZh
-                  ? `${SITE_CONFIG.minMacOS}+ & ${SITE_CONFIG.minIOS}+ · 开源 Swift 6 · 默认端到端加密`
-                  : `${SITE_CONFIG.minMacOS}+ & ${SITE_CONFIG.minIOS}+ · Open-Source Swift 6 · E2EE`}
+                  ? "macOS · iOS · Windows · Android · 鸿蒙 · 全端开源 · 默认端到端加密"
+                  : "macOS · iOS · Windows · Android · HarmonyOS · Open Source · E2EE"}
               </span>
             </div>
 
             <h1 className="hero-lead mt-5 text-[34px] font-semibold leading-[1.08] tracking-[-0.04em] text-[var(--ink)] sm:mt-6 sm:text-[50px] lg:text-[60px] lg:leading-[1.04]">
               {isZh ? (
                 <>
-                  把 Mac 与 iPhone 的剪贴板，
+                  把你所有设备的剪贴板，
                   <br />
                   <span className="text-[var(--ink-secondary)]">缝成同一块无缝玻璃。</span>
                 </>
               ) : (
                 <>
-                  Your Mac &amp; iPhone clipboard,
+                  Every device’s clipboard,
                   <br />
                   <span className="text-[var(--ink-secondary)]">
                     fused into one instant surface.
@@ -187,8 +187,8 @@ export function HomePage() {
 
             <p className="hero-support-1 mx-auto mt-4 max-w-2xl text-[15.5px] leading-[1.7] text-[var(--ink-secondary)] sm:mt-5 sm:text-[18px]">
               {isZh
-                ? "剪存（ClipNest）专为替代卡顿转圈的 Apple Handoff 而生。复制即推送、默认 AES-256-GCM 端到端加密，局域网 10–50ms 秒传图文与视频，跨网 5G 由开源 Cloudflare 中继无缝接力。"
-                : "Built to replace sluggish Universal Clipboard spinners. Push-first, AES-256-GCM end-to-end encrypted sync delivering text, photos, and videos in 10–50ms over LAN or seamlessly over 5G via an open-source Cloudflare Relay."}
+                ? "剪存（ClipNest）打通 macOS、iOS/iPadOS、Windows、Android 与鸿蒙 HarmonyOS NEXT。复制即推送、默认 AES-256-GCM 端到端加密，局域网 10–50ms 秒传图文视频，跨网 5G 由开源 Cloudflare 中继接力，三种连接方式随时自由开关。"
+                : "ClipNest bridges macOS, iOS/iPadOS, Windows, Android, and HarmonyOS NEXT under one open-source AES-256-GCM protocol. Push-first 10–50ms LAN sync, 5G Cloudflare Relay, and optional iCloud archive—with instant per-channel toggles."}
             </p>
 
             {/* Primary CTAs */}
@@ -333,8 +333,8 @@ export function HomePage() {
                 </h3>
                 <p className="mt-2 text-[14.5px] leading-[1.65] text-[var(--ink-secondary)]">
                   {isZh
-                    ? "Mac 端实时识别系统敏感剪贴板标记，自动跳过密码管理器写入的机密凭据。"
-                    : "The macOS listener checks NSPasteboard metadata markers and silently skips concealed credentials."}
+                    ? "macOS 与 Windows 端均实时识别系统敏感剪贴板标记，自动跳过密码管理器凭据及 clipnest-key 同步密钥。"
+                    : "macOS and Windows listeners inspect OS pasteboard flags and automatically skip concealed credentials and sync keys."}
                 </p>
               </div>
 
@@ -379,8 +379,8 @@ export function HomePage() {
                 </h3>
                 <p className="mt-2 text-[14.5px] leading-[1.65] text-[var(--ink-secondary)]">
                   {isZh
-                    ? "32 字节主密钥托管于您的个人 iCloud Keychain（也支持异 Apple ID 自定义口令），经 HKDF 派生出独立加密密钥与匿名房间 ID。"
-                    : "A 256-bit master key lives in your personal iCloud Keychain (or derives from a custom passphrase), splitting via HKDF into separate encryption and routing keys."}
+                    ? "苹果设备通过 iCloud Keychain 免扫码自动同步密钥；Windows / Android / 鸿蒙只需输入同一口令（PBKDF2 60 万次派生）或粘贴密钥即可立即入房互通。"
+                    : "Apple devices share keys automatically via iCloud Keychain; Windows, Android & HarmonyOS join instantly via a shared passphrase (PBKDF2 600k) or sync key."}
                 </p>
               </div>
 
@@ -388,7 +388,7 @@ export function HomePage() {
               <div className="mt-6 rounded-2xl border border-[var(--hairline)] bg-[var(--bg-canvas)] p-4">
                 <div className="flex items-center justify-between rounded-xl bg-[var(--bg-surface)] px-3 py-2 border border-[var(--hairline)]">
                   <span className="text-[12px] font-semibold text-[var(--ink)]">
-                    {isZh ? "iCloud Keychain 主密钥" : "iCloud Keychain Master Key"}
+                    {isZh ? "Keychain / DPAPI / 口令派生主密钥" : "Keychain / DPAPI / Passphrase Master Key"}
                   </span>
                   <span className="font-code text-[11px] font-bold text-[var(--action)]">
                     256-bit
@@ -418,16 +418,16 @@ export function HomePage() {
               </div>
             </article>
 
-            {/* Bento D (7 cols): 6 Native Apple Ecosystem Surfaces */}
+            {/* Bento D (7 cols): Full Cross-Platform Native Matrix */}
             <article className="surface-card card-interactive rounded-[26px] p-5 sm:p-7 lg:col-span-7 flex flex-col justify-between">
               <div>
                 <div className="font-code text-[11.5px] font-semibold uppercase tracking-[0.06em] text-[var(--action)]">
-                  {isZh ? "原生 APPLE 生态入口" : "NATIVE APPLE SURFACES"}
+                  {isZh ? "全平台原生客户端矩阵" : "ALL-PLATFORM NATIVE MATRIX"}
                 </div>
                 <h3 className="mt-2 text-[21px] sm:text-[23px] font-bold tracking-[-0.02em] text-[var(--ink)]">
                   {isZh
-                    ? "6 大系统级快捷入口，日常几乎不用打开主 App"
-                    : "Six native system surfaces. Never break flow."}
+                    ? "苹果、Windows、Android 与鸿蒙，各用最趁手的原生体验"
+                    : "macOS, iOS, Windows, Android & HarmonyOS—native everywhere."}
                 </h3>
               </div>
 
@@ -547,8 +547,8 @@ export function HomePage() {
             </h2>
             <p className="mx-auto mt-3 max-w-xl text-[14.5px] sm:text-[15.5px] leading-[1.68] text-[var(--ink-secondary)]">
               {isZh
-                ? `支持 ${SITE_CONFIG.minMacOS}+ 与 ${SITE_CONFIG.minIOS}+。开源透明，零账号、零广告 SDK，欢迎试用或部署属于你的私人加密中继。`
-                : `Requires ${SITE_CONFIG.minMacOS}+ and ${SITE_CONFIG.minIOS}+. Open source, zero accounts, zero ad SDKs—try it or deploy your own private relay.`}
+                ? `支持 ${SITE_CONFIG.minMacOS}+、${SITE_CONFIG.minIOS}+、${SITE_CONFIG.minWindows}、${SITE_CONFIG.minAndroid} 与 ${SITE_CONFIG.minHarmony}。开源透明，零账号、零广告 SDK，欢迎试用或自托管私人加密中继。`
+                : `Supports ${SITE_CONFIG.minMacOS}+, ${SITE_CONFIG.minIOS}+, ${SITE_CONFIG.minWindows}, ${SITE_CONFIG.minAndroid}, and ${SITE_CONFIG.minHarmony}. Open source, zero accounts, zero ad SDKs.`}
             </p>
 
             <div className="mt-7 flex flex-col sm:flex-row items-center justify-center gap-3">

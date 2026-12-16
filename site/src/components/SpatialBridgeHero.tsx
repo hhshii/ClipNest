@@ -2,9 +2,9 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { useApp } from "../lib/appContext.tsx";
 import { BrandMark } from "./BrandMark.tsx";
 
-type SourceId = "mac-pro" | "mac-studio" | "iphone";
+type SourceId = "mac-pro" | "windows-pc" | "iphone";
 type StrategyId = "lan" | "relay" | "icloud";
-type TargetId = "dst-iphone" | "dst-ipad" | "dst-mac";
+type TargetId = "dst-apple" | "dst-android" | "dst-harmony";
 type Tone = "mint" | "cobalt" | "amber" | "crimson";
 
 interface RouteLeg {
@@ -77,45 +77,45 @@ const SCENARIOS: Scenario[] = [
       {
         source: "mac-pro",
         strategy: "lan",
-        targets: ["dst-iphone", "dst-ipad", "dst-mac"],
+        targets: ["dst-apple", "dst-android", "dst-harmony"],
         tone: "mint",
         latencyLabel: "18 ms",
         packetCount: 1,
       },
     ],
     targetReceipts: {
-      "dst-iphone": { zh: "已写入剪贴板", en: "Pasteboard ready", ms: "18 ms", tone: "mint" },
-      "dst-ipad": { zh: "已写入剪贴板", en: "Pasteboard ready", ms: "19 ms", tone: "mint" },
-      "dst-mac": { zh: "直接 ⌘V 粘贴", en: "Ready for ⌘V", ms: "14 ms", tone: "mint" },
+      "dst-apple": { zh: "已写入剪贴板", en: "Pasteboard ready", ms: "18 ms", tone: "mint" },
+      "dst-android": { zh: "局域网直达", en: "LAN direct", ms: "21 ms", tone: "mint" },
+      "dst-harmony": { zh: "PasteButton 就绪", en: "PasteButton ready", ms: "22 ms", tone: "mint" },
     },
   },
   {
     id: "hybrid-fanout",
-    origin: "mac-pro",
-    originActionZh: "⌘C 复制链接",
-    originActionEn: "⌘C Link Copied",
+    origin: "windows-pc",
+    originActionZh: "Ctrl+C 复制链接",
+    originActionEn: "Ctrl+C Link",
     legs: [
       {
-        source: "mac-pro",
+        source: "windows-pc",
         strategy: "lan",
-        targets: ["dst-ipad", "dst-mac"],
+        targets: ["dst-apple"],
         tone: "mint",
         latencyLabel: "16 ms",
         packetCount: 1,
       },
       {
-        source: "mac-pro",
+        source: "windows-pc",
         strategy: "relay",
-        targets: ["dst-iphone"],
+        targets: ["dst-android", "dst-harmony"],
         tone: "cobalt",
         latencyLabel: "112 ms",
         packetCount: 1,
       },
     ],
     targetReceipts: {
-      "dst-iphone": { zh: "5G 中继秒达", en: "5G Relay hit", ms: "112 ms", tone: "cobalt" },
-      "dst-ipad": { zh: "局域网直达", en: "LAN direct", ms: "16 ms", tone: "mint" },
-      "dst-mac": { zh: "双机同步完成", en: "Mac synced", ms: "14 ms", tone: "mint" },
+      "dst-apple": { zh: "Mac / iPhone 秒达", en: "Apple synced", ms: "16 ms", tone: "mint" },
+      "dst-android": { zh: "5G 中继秒达", en: "5G Relay hit", ms: "112 ms", tone: "cobalt" },
+      "dst-harmony": { zh: "跨网密文送达", en: "Relay delivered", ms: "118 ms", tone: "cobalt" },
     },
   },
   {
@@ -127,20 +127,20 @@ const SCENARIOS: Scenario[] = [
       {
         source: "iphone",
         strategy: "relay",
-        targets: ["dst-mac", "dst-ipad"],
+        targets: ["dst-android", "dst-harmony"],
         tone: "cobalt",
         latencyLabel: "96 ms 缩略图",
         packetCount: 3,
       },
     ],
     targetReceipts: {
-      "dst-ipad": { zh: "已解密可预览", en: "Decrypted ready", ms: "Blob ✓", tone: "cobalt" },
-      "dst-mac": { zh: "自动落盘可用", en: "Saved to Mac", ms: "Blob ✓", tone: "cobalt" },
+      "dst-android": { zh: "已解密可预览", en: "Decrypted ready", ms: "Blob ✓", tone: "cobalt" },
+      "dst-harmony": { zh: "已解密入库", en: "Decrypted saved", ms: "Blob ✓", tone: "cobalt" },
     },
   },
   {
     id: "privacy-shield",
-    origin: "mac-studio",
+    origin: "windows-pc",
     originActionZh: "1Password 密码",
     originActionEn: "1Password Copy",
     blocked: true,
@@ -148,7 +148,7 @@ const SCENARIOS: Scenario[] = [
     blockReasonEn: "Blocked locally · 0 B sent",
     legs: [
       {
-        source: "mac-studio",
+        source: "windows-pc",
         strategy: "lan",
         targets: [],
         tone: "crimson",
@@ -167,24 +167,24 @@ const SCENARIOS: Scenario[] = [
       {
         source: "mac-pro",
         strategy: "relay",
-        targets: ["dst-iphone"],
+        targets: ["dst-android", "dst-harmony"],
         tone: "cobalt",
-        latencyLabel: "小组件拉取",
+        latencyLabel: "跨端实时推",
         packetCount: 1,
       },
       {
         source: "mac-pro",
         strategy: "icloud",
-        targets: ["dst-ipad", "dst-mac"],
+        targets: ["dst-apple"],
         tone: "amber",
         latencyLabel: "CloudKit",
         packetCount: 1,
       },
     ],
     targetReceipts: {
-      "dst-iphone": { zh: "小组件一键拉取", en: "Widget pulled", ms: "108 ms", tone: "cobalt" },
-      "dst-ipad": { zh: "收藏历史已归档", en: "Archived", ms: "iCloud ✓", tone: "amber" },
-      "dst-mac": { zh: "历史库已同步", en: "History synced", ms: "iCloud ✓", tone: "amber" },
+      "dst-apple": { zh: "iCloud 历史归档", en: "iCloud archived", ms: "iCloud ✓", tone: "amber" },
+      "dst-android": { zh: "磁贴一键拉取", en: "Tile synced", ms: "108 ms", tone: "cobalt" },
+      "dst-harmony": { zh: "鸿蒙端已同步", en: "Harmony synced", ms: "115 ms", tone: "cobalt" },
     },
   },
 ];
@@ -206,11 +206,11 @@ const SOURCE_NODES: {
     icon: "laptop",
   },
   {
-    id: "mac-studio",
-    nameZh: "Mac Studio",
-    nameEn: "Mac Studio",
-    subZh: "macOS · 双电脑协同",
-    subEn: "macOS · Multi-Mac",
+    id: "windows-pc",
+    nameZh: "Windows PC",
+    nameEn: "Windows PC",
+    subZh: "MyGo · Ctrl+C 托盘监听",
+    subEn: "MyGo · Tray listener",
     icon: "desktop",
   },
   {
@@ -235,24 +235,24 @@ const STRATEGY_NODES: {
     id: "lan",
     nameZh: "LAN 局域网直连",
     nameEn: "LAN Direct",
-    subZh: "Bonjour + TLS · 10–50ms",
-    subEn: "Bonjour + TLS · 10–50ms",
+    subZh: "mDNS + TLS · 10–50ms",
+    subEn: "mDNS + TLS · 10–50ms",
     tone: "mint",
   },
   {
     id: "relay",
     nameZh: "CF 零知识中继",
     nameEn: "CF E2EE Relay",
-    subZh: "Workers + DO · AES-GCM",
-    subEn: "Workers + DO · AES-GCM",
+    subZh: "Workers + DO · 全端通用",
+    subEn: "Workers + DO · All OS",
     tone: "cobalt",
   },
   {
     id: "icloud",
     nameZh: "iCloud 私有归档",
     nameEn: "iCloud Archive",
-    subZh: "CloudKit · 收藏与恢复",
-    subEn: "CloudKit · Persistence",
+    subZh: "Apple CloudKit · 收藏恢复",
+    subEn: "Apple CloudKit · Restore",
     tone: "amber",
   },
 ];
@@ -266,28 +266,28 @@ const TARGET_NODES: {
   icon: "phone" | "tablet" | "laptop";
 }[] = [
   {
-    id: "dst-iphone",
-    nameZh: "iPhone",
-    nameEn: "iPhone",
-    subZh: "主 App · 自定义键盘 · 小组件",
-    subEn: "App · Keyboard · Widget",
-    icon: "phone",
-  },
-  {
-    id: "dst-ipad",
-    nameZh: "iPad Pro",
-    nameEn: "iPad Pro",
-    subZh: "后台预热 · 快捷粘贴",
-    subEn: "Pre-warmed · Instant paste",
+    id: "dst-apple",
+    nameZh: "iPhone / iPad",
+    nameEn: "iPhone / iPad",
+    subZh: "自定义键盘 · 小组件 · iCloud",
+    subEn: "Keyboard · Widget · iCloud",
     icon: "tablet",
   },
   {
-    id: "dst-mac",
-    nameZh: "另一台 Mac",
-    nameEn: "Second Mac",
-    subZh: "自动写回 · 直接 ⌘V",
-    subEn: "Auto-written · Press ⌘V",
-    icon: "laptop",
+    id: "dst-android",
+    nameZh: "Android",
+    nameEn: "Android",
+    subZh: "快捷磁贴 · 分享 · 后台服务",
+    subEn: "Quick Tile · Share · Service",
+    icon: "phone",
+  },
+  {
+    id: "dst-harmony",
+    nameZh: "HarmonyOS NEXT",
+    nameEn: "HarmonyOS NEXT",
+    subZh: "PasteButton 安全控件 · 原生",
+    subEn: "PasteButton · Native ArkUI",
+    icon: "phone",
   },
 ];
 
