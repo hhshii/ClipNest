@@ -9,6 +9,20 @@ struct ContentView: View {
     @State private var pickedPhotos: [PhotosPickerItem] = []
     @State private var searchTask: Task<Void, Never>?
 
+    private var showsHeroCard: Bool {
+        viewModel.selectedCategory == .all
+            && viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !viewModel.filteredItems.isEmpty
+    }
+
+    private var heroItem: ClipItem? {
+        showsHeroCard ? viewModel.filteredItems.first : nil
+    }
+
+    private var listItems: [ClipItem] {
+        showsHeroCard ? Array(viewModel.filteredItems.dropFirst()) : viewModel.filteredItems
+    }
+
     var body: some View {
         let expiration = viewModel.nextExpiration
         NavigationStack {
@@ -19,29 +33,56 @@ struct ContentView: View {
                             showingSettings = true
                         } label: {
                             Label(
-                                "检测到其他设备密钥不一致，点此统一口令或密钥",
-                                systemImage: "exclamationmark.triangle"
+                                "其他设备密钥不一致，点此统一口令或密钥",
+                                systemImage: "exclamationmark.triangle.fill"
                             )
-                            .font(.subheadline)
+                            .font(.subheadline.weight(.medium))
                             .foregroundStyle(.orange)
                         }
                     }
                 }
 
-                Section {
-                    categoryFilterBar
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowBackground(Color.clear)
-                        .listRowSeparator(.hidden)
+                // 1. Focal Point: Latest Clipboard Hero Card
+                if let heroItem {
+                    Section {
+                        LatestClipHeroCard(
+                            item: heroItem,
+                            previewImage: viewModel.heroImage(for: heroItem),
+                            isOnline: viewModel.isAnySyncChannelConnected,
+                            statusTitle: viewModel.liveStatusTitle,
+                            onPrimaryAction: { viewModel.handleTap(on: heroItem) },
+                            onPreviewMedia: { viewModel.openMediaPreview(heroItem) },
+                            onCleanCopyURL: { viewModel.copy(heroItem, cleanURL: true) },
+                            onTogglePin: { viewModel.togglePin(heroItem) },
+                            onOpenSettings: { showingSettings = true }
+                        )
+                        .listRowInsets(EdgeInsets())
+                        .contextMenu {
+                            rowContextMenu(for: heroItem)
+                        }
+                    }
                 }
 
-                Section {
-                    if viewModel.filteredItems.isEmpty {
+                // 2. Quiet Category Strip (only when there are multiple items or a filter is active)
+                if viewModel.items.count > 1 || viewModel.selectedCategory != .all {
+                    Section {
+                        categoryFilterBar
+                            .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                            .listRowBackground(Color.clear)
+                            .listRowSeparator(.hidden)
+                    }
+                }
+
+                // 3. History List or Empty State
+                if viewModel.filteredItems.isEmpty {
+                    Section {
                         emptyStateView
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
-                    } else {
-                        ForEach(viewModel.filteredItems) { item in
+                    }
+                } else if !listItems.isEmpty {
+                    Section {
+                        ForEach(listItems) { item in
                             ClipRowView(
                                 item: item,
                                 thumbnail: viewModel.thumbnailImage(for: item),
@@ -71,59 +112,20 @@ struct ContentView: View {
                                     Button {
                                         viewModel.copy(item, cleanURL: true)
                                     } label: {
-                                        Label("去追踪复制", systemImage: "sparkles")
+                                        Label("去追踪", systemImage: "sparkles")
                                     }
                                     .tint(.blue)
                                 }
                             }
                             .contextMenu {
-                                Button {
-                                    viewModel.copy(item)
-                                } label: {
-                                    Label("复制", systemImage: "doc.on.doc")
-                                }
-
-                                if item.kind == .url {
-                                    Button {
-                                        viewModel.copy(item, cleanURL: true)
-                                    } label: {
-                                        Label("去追踪参数复制", systemImage: "sparkles")
-                                    }
-                                }
-
-                                if item.kind == .image || item.kind == .video {
-                                    Button {
-                                        viewModel.openMediaPreview(item)
-                                    } label: {
-                                        Label(
-                                            item.kind == .video ? "播放视频" : "预览大图",
-                                            systemImage: item.kind == .video ? "play.fill" : "eye"
-                                        )
-                                    }
-                                }
-
-                                Button {
-                                    viewModel.togglePin(item)
-                                } label: {
-                                    Label(item.isPinned ? "取消收藏" : "置顶收藏", systemImage: item.isPinned ? "pin.slash" : "pin")
-                                }
-
-                                Divider()
-
-                                Button(role: .destructive) {
-                                    viewModel.delete(item)
-                                } label: {
-                                    Label("删除", systemImage: "trash")
-                                }
+                                rowContextMenu(for: item)
                             }
                         }
-                    }
-                } header: {
-                    HStack {
-                        Text(sectionHeaderTitle)
-                        Spacer()
-                        if !viewModel.filteredItems.isEmpty {
-                            Text("\(viewModel.filteredItems.count) 条")
+                    } header: {
+                        HStack {
+                            Text(sectionHeaderTitle)
+                            Spacer()
+                            Text("\(listItems.count) 条")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                         }
@@ -137,7 +139,11 @@ struct ContentView: View {
             }
             .navigationTitle("剪存")
             .navigationBarTitleDisplayMode(.large)
-            .searchable(text: $viewModel.searchText, prompt: "搜索内容、域名或设备")
+            .searchable(
+                text: $viewModel.searchText,
+                placement: .navigationBarDrawer(displayMode: .automatic),
+                prompt: "搜索内容、链接或设备"
+            )
             .adaptiveBottomGlassBar {
                 LiquidGlassDock(
                     pickedPhotos: $pickedPhotos,
@@ -149,12 +155,16 @@ struct ContentView: View {
                 )
             }
             .toolbar {
-                statusToolbarItem
-
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Button("同步设置", systemImage: "gearshape") {
+                // Intentionally keep topBarLeading completely empty so neither iOS 26 title chrome
+                // nor iPadOS 26 window controls ever overlap custom items.
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
                         showingSettings = true
+                    } label: {
+                        Image(systemName: "gearshape")
                     }
+                    .accessibilityLabel("设置")
+                    .accessibilityValue(viewModel.liveStatusTitle)
                 }
             }
             .task {
@@ -214,73 +224,80 @@ struct ContentView: View {
         }
     }
 
-    @ToolbarContentBuilder
-    private var statusToolbarItem: some ToolbarContent {
-        if #available(iOS 26, *) {
-            ToolbarItem(placement: .topBarLeading) {
-                statusPillButton
-            }
-            .sharedBackgroundVisibility(.hidden)
-        } else {
-            ToolbarItem(placement: .topBarLeading) {
-                statusPillButton
-            }
-        }
-    }
-
-    private var statusPillButton: some View {
+    @ViewBuilder
+    private func rowContextMenu(for item: ClipItem) -> some View {
         Button {
-            showingSettings = true
+            viewModel.copy(item)
         } label: {
-            HStack(spacing: 6) {
-                Circle()
-                    .fill(viewModel.isAnySyncChannelConnected ? Color.green : Color.orange)
-                    .frame(width: 7, height: 7)
-                Text(viewModel.liveStatusTitle)
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .contentShape(Capsule())
+            Label("复制", systemImage: "doc.on.doc")
         }
-        .buttonStyle(.plain)
-        .accessibilityLabel("同步状态：\(viewModel.liveStatusTitle)，房间 \(viewModel.roomFingerprint)")
-        .accessibilityHint("轻点打开同步设置")
+
+        if item.kind == .url {
+            Button {
+                viewModel.copy(item, cleanURL: true)
+            } label: {
+                Label("去追踪参数复制", systemImage: "sparkles")
+            }
+        }
+
+        if item.kind == .image || item.kind == .video {
+            Button {
+                viewModel.openMediaPreview(item)
+            } label: {
+                Label(
+                    item.kind == .video ? "播放视频" : "预览大图",
+                    systemImage: item.kind == .video ? "play.fill" : "eye"
+                )
+            }
+        }
+
+        Button {
+            viewModel.togglePin(item)
+        } label: {
+            Label(item.isPinned ? "取消收藏" : "置顶收藏", systemImage: item.isPinned ? "pin.slash" : "pin")
+        }
+
+        Divider()
+
+        Button(role: .destructive) {
+            viewModel.delete(item)
+        } label: {
+            Label("删除", systemImage: "trash")
+        }
     }
 
+    /// Minimal, text-only filter pills with low visual noise so the Hero card keeps focus.
     private var categoryFilterBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 ForEach(ClipFilterCategory.allCases) { category in
                     let isSelected = viewModel.selectedCategory == category
                     Button {
                         viewModel.selectCategory(category)
                     } label: {
-                        Label(category.rawValue, systemImage: category.systemImage)
-                            .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                            .labelStyle(.titleAndIcon)
-                            .foregroundStyle(isSelected ? .white : .primary)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 7)
+                        Text(category.rawValue)
+                            .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                            .foregroundStyle(isSelected ? .white : .secondary)
+                            .padding(.horizontal, 13)
+                            .padding(.vertical, 6)
                             .background(
                                 isSelected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
                                 in: Capsule()
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.borderless)
                     .accessibilityAddTraits(isSelected ? .isSelected : [])
                 }
             }
-            .padding(.horizontal, 4)
+            .padding(.vertical, 2)
         }
     }
 
     private var sectionHeaderTitle: String {
         switch viewModel.selectedCategory {
-        case .all: return "最近剪贴板"
+        case .all: return "历史记录"
         case .pinned: return "置顶收藏"
-        case .text: return "文本与色值"
+        case .text: return "文本"
         case .link: return "链接"
         case .media: return "图片与视频"
         }
@@ -288,23 +305,40 @@ struct ContentView: View {
 
     @ViewBuilder
     private var emptyStateView: some View {
-        if !viewModel.searchText.isEmpty {
-            ContentUnavailableView.search(text: viewModel.searchText)
-                .padding(.vertical, 28)
-        } else if viewModel.selectedCategory != .all {
-            ContentUnavailableView(
-                "暂无\(viewModel.selectedCategory.rawValue)记录",
-                systemImage: viewModel.selectedCategory.systemImage,
-                description: Text("切换分类或从 Mac / iPad 复制内容后会立即显示在这里。")
-            )
-            .padding(.vertical, 28)
-        } else {
-            ContentUnavailableView(
-                "暂无剪贴板记录",
-                systemImage: "doc.on.clipboard",
-                description: Text("在 Mac 上复制文字、截图或视频会自动同步到这里，也可点击底部按钮快速拉取或发送媒体。")
-            )
-            .padding(.vertical, 28)
+        VStack(spacing: 14) {
+            if !viewModel.searchText.isEmpty {
+                ContentUnavailableView.search(text: viewModel.searchText)
+            } else if viewModel.selectedCategory != .all {
+                ContentUnavailableView(
+                    "暂无\(viewModel.selectedCategory.rawValue)记录",
+                    systemImage: viewModel.selectedCategory.systemImage,
+                    description: Text("切换分类或从其他设备复制内容后会显示在这里。")
+                )
+            } else {
+                Button {
+                    showingSettings = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(viewModel.isAnySyncChannelConnected ? Color.green : Color.orange)
+                            .frame(width: 7, height: 7)
+                        Text(viewModel.liveStatusTitle)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 5)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+                }
+                .buttonStyle(.borderless)
+
+                ContentUnavailableView(
+                    "剪贴板为空",
+                    systemImage: "doc.on.clipboard",
+                    description: Text("在 Mac 或其他设备复制内容后会自动出现在这里，也可以点击底部「粘贴」或「拉取」。")
+                )
+            }
         }
+        .padding(.vertical, 24)
     }
 }

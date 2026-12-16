@@ -1,9 +1,9 @@
 import PhotosUI
 import SwiftUI
 
-/// Fixed bottom Liquid Glass action dock rendered inside `.safeAreaBar(edge: .bottom)` on iOS 26+.
-/// Groups adjacent glass surfaces inside `GlassEffectContainer` so the transient status toast morphs
-/// seamlessly with the primary action bar.
+/// Cohesive, centered bottom floating Liquid Glass dock.
+/// All actions share one uniform height, consistent pill geometry, and tight grouping
+/// so the bar feels like a single native iOS 26 control surface instead of disconnected buttons.
 struct LiquidGlassDock: View {
     @Binding var pickedPhotos: [PhotosPickerItem]
     let toast: ToastBanner?
@@ -18,7 +18,7 @@ struct LiquidGlassDock: View {
     var body: some View {
         Group {
             if #available(iOS 26, *) {
-                GlassEffectContainer(spacing: 14) {
+                GlassEffectContainer(spacing: 10) {
                     dockStack
                 }
             } else {
@@ -26,44 +26,45 @@ struct LiquidGlassDock: View {
             }
         }
         .padding(.horizontal, 16)
-        .padding(.top, 6)
+        .padding(.top, 4)
         .padding(.bottom, 8)
         .animation(
-            reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.34, dampingFraction: 0.92),
+            reduceMotion ? .easeInOut(duration: 0.2) : .spring(response: 0.32, dampingFraction: 0.9),
             value: toast?.id
         )
     }
 
     private var dockStack: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 8) {
             if let toast {
                 toastPill(toast)
                     .transition(
                         reduceMotion
                             ? .opacity
-                            : .scale(scale: 0.92, anchor: .bottom).combined(with: .opacity)
+                            : .scale(scale: 0.94, anchor: .bottom).combined(with: .opacity)
                     )
             }
 
-            actionRow
+            actionIsland
         }
+        .frame(maxWidth: .infinity)
     }
 
     @ViewBuilder
     private func toastPill(_ toast: ToastBanner) -> some View {
-        let label = HStack(spacing: 7) {
+        let label = HStack(spacing: 6) {
             Image(systemName: toast.systemImage)
-                .font(.footnote.weight(.semibold))
+                .font(.caption.weight(.semibold))
                 .foregroundStyle(toastAccent(for: toast.tone))
                 .accessibilityHidden(true)
 
             Text(toast.message)
-                .font(.footnote.weight(.medium))
+                .font(.caption.weight(.medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 13)
+        .padding(.vertical, 7)
 
         if #available(iOS 26, *) {
             label
@@ -75,91 +76,91 @@ struct LiquidGlassDock: View {
         }
     }
 
-    private var actionRow: some View {
+    private var actionIsland: some View {
         HStack(spacing: 10) {
-            pullButton
-            mediaPickerButton
-            Spacer(minLength: 4)
-            pasteButton
+            secondaryToolsPill
+            pasteControl
         }
     }
 
+    /// Unified glass capsule housing 拉取 + 媒体 with identical height and typography.
     @ViewBuilder
-    private var pullButton: some View {
-        let button = Button {
-            onPull()
-        } label: {
-            HStack(spacing: 6) {
-                if isPulling {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "arrow.down")
+    private var secondaryToolsPill: some View {
+        let pill = HStack(spacing: 0) {
+            Button(action: onPull) {
+                HStack(spacing: 5) {
+                    if isPulling {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "arrow.down")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text("拉取")
                         .font(.subheadline.weight(.semibold))
                 }
-                Text("拉取")
-                    .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .frame(height: 38)
+                .contentShape(Rectangle())
             }
-        }
-        .disabled(isPulling)
-        .buttonBorderShape(.capsule)
-        .accessibilityLabel("拉取电脑最新剪贴板")
-        .accessibilityHint("立即从已开启的同步通道拉取其他设备的最新内容")
+            .buttonStyle(.plain)
+            .disabled(isPulling)
+            .accessibilityLabel("拉取最新剪贴板")
+            .accessibilityHint("立即从已开启的同步通道拉取其他设备的最新内容")
 
-        if #available(iOS 26, *) {
-            button
-                .buttonStyle(.glass)
-                .glassEffectID("pull", in: dockNamespace)
-        } else {
-            button
-                .buttonStyle(.bordered)
-        }
-    }
+            Divider()
+                .frame(height: 18)
 
-    @ViewBuilder
-    private var mediaPickerButton: some View {
-        let picker = PhotosPicker(
-            selection: $pickedPhotos,
-            maxSelectionCount: 5,
-            matching: .any(of: [.images, .videos])
-        ) {
-            HStack(spacing: 6) {
-                if isUploadingMedia {
-                    ProgressView()
-                        .controlSize(.small)
-                } else {
-                    Image(systemName: "photo.on.rectangle.angled")
+            PhotosPicker(
+                selection: $pickedPhotos,
+                maxSelectionCount: 5,
+                matching: .any(of: [.images, .videos])
+            ) {
+                HStack(spacing: 5) {
+                    if isUploadingMedia {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Image(systemName: "photo")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                    Text(isUploadingMedia ? "发送中" : "媒体")
                         .font(.subheadline.weight(.semibold))
                 }
-                Text(isUploadingMedia ? "发送中" : "发媒体")
-                    .font(.subheadline.weight(.semibold))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 14)
+                .frame(height: 38)
+                .contentShape(Rectangle())
             }
-            .foregroundStyle(.primary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .contentShape(Capsule())
+            .disabled(isUploadingMedia)
+            .accessibilityLabel("发送图片或视频")
+            .accessibilityHint("从相册选择图片或视频并加密同步到其他设备")
         }
-        .disabled(isUploadingMedia)
-        .accessibilityLabel("发送图片或视频")
-        .accessibilityHint("从相册选择图片或视频并加密同步到其他设备")
 
         if #available(iOS 26, *) {
-            picker
+            pill
                 .glassEffect(.regular.interactive(), in: .capsule)
-                .glassEffectID("media", in: dockNamespace)
+                .glassEffectID("tools", in: dockNamespace)
         } else {
-            picker
+            pill
                 .background(.thinMaterial, in: Capsule())
+                .overlay {
+                    Capsule()
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                }
         }
     }
 
     @ViewBuilder
-    private var pasteButton: some View {
+    private var pasteControl: some View {
         let control = PasteButton(payloadType: String.self) { strings in
             onPasteStrings(strings)
         }
         .buttonBorderShape(.capsule)
+        .controlSize(.regular)
         .tint(.accentColor)
+        .frame(height: 38)
         .accessibilityLabel("粘贴并同步剪贴板")
 
         if #available(iOS 26, *) {

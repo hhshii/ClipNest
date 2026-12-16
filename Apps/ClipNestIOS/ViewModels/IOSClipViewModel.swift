@@ -1,5 +1,6 @@
 import AVFoundation
 import ClipNestCore
+import ImageIO
 import PhotosUI
 import SwiftUI
 import UIKit
@@ -214,6 +215,33 @@ final class IOSClipViewModel {
             }
         }
         return nil
+    }
+
+    func heroImage(for item: ClipItem) -> UIImage? {
+        if item.kind == .image {
+            if let localName = item.localMediaFileName,
+               let data = mediaStore.loadData(fileName: localName),
+               let img = Self.downsampledImage(from: data, maxPixelSize: 1024) ?? UIImage(data: data) {
+                return img
+            }
+            if let payload = item.payloadData,
+               let img = Self.downsampledImage(from: payload, maxPixelSize: 1024) ?? UIImage(data: payload) {
+                return img
+            }
+        }
+        return thumbnailImage(for: item)
+    }
+
+    private static func downsampledImage(from data: Data, maxPixelSize: Int) -> UIImage? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        guard let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        return UIImage(cgImage: cg)
     }
 
     func pullLatestFromDevices() {

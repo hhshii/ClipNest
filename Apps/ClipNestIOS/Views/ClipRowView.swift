@@ -2,37 +2,263 @@ import ClipNestCore
 import SwiftUI
 import UIKit
 
-/// Crisp, native scrolling clipboard row — intentionally uses opaque system list surfaces
-/// (never Liquid Glass inside scrolling content) with content-aware visual cues and full Dynamic Type support.
+// MARK: - Featured Latest Clip Hero Card
+
+/// Unmistakable visual focal point at the top of the screen:
+/// highlights the most recent synced clipboard item with generous preview space,
+/// a quiet live sync status pill, and one-tap primary copy/preview action.
+struct LatestClipHeroCard: View {
+    let item: ClipItem
+    let previewImage: UIImage?
+    let isOnline: Bool
+    let statusTitle: String
+    let onPrimaryAction: () -> Void
+    let onPreviewMedia: () -> Void
+    let onCleanCopyURL: () -> Void
+    let onTogglePin: () -> Void
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            // Top metadata & live status pill
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("最新")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+
+                    Text(item.createdAt, style: .relative)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 6)
+
+                Button(action: onOpenSettings) {
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(isOnline ? Color.green : Color.orange)
+                            .frame(width: 6, height: 6)
+                        Text(statusTitle)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(Color(.tertiarySystemFill), in: Capsule())
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("同步状态：\(statusTitle)")
+                .accessibilityHint("轻点打开同步设置")
+            }
+
+            // Main content preview
+            heroContent
+
+            // Quiet source attribution
+            Text("来自 \(item.originDeviceName)")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .lineLimit(1)
+
+            // Primary action bar
+            HStack(spacing: 8) {
+                Button(action: onPrimaryAction) {
+                    Label(primaryButtonTitle, systemImage: primaryButtonSymbol)
+                        .font(.subheadline.weight(.semibold))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 38)
+                }
+                .buttonStyle(.borderedProminent)
+                .buttonBorderShape(.roundedRectangle(radius: 11))
+
+                if item.kind == .url {
+                    Button(action: onCleanCopyURL) {
+                        Label("去追踪", systemImage: "sparkles")
+                            .font(.subheadline.weight(.medium))
+                            .frame(height: 38)
+                            .padding(.horizontal, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.roundedRectangle(radius: 11))
+                } else if item.kind == .image {
+                    Button(action: onPreviewMedia) {
+                        Image(systemName: "arrow.up.left.and.arrow.down.right")
+                            .font(.subheadline.weight(.semibold))
+                            .frame(width: 38, height: 38)
+                    }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.roundedRectangle(radius: 11))
+                    .accessibilityLabel("预览大图")
+                }
+
+                Button(action: onTogglePin) {
+                    Image(systemName: item.isPinned ? "pin.fill" : "pin")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(item.isPinned ? .orange : .secondary)
+                        .frame(width: 38, height: 38)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.roundedRectangle(radius: 11))
+                .accessibilityLabel(item.isPinned ? "取消收藏" : "置顶收藏")
+            }
+        }
+        .padding(16)
+    }
+
+    private var primaryButtonTitle: String {
+        switch item.kind {
+        case .video: return "播放视频"
+        case .image: return "复制图片"
+        case .url: return "复制链接"
+        case .color: return "复制色值"
+        default: return "复制文本"
+        }
+    }
+
+    private var primaryButtonSymbol: String {
+        switch item.kind {
+        case .video: return "play.fill"
+        default: return "doc.on.doc"
+        }
+    }
+
+    @ViewBuilder
+    private var heroContent: some View {
+        switch item.kind {
+        case .image, .video:
+            Button(action: onPreviewMedia) {
+                ZStack {
+                    if let previewImage {
+                        Image(uiImage: previewImage)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        Rectangle()
+                            .fill(Color(.tertiarySystemFill))
+                        Image(systemName: item.kind == .video ? "video" : "photo")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if item.localMediaFileName == nil && item.remoteBlobID != nil {
+                        ProgressView()
+                            .tint(.white)
+                            .padding(10)
+                            .background(.black.opacity(0.45), in: Circle())
+                    } else if item.kind == .video {
+                        Image(systemName: "play.fill")
+                            .font(.title3.weight(.bold))
+                            .foregroundStyle(.white)
+                            .padding(14)
+                            .background(.black.opacity(0.55), in: Circle())
+                    }
+                }
+                .frame(maxWidth: .infinity)
+                .frame(height: 176)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(alignment: .bottomLeading) {
+                    if let sizeText = item.formattedMediaSize {
+                        Text(sizeText)
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                            .background(.black.opacity(0.55), in: Capsule())
+                            .padding(10)
+                    }
+                }
+                .overlay {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
+                }
+            }
+            .buttonStyle(.borderless)
+
+        case .color:
+            HStack(spacing: 14) {
+                if let hex = item.text, let color = Color(hexString: hex) {
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .fill(color)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .strokeBorder(.primary.opacity(0.14), lineWidth: 1)
+                        }
+                        .frame(width: 52, height: 52)
+                }
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.displayPreview.uppercased())
+                        .font(.title3.monospaced().weight(.semibold))
+                        .foregroundStyle(.primary)
+                    Text("颜色值")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+        case .url:
+            VStack(alignment: .leading, spacing: 6) {
+                if let host = ClipRowFormatting.extractedHost(from: item.text) {
+                    Label(host, systemImage: "link")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+                Text(item.displayPreview)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .lineSpacing(2)
+                    .lineLimit(3)
+                    .multilineTextAlignment(.leading)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+        default:
+            Text(item.displayPreview)
+                .font(.body)
+                .foregroundStyle(.primary)
+                .lineSpacing(3)
+                .lineLimit(4)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+// MARK: - Unified Left-Aligned History Row (Apple Notes Pattern)
+
+/// Calm, scannable history row where every item aligns along a single left axis
+/// and visual media/color previews sit neatly on the trailing edge.
 struct ClipRowView: View {
     let item: ClipItem
     let thumbnail: UIImage?
     let onPreviewMedia: () -> Void
 
-    @ScaledMetric(relativeTo: .body) private var mediaSize: CGFloat = 56
-    @ScaledMetric(relativeTo: .body) private var colorSwatchSize: CGFloat = 38
+    @ScaledMetric(relativeTo: .body) private var mediaSize: CGFloat = 48
+    @ScaledMetric(relativeTo: .body) private var colorSwatchSize: CGFloat = 30
 
     var body: some View {
         HStack(alignment: .center, spacing: 12) {
-            leadingVisual
-
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 primaryContent
 
-                HStack(spacing: 6) {
+                HStack(spacing: 5) {
                     if item.isPinned {
                         Image(systemName: "pin.fill")
+                            .font(.caption2)
                             .foregroundStyle(.orange)
                             .accessibilityHidden(true)
                     }
-
-                    Image(systemName: deviceSymbolName(for: item.originDeviceName))
-                        .accessibilityHidden(true)
 
                     Text(item.originDeviceName)
                         .lineLimit(1)
 
                     Text("·")
+                        .foregroundStyle(.quaternary)
                         .accessibilityHidden(true)
 
                     Text(item.createdAt, style: .relative)
@@ -43,19 +269,7 @@ struct ClipRowView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if item.kind == .image || item.kind == .video {
-                Button {
-                    onPreviewMedia()
-                } label: {
-                    Image(systemName: item.kind == .video ? "play.fill" : "arrow.up.left.and.arrow.down.right")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.tint)
-                        .frame(width: 34, height: 34)
-                        .background(Color.accentColor.opacity(0.12), in: Circle())
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel(item.kind == .video ? "播放视频" : "预览图片")
-            }
+            trailingVisual
         }
         .padding(.vertical, 3)
         .contentShape(Rectangle())
@@ -65,74 +279,79 @@ struct ClipRowView: View {
     }
 
     @ViewBuilder
-    private var leadingVisual: some View {
-        switch item.kind {
-        case .image, .video:
-            MediaThumbnailView(
-                image: thumbnail,
-                isVideo: item.kind == .video,
-                isPendingDownload: item.localMediaFileName == nil && item.remoteBlobID != nil,
-                size: mediaSize
-            )
-        case .color:
-            if let hex = item.text, let color = Color(hexString: hex) {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(color)
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(.primary.opacity(0.14), lineWidth: 1)
-                    }
-                    .frame(width: colorSwatchSize, height: colorSwatchSize)
-                    .accessibilityHidden(true)
-            }
-        default:
-            EmptyView()
-        }
-    }
-
-    @ViewBuilder
     private var primaryContent: some View {
         switch item.kind {
         case .url:
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.displayPreview)
-                    .font(.body)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(ClipRowFormatting.extractedHost(from: item.text) ?? item.displayPreview)
+                    .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
+                    .lineLimit(1)
 
-                if let host = extractedHost(from: item.text) {
-                    Label(host, systemImage: "link")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.tint)
-                        .lineLimit(1)
-                }
+                Text(item.displayPreview)
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
             }
+
         case .color:
             Text(item.displayPreview.uppercased())
                 .font(.body.monospaced().weight(.medium))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+
         case .image, .video:
-            VStack(alignment: .leading, spacing: 3) {
-                Text(item.mediaFileName ?? (item.kind == .video ? "视频片段" : "图片"))
+            VStack(alignment: .leading, spacing: 2) {
+                Text(item.kind == .video ? "视频" : "图片")
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
 
                 if let sizeText = item.formattedMediaSize {
-                    Label(
-                        sizeText,
-                        systemImage: item.kind == .video ? "video" : "photo"
-                    )
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                    Text(sizeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
                 }
             }
+
         default:
             Text(item.displayPreview)
                 .font(.body)
                 .foregroundStyle(.primary)
-                .lineLimit(3)
+                .lineLimit(2)
+        }
+    }
+
+    @ViewBuilder
+    private var trailingVisual: some View {
+        switch item.kind {
+        case .image, .video:
+            Button(action: onPreviewMedia) {
+                MediaThumbnailView(
+                    image: thumbnail,
+                    isVideo: item.kind == .video,
+                    isPendingDownload: item.localMediaFileName == nil && item.remoteBlobID != nil,
+                    size: mediaSize
+                )
+            }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(item.kind == .video ? "播放视频" : "预览大图")
+
+        case .color:
+            if let hex = item.text, let color = Color(hexString: hex) {
+                Circle()
+                    .fill(color)
+                    .overlay {
+                        Circle()
+                            .strokeBorder(.primary.opacity(0.14), lineWidth: 1)
+                    }
+                    .frame(width: colorSwatchSize, height: colorSwatchSize)
+                    .accessibilityHidden(true)
+            }
+
+        default:
+            EmptyView()
         }
     }
 
@@ -143,8 +362,12 @@ struct ClipRowView: View {
         parts.append("来自 \(item.originDeviceName)")
         return parts.joined(separator: "，")
     }
+}
 
-    private func extractedHost(from raw: String?) -> String? {
+// MARK: - Helpers
+
+private enum ClipRowFormatting {
+    static func extractedHost(from raw: String?) -> String? {
         guard let raw,
               let url = URL(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
               let host = url.host,
@@ -152,20 +375,6 @@ struct ClipRowView: View {
             return nil
         }
         return host.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
-    }
-
-    private func deviceSymbolName(for name: String) -> String {
-        let lower = name.lowercased()
-        if lower.contains("mac") || lower.contains("book") || lower.contains("studio") || lower.contains("imac") {
-            return "laptopcomputer"
-        }
-        if lower.contains("ipad") {
-            return "ipad"
-        }
-        if lower.contains("iphone") {
-            return "iphone"
-        }
-        return "desktopcomputer"
     }
 }
 
@@ -185,27 +394,27 @@ private struct MediaThumbnailView: View {
                 Rectangle()
                     .fill(Color(.tertiarySystemFill))
                 Image(systemName: isVideo ? "video" : "photo")
-                    .font(.body)
+                    .font(.callout)
                     .foregroundStyle(.secondary)
             }
 
             if isPendingDownload {
                 ProgressView()
                     .tint(.white)
-                    .padding(6)
+                    .padding(5)
                     .background(.black.opacity(0.45), in: Circle())
             } else if isVideo {
                 Image(systemName: "play.fill")
-                    .font(.caption.weight(.bold))
+                    .font(.caption2.weight(.bold))
                     .foregroundStyle(.white)
-                    .padding(7)
+                    .padding(6)
                     .background(.black.opacity(0.55), in: Circle())
             }
         }
         .frame(width: size, height: size)
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(.primary.opacity(0.08), lineWidth: 0.5)
         }
         .accessibilityHidden(true)
