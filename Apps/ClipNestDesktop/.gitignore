@@ -1,0 +1,15 @@
+# Compiled desktop binaries & release bundles (never commit binaries)
+/bin/
+/dist/
+*.exe
+*.app/
+*.dmg
+*.msi
+clipnest-desktop
+ClipNestDesktop
+
+# Frontend dependencies & caches
+frontend/node_modules/
+frontend/.vite/
+*.log
+.DS_Store
