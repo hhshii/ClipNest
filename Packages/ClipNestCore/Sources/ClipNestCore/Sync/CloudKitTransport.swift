@@ -439,6 +439,12 @@ public actor CloudKitTransport: SyncTransport {
 
     private static func shortError(_ error: Error) -> String {
         if let ck = error as? CKError {
+            let serverDesc = (ck.userInfo["ServerErrorDescription"] as? String)
+                ?? (ck.userInfo[NSLocalizedFailureReasonErrorKey] as? String)
+                ?? (ck.userInfo[NSDebugDescriptionErrorKey] as? String)
+            if let serverDesc, !serverDesc.isEmpty {
+                return "CKError.\(ck.code.rawValue): \(serverDesc)"
+            }
             return "CKError.\(ck.code.rawValue): \(ck.localizedDescription)"
         }
         return error.localizedDescription
