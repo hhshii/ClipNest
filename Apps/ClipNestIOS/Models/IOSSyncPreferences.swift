@@ -144,9 +144,9 @@ struct IOSSyncPreferences: Equatable {
 
     var activeChannelsSummary: String {
         var names: [String] = []
-        if lanEnabled { names.append("LAN") }
-        if relayEnabled, normalizedRelayURL != nil { names.append("Relay") }
-        if cloudKitEnabled { names.append("CloudKit") }
+        if lanEnabled { names.append("局域网") }
+        if relayEnabled, normalizedRelayURL != nil { names.append("云中继") }
+        if cloudKitEnabled { names.append("iCloud") }
         return names.isEmpty ? "仅本地模式" : names.joined(separator: " · ")
     }
 }

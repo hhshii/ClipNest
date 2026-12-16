@@ -73,21 +73,38 @@ final class IOSClipViewModel {
         }
     }
 
-    var isAnyRealtimeChannelConnected: Bool {
-        runtimeStatus.lanConnected || runtimeStatus.relayConnected
+    var isAnySyncChannelConnected: Bool {
+        runtimeStatus.lanConnected || runtimeStatus.relayConnected || runtimeStatus.cloudKitAvailable
     }
 
     var liveStatusTitle: String {
-        switch (runtimeStatus.lanConnected, runtimeStatus.relayConnected) {
-        case (true, true):
-            return "LAN · Relay"
-        case (true, false):
-            return "LAN 直连"
-        case (false, true):
-            return "Relay 在线"
-        case (false, false):
-            return runtimeStatus.cloudKitAvailable ? "iCloud" : "重连中"
+        var active: [String] = []
+        if runtimeStatus.lanConnected { active.append("局域网") }
+        if runtimeStatus.relayConnected { active.append("云中继") }
+        if runtimeStatus.cloudKitAvailable { active.append("iCloud") }
+        if !active.isEmpty {
+            return active.joined(separator: " · ")
         }
+        if !syncPreferences.lanEnabled && !syncPreferences.relayEnabled && !syncPreferences.cloudKitEnabled {
+            return "仅本地"
+        }
+        return "连接中"
+    }
+
+    private func channelDisplayName(_ channel: SyncChannelKind) -> String {
+        switch channel {
+        case .lan: return "局域网"
+        case .relay: return "云中继"
+        case .cloudKit: return "iCloud"
+        }
+    }
+
+    private func formattedChannelNames(for report: SyncDeliveryReport) -> String? {
+        var names: [String] = []
+        if report.realtimeChannelsUsed.contains(.lan) { names.append("局域网") }
+        if report.realtimeChannelsUsed.contains(.relay) { names.append("云中继") }
+        if report.archivedToCloudKit { names.append("iCloud") }
+        return names.isEmpty ? nil : names.joined(separator: " · ")
     }
 
     init() {
@@ -208,7 +225,6 @@ final class IOSClipViewModel {
             let beforeIDs = Set(items.map(\.id))
             let expectedRoom = (try? crypto.deriveRoomID())?.lowercased()
             var otherRoomCount = 0
-            var cloudReport: ICloudPullReport?
             var cloudPullError: String?
 
             if syncPreferences.relayEnabled,
@@ -234,7 +250,6 @@ final class IOSClipViewModel {
             if let activeCloudKit = cloudKitTransport {
                 do {
                     let report = try await activeCloudKit.pullRecentWithReport(limit: 20)
-                    cloudReport = report
                     cloudPullError = report.cloudKitError
                     for envelope in report.envelopes where envelope.senderDeviceID != deviceID {
                         if let expectedRoom, envelope.roomID.lowercased() != expectedRoom {
@@ -257,32 +272,21 @@ final class IOSClipViewModel {
                 showToast("已拉取 \(importedCount) 条新内容", systemImage: "arrow.down", tone: .success)
             } else if otherRoomCount > 0 {
                 warningFeedbackCount += 1
-                showToast("云端有 \(otherRoomCount) 条但房间指纹不一致（本机 \(roomFingerprint)）", systemImage: "exclamationmark.triangle", tone: .warning)
-            } else if syncPreferences.cloudKitEnabled, let report = cloudReport {
-                let ckPart = report.cloudKitError.map { " · \($0)" } ?? " · CK \(report.cloudKitCount)条"
-                if let latestRemote = items.first(where: { $0.originDeviceID != deviceID }),
-                   syncPreferences.autoWriteRemoteToPasteboard,
+                showToast("发现新记录，但房间指纹不一致（本机 \(roomFingerprint)）", systemImage: "exclamationmark.triangle", tone: .warning)
+            } else if let latestRemote = items.first(where: { $0.originDeviceID != deviceID }) {
+                if syncPreferences.autoWriteRemoteToPasteboard,
                    latestRemote.kind != .video,
                    !hasUnhandledLocalPasteboardChange() {
                     copy(latestRemote, silent: true)
                     successFeedbackCount += 1
-                    showToast("已是最新（KVS \(report.kvsCount)条\(ckPart)）", systemImage: "checkmark", tone: .success)
+                    showToast("已是最新 · 已写入剪贴板", systemImage: "checkmark", tone: .success)
                 } else {
                     selectionFeedbackCount += 1
-                    showToast("无新内容：KVS \(report.kvsCount)条\(ckPart)", systemImage: "icloud", tone: report.cloudKitError != nil && report.kvsCount == 0 ? .warning : .info)
+                    showToast("已是最新", systemImage: "checkmark", tone: .info)
                 }
-            } else if let cloudPullError, syncPreferences.cloudKitEnabled {
+            } else if cloudPullError != nil && !syncPreferences.relayEnabled {
                 warningFeedbackCount += 1
-                showToast("iCloud 拉取失败：\(cloudPullError)", systemImage: "exclamationmark.triangle", tone: .warning)
-            } else if let latestRemote = items.first(where: { $0.originDeviceID != deviceID }) {
-                if syncPreferences.autoWriteRemoteToPasteboard, latestRemote.kind != .video {
-                    copy(latestRemote, silent: true)
-                    successFeedbackCount += 1
-                    showToast("已是最新 · 已写入本机剪贴板", systemImage: "checkmark", tone: .success)
-                } else {
-                    selectionFeedbackCount += 1
-                    showToast("已是最新记录", systemImage: "checkmark", tone: .info)
-                }
+                showToast("iCloud 拉取失败，可在 Debug 中查看详情", systemImage: "exclamationmark.triangle", tone: .warning)
             } else {
                 selectionFeedbackCount += 1
                 showToast("暂未收到其他设备的新记录", systemImage: "tray", tone: .info)
@@ -317,8 +321,7 @@ final class IOSClipViewModel {
                         fileName: "video.\(ext.isEmpty ? "mp4" : ext)",
                         mimeType: mime
                     )
-                    if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
-                        let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                    if let report, let label = formattedChannelNames(for: report) {
                         successFeedbackCount += 1
                         showToast("视频已同步（\(label)）", systemImage: "checkmark", tone: .success)
                     } else {
@@ -341,16 +344,12 @@ final class IOSClipViewModel {
                         mimeType: "image/jpeg"
                     )
                     await refreshRuntimeStatus()
-                    if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
-                        let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                    if let report, let label = formattedChannelNames(for: report) {
                         successFeedbackCount += 1
                         showToast("图片已同步（\(label)）", systemImage: "checkmark", tone: .success)
-                    } else if report?.archivedToCloudKit == true {
-                        successFeedbackCount += 1
-                        showToast("图片已上传 iCloud", systemImage: "icloud.and.arrow.up", tone: .success)
-                    } else if let cloudErr = report?.cloudError {
+                    } else if report?.cloudError != nil {
                         warningFeedbackCount += 1
-                        showToast("图片 iCloud 失败：\(cloudErr)", systemImage: "exclamationmark.triangle", tone: .warning)
+                        showToast("图片已保存到本地（同步暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
                     } else {
                         showToast("图片已保存到本地", systemImage: "tray.and.arrow.down", tone: .info)
                     }
@@ -458,30 +457,22 @@ final class IOSClipViewModel {
         case .text(let text, _):
             let report = try? await coordinator.captureLocalText(text)
             await refreshRuntimeStatus()
-            if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
-                let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+            if let report, let label = formattedChannelNames(for: report) {
                 successFeedbackCount += 1
-                showToast("已收录并经 \(label) 同步", systemImage: "arrow.up", tone: .success)
-            } else if report?.archivedToCloudKit == true {
-                successFeedbackCount += 1
-                showToast("iCloud 上传：\(iCloudDiagnostics.lastUploadResult)", systemImage: "icloud.and.arrow.up", tone: .success)
-            } else if let cloudErr = report?.cloudError {
+                showToast("已同步（\(label)）", systemImage: "arrow.up", tone: .success)
+            } else if report?.cloudError != nil {
                 warningFeedbackCount += 1
-                showToast("iCloud 上传失败：\(cloudErr)", systemImage: "exclamationmark.triangle", tone: .warning)
+                showToast("已保存到本地（iCloud 同步暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
             }
         case .image(let data, let thumb, _):
             let report = try? await coordinator.captureLocalImage(data, thumbnailData: thumb, fileName: "clipboard.jpg")
             await refreshRuntimeStatus()
-            if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
-                let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+            if let report, let label = formattedChannelNames(for: report) {
                 successFeedbackCount += 1
-                showToast("图片已经 \(label) 同步", systemImage: "arrow.up", tone: .success)
-            } else if report?.archivedToCloudKit == true {
-                successFeedbackCount += 1
-                showToast("图片已上传 iCloud", systemImage: "icloud.and.arrow.up", tone: .success)
-            } else if let cloudErr = report?.cloudError {
+                showToast("图片已同步（\(label)）", systemImage: "arrow.up", tone: .success)
+            } else if report?.cloudError != nil {
                 warningFeedbackCount += 1
-                showToast("图片 iCloud 失败：\(cloudErr)", systemImage: "exclamationmark.triangle", tone: .warning)
+                showToast("图片已保存到本地（iCloud 同步暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
             }
         }
     }
@@ -503,7 +494,7 @@ final class IOSClipViewModel {
 
         let invalidRelay = sanitized.relayEnabled && sanitized.normalizedRelayURL == nil
         let message = invalidRelay
-            ? "Relay 地址须使用 wss:// 或 https://"
+            ? "云中继地址须使用 wss:// 或 https://"
             : "同步已更新：\(sanitized.activeChannelsSummary)"
         restartCoordinator(
             with: sanitized,
@@ -663,19 +654,20 @@ final class IOSClipViewModel {
 
     func copyICloudDiagnostics() {
         let text = """
-        [ClipNest iOS iCloud 诊断]
+        [ClipNest iOS Debug]
         房间指纹: \(roomFingerprint)
-        通道: \(syncPreferences.activeChannelsSummary)
-        账户: \(iCloudDiagnostics.accountStatus)
-        KVS 键数: \(iCloudDiagnostics.kvsKeyCount)
-        最近上传: \(iCloudDiagnostics.lastUploadResult)
-        最近拉取: \(iCloudDiagnostics.lastPullResult)
+        已开启通道: \(syncPreferences.activeChannelsSummary)
+        连接状态: 局域网=\(runtimeStatus.lanConnected) · 云中继=\(runtimeStatus.relayConnected) · iCloud=\(runtimeStatus.cloudKitAvailable)
+        iCloud 账户: \(iCloudDiagnostics.accountStatus)
+        iCloud 缓存键数: \(iCloudDiagnostics.kvsKeyCount)
+        iCloud 最近上传: \(iCloudDiagnostics.lastUploadResult)
+        iCloud 最近拉取: \(iCloudDiagnostics.lastPullResult)
         """
         UIPasteboard.general.string = text
         markPasteboardHandled()
         lastLocalUserCopyAt = Date()
         successFeedbackCount += 1
-        showToast("已复制 iCloud 诊断信息", systemImage: "doc.on.doc", tone: .success)
+        showToast("已复制调试信息", systemImage: "doc.on.doc", tone: .success)
     }
 
     func savePastedStrings(_ strings: [String]) {
@@ -685,16 +677,12 @@ final class IOSClipViewModel {
                 guard !trimmed.isEmpty, !ClipItem.isExcludedSecretText(trimmed) else { continue }
                 let report = try? await coordinator.captureLocalText(text)
                 await refreshRuntimeStatus()
-                if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
-                    let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                if let report, let label = formattedChannelNames(for: report) {
                     successFeedbackCount += 1
-                    showToast("已保存并经 \(label) 同步", systemImage: "arrow.up", tone: .success)
-                } else if report?.archivedToCloudKit == true {
-                    successFeedbackCount += 1
-                    showToast("iCloud 上传：\(iCloudDiagnostics.lastUploadResult)", systemImage: "icloud.and.arrow.up", tone: .success)
-                } else if let cloudErr = report?.cloudError {
+                    showToast("已保存并同步（\(label)）", systemImage: "arrow.up", tone: .success)
+                } else if report?.cloudError != nil {
                     warningFeedbackCount += 1
-                    showToast("iCloud 上传失败：\(cloudErr)", systemImage: "exclamationmark.triangle", tone: .warning)
+                    showToast("已保存到本地（iCloud 同步暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
                 } else {
                     selectionFeedbackCount += 1
                     showToast("已保存到本地历史", systemImage: "checkmark", tone: .info)
@@ -895,7 +883,7 @@ final class IOSClipViewModel {
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
         guard item.canUseContent() else { return }
         keyMismatchWarning = false
-        let ch = channel.rawValue.uppercased()
+        let ch = channelDisplayName(channel)
         let canAutoWrite = shouldAutoWriteRemoteItemToPasteboard(item)
 
         if item.kind == .video {

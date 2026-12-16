@@ -104,7 +104,7 @@ struct LiquidGlassDock: View {
         .disabled(isPulling)
         .buttonBorderShape(.capsule)
         .accessibilityLabel("拉取电脑最新剪贴板")
-        .accessibilityHint("立即从局域网或加密中继拉取其他设备的最新内容")
+        .accessibilityHint("立即从已开启的同步通道拉取其他设备的最新内容")
 
         if #available(iOS 26, *) {
             button

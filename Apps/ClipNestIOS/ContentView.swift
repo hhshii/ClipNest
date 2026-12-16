@@ -234,7 +234,7 @@ struct ContentView: View {
         } label: {
             HStack(spacing: 6) {
                 Circle()
-                    .fill(viewModel.isAnyRealtimeChannelConnected ? Color.green : Color.orange)
+                    .fill(viewModel.isAnySyncChannelConnected ? Color.green : Color.orange)
                     .frame(width: 7, height: 7)
                 Text(viewModel.liveStatusTitle)
                     .font(.caption.weight(.medium))

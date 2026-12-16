@@ -6,6 +6,7 @@ struct IOSSyncSettingsSheet: View {
     @State private var draft: IOSSyncPreferences
     @State private var passphrase = ""
     @State private var inlineFeedback: String?
+    @State private var showDebugSection = false
 
     let runtimeStatus: SyncRuntimeStatus
     let iCloudDiagnostics: ICloudDiagnostics
@@ -47,10 +48,10 @@ struct IOSSyncSettingsSheet: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("实时连接状态") {
+                Section("连接状态") {
                     HStack(spacing: 12) {
-                        StatusBadge(label: "LAN", active: runtimeStatus.lanConnected)
-                        StatusBadge(label: "Relay", active: runtimeStatus.relayConnected)
+                        StatusBadge(label: "局域网", active: runtimeStatus.lanConnected)
+                        StatusBadge(label: "云中继", active: runtimeStatus.relayConnected)
                         StatusBadge(label: "iCloud", active: runtimeStatus.cloudKitAvailable)
                         Spacer()
                     }
@@ -89,44 +90,10 @@ struct IOSSyncSettingsSheet: View {
                     Text("在 iOS 系统设置中将「从其他 App 粘贴」设为「允许」，回到剪存时即可免弹窗自动同步。")
                 }
 
-                Section("同步通道") {
-                    Toggle("局域网直连 (LAN)", isOn: $draft.lanEnabled)
-                    Toggle("加密中继 (Relay)", isOn: $draft.relayEnabled)
-                    Toggle("iCloud 云端归档 (CloudKit)", isOn: $draft.cloudKitEnabled)
-                }
-
-                if draft.cloudKitEnabled {
-                    Section("iCloud 实时诊断") {
-                        LabeledContent("账户与通道") {
-                            Text(iCloudDiagnostics.accountStatus)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.trailing)
-                        }
-                        LabeledContent("KVS 缓存条数") {
-                            Text("\(iCloudDiagnostics.kvsKeyCount) 条")
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        }
-                        LabeledContent("最近上传") {
-                            Text(iCloudDiagnostics.lastUploadResult)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.trailing)
-                        }
-                        LabeledContent("最近拉取") {
-                            Text(iCloudDiagnostics.lastPullResult)
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .multilineTextAlignment(.trailing)
-                        }
-                        Button {
-                            onCopyDiagnostics()
-                            showInlineFeedback("已复制 iCloud 诊断信息")
-                        } label: {
-                            Label("复制 iCloud 诊断信息", systemImage: "doc.on.doc")
-                        }
-                    }
+                Section("同步方式") {
+                    Toggle("局域网", isOn: $draft.lanEnabled)
+                    Toggle("云中继", isOn: $draft.relayEnabled)
+                    Toggle("iCloud", isOn: $draft.cloudKitEnabled)
                 }
 
                 Section {
@@ -138,10 +105,10 @@ struct IOSSyncSettingsSheet: View {
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
                 } header: {
-                    Text("中继服务器地址")
+                    Text("云中继地址")
                 } footer: {
                     if draft.relayEnabled && draft.normalizedRelayURL == nil {
-                        Text("请输入有效的 wss:// 或 https:// 中继地址。明文 ws:// 和 http:// 仅限本机回环地址。")
+                        Text("请输入有效的 wss:// 或 https:// 地址。明文 ws:// 和 http:// 仅限本机回环地址。")
                             .foregroundStyle(.orange)
                     } else {
                         Text("所有文字、图片与视频均在本机完成 AES-256-GCM 端到端加密后再转发。")
@@ -208,8 +175,47 @@ struct IOSSyncSettingsSheet: View {
                         Text("若 Mac 与 iPhone / iPad 的「房间指纹」不一致，在两端输入相同口令，或一端复制密钥、另一端点击粘贴导入即可立即互通。")
                     }
                 }
+
+                Section {
+                    DisclosureGroup("Debug 调试信息", isExpanded: $showDebugSection) {
+                        LabeledContent("连接状态") {
+                            Text("局域网 \(runtimeStatus.lanConnected ? "✓" : "✗") · 云中继 \(runtimeStatus.relayConnected ? "✓" : "✗") · iCloud \(runtimeStatus.cloudKitAvailable ? "✓" : "✗")")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        LabeledContent("iCloud 账户") {
+                            Text(iCloudDiagnostics.accountStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        LabeledContent("iCloud 缓存") {
+                            Text("\(iCloudDiagnostics.kvsKeyCount) 条")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        LabeledContent("最近上传") {
+                            Text(iCloudDiagnostics.lastUploadResult)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        LabeledContent("最近拉取") {
+                            Text(iCloudDiagnostics.lastPullResult)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        Button {
+                            onCopyDiagnostics()
+                            showInlineFeedback("已复制调试信息")
+                        } label: {
+                            Label("复制调试信息", systemImage: "doc.on.doc")
+                        }
+                    }
+                }
             }
-            .navigationTitle("同步设置")
+            .navigationTitle("设置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

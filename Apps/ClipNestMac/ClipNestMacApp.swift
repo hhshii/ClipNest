@@ -45,10 +45,18 @@ private struct MacSyncPreferences: Equatable {
 
     var activeChannelsSummary: String {
         var names: [String] = []
-        if lanEnabled { names.append("LAN") }
-        if relayEnabled, normalizedRelayURL != nil { names.append("Relay") }
+        if lanEnabled { names.append("局域网") }
+        if relayEnabled, normalizedRelayURL != nil { names.append("云中继") }
         if cloudKitEnabled { names.append("iCloud") }
         return names.isEmpty ? "仅本地模式" : names.joined(separator: " · ")
+    }
+}
+
+private func macChannelDisplayName(_ channel: SyncChannelKind) -> String {
+    switch channel {
+    case .lan: return "局域网"
+    case .relay: return "云中继"
+    case .cloudKit: return "iCloud"
     }
 }
 
@@ -59,6 +67,7 @@ final class MacAppViewModel {
 
     var items: [ClipItem] = []
     var isMonitoring = true
+    var isPulling = false
     var statusText = "正在连接同步通道…"
     var showingSettings = false
     var roomFingerprint: String
@@ -257,19 +266,16 @@ final class MacAppViewModel {
     }
 
     private func deliveryStatusText(for report: SyncDeliveryReport, mediaPrefix: String?) -> String {
-        var channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted()
+        var channels: [String] = []
+        if report.realtimeChannelsUsed.contains(.lan) { channels.append("局域网") }
+        if report.realtimeChannelsUsed.contains(.relay) { channels.append("云中继") }
+        if report.archivedToCloudKit { channels.append("iCloud") }
         let prefix = mediaPrefix ?? ""
-        if report.archivedToCloudKit {
-            if channels.isEmpty {
-                return "\(prefix)iCloud 上传：\(iCloudDiagnostics.lastUploadResult)"
-            }
-            channels.append("iCloud")
-        }
         if !channels.isEmpty {
-            return "\(prefix)已同步至 \(channels.joined(separator: "+"))"
+            return "\(prefix)已同步至 \(channels.joined(separator: " · "))"
         }
-        if let cloudError = report.cloudError, !cloudError.isEmpty {
-            return "\(prefix)iCloud 上传失败：\(cloudError)"
+        if report.cloudError != nil {
+            return "\(prefix)已保存到本地（iCloud 同步暂不可用）"
         }
         if !hasAnySyncChannelEnabled {
             return "\(prefix)已保存到本地（仅本地模式）"
@@ -277,76 +283,114 @@ final class MacAppViewModel {
         return "\(prefix)已保存到本地（等待通道连接）"
     }
 
-    func pullFromCloudNow() {
+    /// Actively pulls the latest encrypted records from ALL currently enabled sync channels
+    /// (云中继 + iCloud; 局域网 uses real-time peer-to-peer push).
+    func pullLatestFromEnabledChannels() {
+        guard !isPulling else { return }
+        guard hasAnySyncChannelEnabled else {
+            statusText = "当前为仅本地模式，请先开启至少一种同步方式"
+            return
+        }
         Task {
-            guard let activeCloudKit = cloudKitTransport else {
-                statusText = "请先开启 iCloud 云端同步"
-                return
-            }
-            statusText = "正在从 iCloud 拉取…"
+            isPulling = true
+            defer { isPulling = false }
+
+            statusText = "正在拉取最新内容…"
             let beforeIDs = Set(items.map(\.id))
             let expectedRoom = (try? crypto.deriveRoomID())?.lowercased()
-            do {
-                let report = try await activeCloudKit.pullRecentWithReport(limit: 20)
-                var otherRoomCount = 0
-                for env in report.envelopes where env.senderDeviceID != deviceID {
-                    if let expectedRoom, env.roomID.lowercased() != expectedRoom {
-                        otherRoomCount += 1
-                        continue
+            var otherRoomCount = 0
+            var pulledChannels: [String] = []
+
+            if relayEnabled,
+               let relayURL = currentPreferences.normalizedRelayURL,
+               let roomAuth = try? crypto.deriveRoomAuthToken(),
+               let blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth),
+               let roomID = try? crypto.deriveRoomID() {
+                pulledChannels.append("云中继")
+                if let envelopes = try? await blobClient.fetchRecentEnvelopes(
+                    roomID: roomID,
+                    deviceID: deviceID,
+                    roomAuthToken: roomAuth
+                ) {
+                    for env in envelopes where env.senderDeviceID != deviceID {
+                        if let expectedRoom, env.roomID.lowercased() != expectedRoom {
+                            otherRoomCount += 1
+                            continue
+                        }
+                        await coordinator.handleIncoming(envelope: env, via: .relay)
                     }
-                    await coordinator.handleIncoming(envelope: env, via: .cloudKit)
                 }
-                await reload()
-                await refreshRuntimeStatus()
-                let imported = items.filter { !beforeIDs.contains($0.id) }.count
-                if imported > 0 {
-                    statusText = "iCloud 拉取成功：新增 \(imported) 条（KVS \(report.kvsCount) · CK \(report.cloudKitCount)）"
-                } else if otherRoomCount > 0 {
-                    statusText = "iCloud 发现 \(otherRoomCount) 条但房间指纹不一致（本机 \(roomFingerprint)）"
-                } else {
-                    let ckDesc = report.cloudKitError.map { " · \($0)" } ?? ""
-                    statusText = "iCloud 拉取：KVS \(report.kvsCount) 条 · CK \(report.cloudKitCount) 条\(ckDesc)（无新条目）"
+            }
+
+            if cloudKitEnabled, let activeCloudKit = cloudKitTransport {
+                pulledChannels.append("iCloud")
+                if let report = try? await activeCloudKit.pullRecentWithReport(limit: 20) {
+                    for env in report.envelopes where env.senderDeviceID != deviceID {
+                        if let expectedRoom, env.roomID.lowercased() != expectedRoom {
+                            otherRoomCount += 1
+                            continue
+                        }
+                        await coordinator.handleIncoming(envelope: env, via: .cloudKit)
+                    }
                 }
-            } catch {
-                await refreshRuntimeStatus()
-                statusText = "iCloud 拉取失败：\(error.localizedDescription)"
+            }
+
+            await reload()
+            await refreshRuntimeStatus()
+            let imported = items.filter { !beforeIDs.contains($0.id) }.count
+
+            if imported > 0 {
+                statusText = "已拉取 \(imported) 条新内容"
+            } else if otherRoomCount > 0 {
+                statusText = "发现其他设备记录，但房间指纹不一致（本机 \(roomFingerprint)）"
+            } else if pulledChannels.isEmpty {
+                statusText = "当前仅开启局域网，同网复制将自动秒传"
+            } else {
+                statusText = "已是最新（已检查 \(pulledChannels.joined(separator: " · "))）"
             }
         }
     }
 
-    func copyICloudDiagnostics() {
+    func syncICloudSilentlyIfNeeded() {
+        guard cloudKitEnabled, let activeCloudKit = cloudKitTransport else { return }
+        Task {
+            _ = try? await activeCloudKit.pullRecentWithReport(limit: 20)
+            await reload()
+            await refreshRuntimeStatus()
+        }
+    }
+
+    func copyDebugDiagnostics() {
         let text = """
-        [ClipNest Mac iCloud 诊断]
+        [ClipNest Mac Debug]
         房间指纹: \(roomFingerprint)
-        通道: \(activeChannelsSummary)
-        账户: \(iCloudDiagnostics.accountStatus)
-        KVS 键数: \(iCloudDiagnostics.kvsKeyCount)
-        最近上传: \(iCloudDiagnostics.lastUploadResult)
-        最近拉取: \(iCloudDiagnostics.lastPullResult)
+        已开启通道: \(activeChannelsSummary)
+        连接状态: 局域网=\(runtimeStatus.lanConnected) · 云中继=\(runtimeStatus.relayConnected) · iCloud=\(runtimeStatus.cloudKitAvailable)
+        iCloud 账户: \(iCloudDiagnostics.accountStatus)
+        iCloud 缓存键数: \(iCloudDiagnostics.kvsKeyCount)
+        iCloud 最近上传: \(iCloudDiagnostics.lastUploadResult)
+        iCloud 最近拉取: \(iCloudDiagnostics.lastPullResult)
         """
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
         monitor.markCurrentPasteboardHandled()
-        statusText = "已复制 iCloud 诊断信息"
+        statusText = "已复制调试信息"
     }
 
     func setChannelEnabled(_ channel: SyncChannelKind, _ enabled: Bool) {
         let changed: Bool
-        let displayName: String
+        let displayName = macChannelDisplayName(channel)
         switch channel {
         case .lan:
             changed = lanEnabled != enabled
             lanEnabled = enabled
-            displayName = "LAN 局域网直连"
         case .relay:
             changed = relayEnabled != enabled
             relayEnabled = enabled
-            displayName = "Relay 加密中继"
         case .cloudKit:
             changed = cloudKitEnabled != enabled
             cloudKitEnabled = enabled
-            displayName = "iCloud 云端同步"
         }
         guard changed else { return }
 
@@ -360,11 +404,11 @@ final class MacAppViewModel {
         let action = enabled ? "已开启" : "已关闭"
         let message: String
         if channel == .relay, enabled, prefs.normalizedRelayURL == nil {
-            message = "Relay 地址须使用 wss:// 或 https://"
+            message = "云中继地址须使用 wss:// 或 https://"
         } else if !hasAnySyncChannelEnabled {
-            message = "\(action) \(displayName) · 当前为仅本地模式"
+            message = "\(action)\(displayName) · 仅本地模式"
         } else {
-            message = "\(action) \(displayName) · 当前：\(prefs.activeChannelsSummary)"
+            message = "\(action)\(displayName) · 当前：\(prefs.activeChannelsSummary)"
         }
         restartCoordinator(with: prefs, statusMessage: message)
     }
@@ -465,7 +509,7 @@ final class MacAppViewModel {
         prefs.save()
 
         restartCoordinator(with: prefs, statusMessage: (prefs.relayEnabled && prefs.normalizedRelayURL == nil)
-            ? "Relay 地址须使用 wss:// 或 https://"
+            ? "云中继地址须使用 wss:// 或 https://"
             : "同步已更新：\(prefs.activeChannelsSummary)")
     }
 
@@ -743,7 +787,7 @@ final class MacAppViewModel {
                     pb.writeObjects([url as NSURL])
                 }
                 monitor.markCurrentPasteboardHandled()
-                statusText = "刚经 \(channel.rawValue.uppercased()) 收到\(item.kind == .video ? "视频" : "图片")（来自 \(item.originDeviceName)）"
+                statusText = "刚经 \(macChannelDisplayName(channel)) 收到\(item.kind == .video ? "视频" : "图片")（来自 \(item.originDeviceName)）"
             } else {
                 statusText = "收到来自 \(item.originDeviceName) 的\(item.kind == .video ? "视频" : "大图")，正在解密下载…"
             }
@@ -752,7 +796,7 @@ final class MacAppViewModel {
             pb.clearContents()
             pb.setString(text, forType: .string)
             monitor.markCurrentPasteboardHandled()
-            statusText = "刚经 \(channel.rawValue.uppercased()) 收到来自 \(item.originDeviceName)"
+            statusText = "刚经 \(macChannelDisplayName(channel)) 收到来自 \(item.originDeviceName)"
         }
         await reload()
         await refreshRuntimeStatus()
@@ -827,9 +871,35 @@ struct ClipNestMacApp: App {
             let expiration = viewModel.nextExpiration
             VStack(alignment: .leading, spacing: 10) {
                 HStack {
-                    Text(viewModel.showingSettings ? "同步设置" : "剪存 ClipNest")
+                    Text(viewModel.showingSettings ? "设置" : "剪存 ClipNest")
                         .font(.headline)
                     Spacer()
+
+                    if !viewModel.showingSettings {
+                        Button {
+                            viewModel.pullLatestFromEnabledChannels()
+                        } label: {
+                            HStack(spacing: 3) {
+                                if viewModel.isPulling {
+                                    ProgressView()
+                                        .controlSize(.mini)
+                                } else {
+                                    Image(systemName: "arrow.down.circle")
+                                }
+                                Text("拉取")
+                                    .font(.callout)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .disabled(viewModel.isPulling)
+                        .help("从所有已开启的同步方式拉取最新内容")
+
+                        Button(viewModel.isMonitoring ? "暂停" : "恢复") {
+                            viewModel.toggleMonitoring()
+                        }
+                        .buttonStyle(.borderless)
+                    }
+
                     Button {
                         if viewModel.showingSettings {
                             viewModel.commitPendingRelayURLIfNeeded()
@@ -839,35 +909,28 @@ struct ClipNestMacApp: App {
                         Image(systemName: viewModel.showingSettings ? "xmark" : "gearshape")
                     }
                     .buttonStyle(.borderless)
-                    .help(viewModel.showingSettings ? "返回剪贴板列表" : "同步设置")
-
-                    if !viewModel.showingSettings {
-                        Button(viewModel.isMonitoring ? "暂停" : "恢复") {
-                            viewModel.toggleMonitoring()
-                        }
-                        .buttonStyle(.borderless)
-                    }
+                    .help(viewModel.showingSettings ? "返回剪贴板列表" : "设置")
                 }
 
                 HStack(spacing: 6) {
                     ChannelTogglePill(
-                        label: "LAN",
+                        label: "局域网",
                         enabled: viewModel.lanEnabled,
                         connected: viewModel.runtimeStatus.lanConnected,
                         helpText: viewModel.lanEnabled
-                            ? "局域网直连（\(viewModel.runtimeStatus.lanConnected ? "已连接" : "等待同网设备")）· 点击关闭"
-                            : "局域网直连（已关闭）· 点击开启"
+                            ? "局域网（\(viewModel.runtimeStatus.lanConnected ? "已连接" : "等待同网设备")）· 点击关闭"
+                            : "局域网（已关闭）· 点击开启"
                     ) {
                         viewModel.toggleChannel(.lan)
                     }
 
                     ChannelTogglePill(
-                        label: "Relay",
+                        label: "云中继",
                         enabled: viewModel.relayEnabled,
                         connected: viewModel.runtimeStatus.relayConnected,
                         helpText: viewModel.relayEnabled
-                            ? "加密中继（\(viewModel.runtimeStatus.relayConnected ? "已连接" : (viewModel.isRelayURLValid ? "连接中" : "地址无效"))）· 点击关闭"
-                            : "加密中继（已关闭）· 点击开启"
+                            ? "云中继（\(viewModel.runtimeStatus.relayConnected ? "已连接" : (viewModel.isRelayURLValid ? "连接中" : "地址无效"))）· 点击关闭"
+                            : "云中继（已关闭）· 点击开启"
                     ) {
                         viewModel.toggleChannel(.relay)
                     }
@@ -877,8 +940,8 @@ struct ClipNestMacApp: App {
                         enabled: viewModel.cloudKitEnabled,
                         connected: viewModel.runtimeStatus.cloudKitAvailable,
                         helpText: viewModel.cloudKitEnabled
-                            ? "iCloud 云端同步（\(viewModel.runtimeStatus.cloudKitAvailable ? "已就绪" : "检测中")）· 点击关闭"
-                            : "iCloud 云端同步（已关闭）· 点击开启"
+                            ? "iCloud（\(viewModel.runtimeStatus.cloudKitAvailable ? "已就绪" : "检测中")）· 点击关闭"
+                            : "iCloud（已关闭）· 点击开启"
                     ) {
                         viewModel.toggleChannel(.cloudKit)
                     }
@@ -980,7 +1043,10 @@ struct ClipNestMacApp: App {
             }
             .padding(12)
             .frame(width: 380)
-            .onAppear { viewModel.discardExpiredItems() }
+            .onAppear {
+                viewModel.discardExpiredItems()
+                viewModel.syncICloudSilentlyIfNeeded()
+            }
             .task(id: expiration) {
                 guard let expiration else { return }
                 while expiration > .now, !Task.isCancelled {
@@ -1134,6 +1200,7 @@ private struct ChannelSettingCard<ExtraContent: View>: View {
 
 private struct MacSyncSettingsView: View {
     @Bindable var viewModel: MacAppViewModel
+    @State private var showDebugSection = false
 
     private var lanBinding: Binding<Bool> {
         Binding(
@@ -1198,8 +1265,8 @@ private struct MacSyncSettingsView: View {
 
                 ChannelSettingCard(
                     icon: "wifi",
-                    title: "局域网直连 (LAN)",
-                    subtitle: "同 Wi-Fi 点对点直传，10–50ms 极速同步",
+                    title: "局域网",
+                    subtitle: "同 Wi-Fi 点对点极速直连",
                     statusLabel: lanStatus.0,
                     statusColor: lanStatus.1,
                     isOn: lanBinding
@@ -1207,8 +1274,8 @@ private struct MacSyncSettingsView: View {
 
                 ChannelSettingCard(
                     icon: "bolt.horizontal.circle",
-                    title: "加密中继 (Relay)",
-                    subtitle: "跨网络 / 5G 端到端加密实时转发",
+                    title: "云中继",
+                    subtitle: "跨网络端到端加密实时同步",
                     statusLabel: relayStatus.0,
                     statusColor: relayStatus.1,
                     isOn: relayBinding
@@ -1235,12 +1302,12 @@ private struct MacSyncSettingsView: View {
                                 }
                                 .buttonStyle(.borderless)
                                 .font(.caption)
-                                .help("恢复默认中继服务器地址")
+                                .help("恢复默认中继地址")
                             }
                         }
 
                         if viewModel.relayEnabled && !viewModel.isRelayURLValid {
-                            Text("请输入有效的 wss:// 或 https:// 中继地址（明文仅限本机回环）。")
+                            Text("请输入有效的 wss:// 或 https:// 地址（明文仅限本机回环）。")
                                 .font(.caption2)
                                 .foregroundStyle(.orange)
                         }
@@ -1250,42 +1317,12 @@ private struct MacSyncSettingsView: View {
 
                 ChannelSettingCard(
                     icon: "icloud",
-                    title: "iCloud 云端同步 (CloudKit)",
-                    subtitle: "私有云端实时 KVS 与多设备历史恢复",
+                    title: "iCloud",
+                    subtitle: "通过 Apple 账户私人云端同步",
                     statusLabel: cloudKitStatus.0,
                     statusColor: cloudKitStatus.1,
                     isOn: cloudKitBinding
-                ) {
-                    if viewModel.cloudKitEnabled {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("账户：\(viewModel.iCloudDiagnostics.accountStatus) · KVS \(viewModel.iCloudDiagnostics.kvsKeyCount) 条")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            Text("上传：\(viewModel.iCloudDiagnostics.lastUploadResult)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                            Text("拉取：\(viewModel.iCloudDiagnostics.lastPullResult)")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(2)
-                            HStack(spacing: 8) {
-                                Button("立即拉取") {
-                                    viewModel.pullFromCloudNow()
-                                }
-                                .buttonStyle(.bordered)
-                                .controlSize(.mini)
-
-                                Button("复制诊断") {
-                                    viewModel.copyICloudDiagnostics()
-                                }
-                                .buttonStyle(.borderless)
-                                .font(.caption2)
-                            }
-                            .padding(.top, 2)
-                        }
-                    }
-                }
+                )
 
                 if !viewModel.hasAnySyncChannelEnabled {
                     Label("所有连接方式已关闭，当前仅在本地保存剪贴板历史。", systemImage: "internaldrive")
@@ -1373,6 +1410,36 @@ private struct MacSyncSettingsView: View {
                     .controlSize(.small)
                 }
                 .padding(.top, 2)
+
+                Divider()
+
+                DisclosureGroup("Debug 调试信息", isExpanded: $showDebugSection) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("通道状态：局域网 \(viewModel.runtimeStatus.lanConnected ? "✓" : "✗") · 云中继 \(viewModel.runtimeStatus.relayConnected ? "✓" : "✗") · iCloud \(viewModel.runtimeStatus.cloudKitAvailable ? "✓" : "✗")")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("iCloud 账户：\(viewModel.iCloudDiagnostics.accountStatus) · 缓存 \(viewModel.iCloudDiagnostics.kvsKeyCount) 条")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Text("最近上传：\(viewModel.iCloudDiagnostics.lastUploadResult)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Text("最近拉取：\(viewModel.iCloudDiagnostics.lastPullResult)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                        Button("复制调试信息") {
+                            viewModel.copyDebugDiagnostics()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .padding(.top, 2)
+                    }
+                    .padding(.top, 4)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
             }
             .padding(.trailing, 2)
         }
