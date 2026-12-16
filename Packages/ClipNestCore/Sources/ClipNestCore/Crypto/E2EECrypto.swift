@@ -178,6 +178,12 @@ public struct KeychainKeyProvider: MutableMasterKeyProvider, Sendable {
     }
 }
 
+public struct LANSessionCredentials: Sendable {
+    let roomID: String
+    let roomTag: String
+    let preSharedKey: SymmetricKey
+}
+
 public struct E2EECrypto: Sendable {
     public static let minimumPassphraseLength = 8
     public static let passphrasePBKDF2Iterations: UInt32 = 600_000
@@ -271,6 +277,10 @@ public struct E2EECrypto: Sendable {
     /// Separate Bonjour discovery tag derived via HKDF so LAN TXT records never leak a `roomID` prefix.
     public func lanRoomTag() -> String? {
         guard let masterKey = try? keyProvider.loadOrCreateMasterKey() else { return nil }
+        return Self.deriveLANRoomTag(from: masterKey)
+    }
+
+    private static func deriveLANRoomTag(from masterKey: SymmetricKey) -> String {
         let derived = HKDF<SHA256>.deriveKey(
             inputKeyMaterial: masterKey,
             salt: Data("clipnest.lan.tag.salt.v1".utf8),
@@ -290,7 +300,24 @@ public struct E2EECrypto: Sendable {
     /// Derives a consistent credential bundle from a single master-key snapshot to avoid split generations during key rotation.
     public func sessionCredentials() throws -> (roomID: String, roomAuthToken: String) {
         let masterKey = try keyProvider.loadOrCreateMasterKey()
-        return (Self.deriveRoomID(from: masterKey), Self.deriveRoomAuthToken(from: masterKey))
+        let roomAuthToken = Self.deriveRoomAuthToken(from: masterKey)
+        return (Self.deriveRoomID(fromAuthToken: roomAuthToken), roomAuthToken)
+    }
+
+    public func transportCredentials() throws -> (roomID: String, roomAuthToken: String, lan: LANSessionCredentials) {
+        let masterKey = try keyProvider.loadOrCreateMasterKey()
+        guard masterKey.bitCount == 256 else { throw E2EEError.invalidMasterKey }
+
+        let roomAuthToken = Self.deriveRoomAuthToken(from: masterKey)
+        let roomID = Self.deriveRoomID(fromAuthToken: roomAuthToken)
+        let lanKey = HKDF<SHA256>.deriveKey(
+            inputKeyMaterial: masterKey,
+            salt: Data("clipnest.lan.tls-psk.salt.v1".utf8),
+            info: Data("clipnest.lan.tls-psk.v1".utf8),
+            outputByteCount: 32
+        )
+        let lan = LANSessionCredentials(roomID: roomID, roomTag: Self.deriveLANRoomTag(from: masterKey), preSharedKey: lanKey)
+        return (roomID, roomAuthToken, lan)
     }
 
     public func seal(item: ClipItem, senderDeviceID: String) throws -> SyncEnvelope {
@@ -380,7 +407,10 @@ public struct E2EECrypto: Sendable {
     }
 
     private static func deriveRoomID(from masterKey: SymmetricKey) -> String {
-        let authToken = deriveRoomAuthToken(from: masterKey)
+        deriveRoomID(fromAuthToken: deriveRoomAuthToken(from: masterKey))
+    }
+
+    private static func deriveRoomID(fromAuthToken authToken: String) -> String {
         let digest = SHA256.hash(data: Data(authToken.utf8))
         return digest.prefix(24).map { String(format: "%02x", $0) }.joined()
     }

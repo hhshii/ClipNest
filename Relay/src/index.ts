@@ -36,6 +36,7 @@ export const BLOB_CHUNK_BYTES = 512 * 1024; // 512 KiB streaming SQLite chunk si
 export const MAX_SOCKETS_PER_ROOM = 12; // Max concurrent devices per room
 export const RATE_WINDOW_MS = 60 * 1000; // 1 minute fixed window (persisted across hibernation)
 export const MAX_PUBLISH_PER_MIN = 120;
+export const MAX_APP_PING_PER_MIN = 120;
 export const MAX_READ_PER_MIN = 120;
 export const MAX_WS_CONNECT_PER_MIN = 30;
 export const BLOB_RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes window
@@ -51,6 +52,10 @@ const BLOB_ID_PATTERN = /^[a-f0-9-]{8,64}$/i;
 const AUTH_TOKEN_PATTERN = /^[a-f0-9]{64}$/i;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
+const strictTextDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false });
+const PING_FRAME = '{"type":"ping"}';
+const PONG_FRAME = '{"type":"pong"}';
+const CLEANUP_RETRY_MS = 60_000;
 
 function getByteLength(data: ArrayBuffer | string): number {
   if (typeof data !== "string") {
@@ -212,7 +217,7 @@ function getClipRoom(env: Env, ctx?: ExecutionContext): DurableObjectNamespace {
   return fromExports ?? env.CLIP_ROOM;
 }
 
-export default {
+const relay = {
   async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const clipRoom = getClipRoom(env, ctx);
@@ -284,6 +289,25 @@ export default {
   },
 };
 
+export default {
+  async fetch(request: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
+    const response = await relay.fetch(request, env, ctx);
+    if (request.method === "GET" && response.headers.get("Cache-Control") !== "no-store") {
+      const { pathname } = new URL(request.url);
+      if (pathname === "/recent" || pathname.startsWith("/blob/")) {
+        const headers = new Headers(response.headers);
+        headers.set("Cache-Control", "no-store");
+        return new Response(response.body, {
+          status: response.status,
+          statusText: response.statusText,
+          headers,
+        });
+      }
+    }
+    return response;
+  },
+};
+
 /**
  * Durable Object acting as a zero-knowledge, Hibernation-enabled encrypted clipboard room.
  * - Uses WebSocket Hibernation API + auto-response for ping/pong ($0 idle duration billing).
@@ -297,6 +321,8 @@ export class ClipRoom implements DurableObject {
   private recentMemory: CachedEnvelope[] = [];
   private readonly memoryBlobs = new Map<string, MemoryBlobRecord>();
   private readonly memoryRateLimits = new Map<string, { windowStart: number; count: number }>();
+  private readonly activeSqliteUploads = new Set<string>();
+  private alarmUpdate = Promise.resolve();
   private sqlInitialized = false;
 
   constructor(
@@ -308,7 +334,7 @@ export class ClipRoom implements DurableObject {
       typeof WebSocketRequestResponsePair !== "undefined"
     ) {
       state.setWebSocketAutoResponse(
-        new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}'),
+        new WebSocketRequestResponsePair(PING_FRAME, PONG_FRAME),
       );
     }
   }
@@ -466,22 +492,7 @@ export class ClipRoom implements DurableObject {
       if (!deviceID) {
         return new Response("Missing device parameter", { status: 400 });
       }
-      const recent = this.loadRecentEnvelopes();
-      const envelopes = recent
-        .filter((item) => item.senderDeviceID !== deviceID)
-        .map((item) => {
-          const text =
-            typeof item.payload === "string"
-              ? item.payload
-              : textDecoder.decode(new Uint8Array(item.payload));
-          try {
-            return JSON.parse(text);
-          } catch {
-            return null;
-          }
-        })
-        .filter((v) => v !== null);
-      return Response.json({ ok: true, envelopes });
+      return this.handleRecent(deviceID);
     }
 
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -548,11 +559,9 @@ export class ClipRoom implements DurableObject {
     }
 
     // Replay recent hot-cached ciphertext frames to newly connected devices (e.g., iOS wake-up).
-    const recent = this.loadRecentEnvelopes();
-    for (const item of recent) {
-      if (item.senderDeviceID === deviceID) continue;
+    for (const { is_binary: isBinary, payload } of this.loadRecentFrames(deviceID)) {
       try {
-        server.send(item.payload);
+        server.send(isBinary || typeof payload === "string" ? payload : textDecoder.decode(payload));
       } catch {
         this.fallbackSockets.delete(server);
         break;
@@ -597,10 +606,10 @@ export class ClipRoom implements DurableObject {
   async alarm(): Promise<void> {
     const now = Date.now();
     this.pruneRecentEnvelopes(now);
-    await this.pruneExpiredBlobs(now);
     this.pruneOrphanStagingChunks(now);
-    await this.drainPendingR2Deletes();
-    await this.scheduleNextAlarm(now);
+    await this.pruneExpiredBlobs(now);
+    await this.drainPendingR2Deletes(Date.now());
+    await this.scheduleNextAlarm();
   }
 
   private async handleWebSocketFrame(
@@ -630,9 +639,12 @@ export class ClipRoom implements DurableObject {
       return;
     }
 
-    if (isPingFrame(data)) {
+    if (data === PING_FRAME || isPingFrame(data)) {
+      if (data !== PING_FRAME && !this.consumeRateLimit("ping", RATE_WINDOW_MS, MAX_APP_PING_PER_MIN)) {
+        return;
+      }
       try {
-        server.send(JSON.stringify({ type: "pong" }));
+        server.send(PONG_FRAME);
       } catch {
         this.fallbackSockets.delete(server);
       }
@@ -664,7 +676,7 @@ export class ClipRoom implements DurableObject {
   ): Promise<number> {
     const now = Date.now();
     this.saveRecentEnvelope({ receivedAt: now, senderDeviceID, payload: data }, now);
-    await this.scheduleNextAlarm(now);
+    await this.scheduleAlarmAt(now + ENVELOPE_TTL_MS);
 
     let delivered = 0;
     for (const { socket: peer, deviceID: peerDeviceID } of this.getActiveSockets()) {
@@ -697,7 +709,8 @@ export class ClipRoom implements DurableObject {
     const generation = crypto.randomUUID();
 
     // Path 1: Zero-RAM fixed-length streaming into Cloudflare R2 with generation-scoped keys.
-    if (this.env?.CLIP_BLOBS && request.body) {
+    const bucket = this.env?.CLIP_BLOBS;
+    if (bucket && request.body) {
       if (!Number.isFinite(declaredLength) || declaredLength <= 0) {
         return Response.json(
           { type: "error", code: "content_length_required" },
@@ -705,21 +718,29 @@ export class ClipRoom implements DurableObject {
         );
       }
       const r2Key = `blobs/${room}/${blobID}/${generation}`;
+      const aborter = new AbortController();
+      let fixed: FixedLengthStream | undefined;
+      let putPromise: Promise<R2Object | null> | undefined;
       try {
-        const fixed = new FixedLengthStream(declaredLength);
-        const pumpPromise = request.body.pipeTo(fixed.writable);
-        const putPromise = this.env.CLIP_BLOBS.put(r2Key, fixed.readable, {
+        fixed = new FixedLengthStream(declaredLength);
+        putPromise = bucket.put(r2Key, fixed.readable, {
           httpMetadata: { contentType: "application/octet-stream" },
           customMetadata: { expiresAt: String(expiresAt) },
         });
+        const pumpPromise = request.body.pipeTo(fixed.writable, { signal: aborter.signal });
         await Promise.all([pumpPromise, putPromise]);
-      } catch {
+      } catch (error) {
+        aborter.abort(error);
+        if (fixed && !fixed.readable.locked) {
+          void fixed.readable.cancel(error).catch(() => {});
+        }
+        await putPromise?.catch(() => {});
         await this.deleteR2KeyOrQueue(r2Key);
         return new Response("Failed to store blob", { status: 400 });
       }
       await this.commitBlobMeta(blobID, generation, declaredLength, 0, "r2", r2Key, now, expiresAt);
       await this.enforceRoomBlobQuota(now);
-      await this.scheduleNextAlarm(now);
+      await this.scheduleNextAlarm();
       return Response.json({ ok: true, blobID, generation, bytes: declaredLength, expiresAt });
     }
 
@@ -731,7 +752,25 @@ export class ClipRoom implements DurableObject {
       let fillOffset = 0;
       let chunkIndex = 0;
       let totalBytes = 0;
+      let stagedAt = 0;
 
+      const armStagingAlarm = () => {
+        stagedAt = Date.now();
+        return this.scheduleAlarmAt(stagedAt + ORPHAN_STAGING_TTL_MS);
+      };
+      const writeChunk = (size: number) => {
+        sql.exec(
+          `INSERT INTO blob_chunks (blob_id, generation, chunk_index, created_at, data) VALUES (?, ?, ?, ?, ?)`,
+          blobID,
+          generation,
+          chunkIndex,
+          stagedAt,
+          buffer.subarray(0, size),
+        );
+        chunkIndex += 1;
+      };
+
+      this.activeSqliteUploads.add(generation);
       try {
         while (true) {
           const { done, value } = await reader.read();
@@ -754,43 +793,29 @@ export class ClipRoom implements DurableObject {
             readOffset += take;
 
             if (fillOffset === BLOB_CHUNK_BYTES) {
-              sql.exec(
-                `INSERT INTO blob_chunks (blob_id, generation, chunk_index, created_at, data) VALUES (?, ?, ?, ?, ?)`,
-                blobID,
-                generation,
-                chunkIndex,
-                now,
-                buffer.slice(0, BLOB_CHUNK_BYTES),
-              );
-              chunkIndex += 1;
+              if (chunkIndex === 0) await armStagingAlarm();
+              writeChunk(BLOB_CHUNK_BYTES);
               fillOffset = 0;
             }
           }
         }
+        if (totalBytes === 0) {
+          return new Response("Empty blob", { status: 400 });
+        }
+        if (fillOffset > 0) {
+          if (chunkIndex === 0) await armStagingAlarm();
+          writeChunk(fillOffset);
+        }
       } catch {
         sql.exec(`DELETE FROM blob_chunks WHERE blob_id = ? AND generation = ?`, blobID, generation);
         return new Response("Upload interrupted", { status: 499 });
-      }
-
-      if (totalBytes === 0) {
-        return new Response("Empty blob", { status: 400 });
-      }
-
-      if (fillOffset > 0) {
-        sql.exec(
-          `INSERT INTO blob_chunks (blob_id, generation, chunk_index, created_at, data) VALUES (?, ?, ?, ?, ?)`,
-          blobID,
-          generation,
-          chunkIndex,
-          now,
-          buffer.slice(0, fillOffset),
-        );
-        chunkIndex += 1;
+      } finally {
+        this.activeSqliteUploads.delete(generation);
       }
 
       await this.commitBlobMeta(blobID, generation, totalBytes, chunkIndex, "sqlite", null, now, expiresAt);
       await this.enforceRoomBlobQuota(now);
-      await this.scheduleNextAlarm(now);
+      await this.scheduleNextAlarm();
       return Response.json({ ok: true, blobID, generation, bytes: totalBytes, expiresAt });
     }
 
@@ -809,7 +834,7 @@ export class ClipRoom implements DurableObject {
       expiresAt,
     });
     await this.enforceRoomBlobQuota(now);
-    await this.scheduleNextAlarm(now);
+    await this.scheduleNextAlarm();
     return Response.json({ ok: true, blobID, generation, bytes: bodyResult.data.byteLength, expiresAt });
   }
 
@@ -829,7 +854,7 @@ export class ClipRoom implements DurableObject {
         headers: {
           "Content-Type": "application/octet-stream",
           "Content-Length": String(record.data.byteLength),
-          "Cache-Control": "private, max-age=300",
+          "Cache-Control": "no-store",
         },
       });
     }
@@ -866,7 +891,7 @@ export class ClipRoom implements DurableObject {
         headers: {
           "Content-Type": "application/octet-stream",
           "Content-Length": String(object.size),
-          "Cache-Control": "private, max-age=300",
+          "Cache-Control": "no-store",
         },
       });
     }
@@ -905,7 +930,7 @@ export class ClipRoom implements DurableObject {
       headers: {
         "Content-Type": "application/octet-stream",
         "Content-Length": String(meta.total_bytes),
-        "Cache-Control": "private, max-age=300",
+        "Cache-Control": "no-store",
       },
     });
   }
@@ -1023,27 +1048,34 @@ export class ClipRoom implements DurableObject {
       await this.env.CLIP_BLOBS.delete(r2Key);
     } catch {
       const sql = this.getSql();
+      const failedAt = Date.now();
+      await this.scheduleAlarmAt(failedAt + CLEANUP_RETRY_MS);
       sql?.exec(
         `INSERT OR IGNORE INTO pending_r2_deletes (r2_key, created_at) VALUES (?, ?)`,
         r2Key,
-        Date.now(),
+        failedAt,
       );
     }
   }
 
-  private async drainPendingR2Deletes(): Promise<void> {
+  private async drainPendingR2Deletes(now: number): Promise<void> {
     if (!this.env?.CLIP_BLOBS) return;
     const sql = this.getSql();
     if (!sql) return;
-    const rows = sql.exec(`SELECT r2_key FROM pending_r2_deletes LIMIT 20`).toArray() as Array<{
-      r2_key: string;
-    }>;
+    const rows = sql.exec<{ r2_key: string }>(
+      `SELECT r2_key FROM pending_r2_deletes WHERE created_at <= ? ORDER BY created_at LIMIT 20`,
+      now - CLEANUP_RETRY_MS,
+    ).toArray();
     for (const row of rows) {
       try {
         await this.env.CLIP_BLOBS.delete(row.r2_key);
         sql.exec(`DELETE FROM pending_r2_deletes WHERE r2_key = ?`, row.r2_key);
       } catch {
-        // Retry on next alarm.
+        sql.exec(
+          `UPDATE pending_r2_deletes SET created_at = ? WHERE r2_key = ?`,
+          Date.now(),
+          row.r2_key,
+        );
       }
     }
   }
@@ -1052,15 +1084,21 @@ export class ClipRoom implements DurableObject {
     const sql = this.getSql();
     if (!sql) return;
     const cutoff = now - ORPHAN_STAGING_TTL_MS;
+    const activeUploads = [...this.activeSqliteUploads];
+    const excludeActive = activeUploads.length === 0
+      ? ""
+      : `AND generation NOT IN (${activeUploads.map(() => "?").join(", ")})`;
     sql.exec(
       `DELETE FROM blob_chunks
-       WHERE created_at < ?
+       WHERE created_at <= ?
+         ${excludeActive}
          AND NOT EXISTS (
            SELECT 1 FROM blob_meta
            WHERE blob_meta.blob_id = blob_chunks.blob_id
              AND blob_meta.generation = blob_chunks.generation
          )`,
       cutoff,
+      ...activeUploads,
     );
   }
 
@@ -1095,42 +1133,68 @@ export class ClipRoom implements DurableObject {
     );
   }
 
-  private loadRecentEnvelopes(): CachedEnvelope[] {
-    const now = Date.now();
-    this.pruneRecentEnvelopes(now);
+  private handleRecent(deviceID: string): Response {
+    const frames = this.loadRecentFrames(deviceID);
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(textEncoder.encode('{"ok":true,"envelopes":['));
+        const separator = textEncoder.encode(",");
+        let hasEnvelope = false;
+        for (const { payload } of frames) {
+          let encoded: string;
+          try {
+            const parsed: unknown = JSON.parse(
+              typeof payload === "string" ? payload : strictTextDecoder.decode(payload),
+            );
+            if (parsed === null) continue;
+            encoded = JSON.stringify(parsed);
+          } catch {
+            continue;
+          }
+          if (hasEnvelope) controller.enqueue(separator);
+          controller.enqueue(textEncoder.encode(encoded));
+          hasEnvelope = true;
+        }
+        controller.enqueue(textEncoder.encode("]}"));
+        controller.close();
+      },
+    });
+    return new Response(stream, {
+      headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+    });
+  }
+
+  private *loadRecentFrames(deviceID: string): Generator<{
+    is_binary: number;
+    payload: ArrayBuffer | string;
+  }> {
+    this.pruneRecentEnvelopes(Date.now());
     const sql = this.getSql();
     if (!sql) {
-      return this.recentMemory;
+      for (const envelope of this.recentMemory) {
+        if (envelope.senderDeviceID !== deviceID) {
+          yield {
+            is_binary: typeof envelope.payload === "string" ? 0 : 1,
+            payload: envelope.payload,
+          };
+        }
+      }
+      return;
     }
-    const rows = sql
-      .exec(`SELECT received_at, sender_device_id, is_binary, payload FROM recent_envelopes ORDER BY seq ASC`)
-      .toArray();
-    return rows.map((row) => {
-      const r = row as {
-        received_at: number;
-        sender_device_id: string;
-        is_binary: number;
-        payload: ArrayBuffer | Uint8Array;
-      };
-      const bytes = r.payload instanceof Uint8Array ? r.payload : new Uint8Array(r.payload);
-      const payload: ArrayBuffer | string =
-        r.is_binary === 1 ? bytes.slice().buffer : textDecoder.decode(bytes);
-      return {
-        receivedAt: r.received_at,
-        senderDeviceID: r.sender_device_id,
-        payload,
-      };
-    });
+    yield* sql.exec<{ is_binary: number; payload: ArrayBuffer }>(
+      `SELECT is_binary, payload FROM recent_envelopes WHERE sender_device_id <> ? ORDER BY seq ASC`,
+      deviceID,
+    );
   }
 
   private pruneRecentEnvelopes(now: number): void {
     const cutoff = now - ENVELOPE_TTL_MS;
     const sql = this.getSql();
     if (!sql) {
-      this.recentMemory = this.recentMemory.filter((item) => item.receivedAt >= cutoff);
+      this.recentMemory = this.recentMemory.filter((item) => item.receivedAt > cutoff);
       return;
     }
-    sql.exec(`DELETE FROM recent_envelopes WHERE received_at < ?`, cutoff);
+    sql.exec(`DELETE FROM recent_envelopes WHERE received_at <= ?`, cutoff);
   }
 
   private async pruneExpiredBlobs(now: number): Promise<void> {
@@ -1211,11 +1275,27 @@ export class ClipRoom implements DurableObject {
     }
   }
 
-  private async scheduleNextAlarm(now: number): Promise<void> {
+  private scheduleAlarmAt(deadline: number): Promise<void> {
+    const storage = this.state?.storage;
+    if (typeof storage?.setAlarm !== "function") {
+      return Promise.resolve();
+    }
+    const update = this.alarmUpdate.then(async () => {
+      const current = await storage.getAlarm();
+      if (current === null || deadline < current) {
+        await storage.setAlarm(deadline);
+      }
+    });
+    this.alarmUpdate = update.catch(() => {});
+    return update;
+  }
+
+  private async scheduleNextAlarm(): Promise<void> {
     if (typeof this.state?.storage?.setAlarm !== "function") {
       return;
     }
-    let nextExpiry: number | null = null;
+    const now = Date.now();
+    let nextExpiry = Infinity;
     const sql = this.getSql();
     if (sql) {
       const envRow = sql
@@ -1228,27 +1308,43 @@ export class ClipRoom implements DurableObject {
         .exec(`SELECT MIN(expires_at) AS min_exp FROM blob_meta`)
         .toArray()[0] as { min_exp: number | null } | undefined;
       if (blobRow?.min_exp != null) {
-        nextExpiry = nextExpiry == null ? blobRow.min_exp : Math.min(nextExpiry, blobRow.min_exp);
+        nextExpiry = Math.min(nextExpiry, blobRow.min_exp);
       }
-      const pendingRow = sql
-        .exec(`SELECT COUNT(*) AS cnt FROM pending_r2_deletes`)
-        .toArray()[0] as { cnt: number } | undefined;
-      if ((pendingRow?.cnt ?? 0) > 0) {
-        const retryAt = now + 60_000;
-        nextExpiry = nextExpiry == null ? retryAt : Math.min(nextExpiry, retryAt);
+      const staging = sql.exec<{ generation: string; oldest: number }>(
+        `SELECT generation, MIN(created_at) AS oldest FROM blob_chunks
+         WHERE NOT EXISTS (
+           SELECT 1 FROM blob_meta
+           WHERE blob_meta.blob_id = blob_chunks.blob_id
+             AND blob_meta.generation = blob_chunks.generation
+         )
+         GROUP BY generation`,
+      );
+      for (const staged of staging) {
+        const expiry = staged.oldest + ORPHAN_STAGING_TTL_MS;
+        const deadline = expiry <= now && this.activeSqliteUploads.has(staged.generation)
+          ? now + CLEANUP_RETRY_MS
+          : expiry;
+        nextExpiry = Math.min(nextExpiry, deadline);
+      }
+      if (this.env?.CLIP_BLOBS) {
+        const pending = sql.exec<{ oldest: number | null }>(
+          `SELECT MIN(created_at) AS oldest FROM pending_r2_deletes`,
+        ).one();
+        if (pending.oldest !== null) {
+          nextExpiry = Math.min(nextExpiry, pending.oldest + CLEANUP_RETRY_MS);
+        }
       }
     } else {
-      for (const env of this.recentMemory) {
-        const exp = env.receivedAt + ENVELOPE_TTL_MS;
-        nextExpiry = nextExpiry == null ? exp : Math.min(nextExpiry, exp);
+      for (const envelope of this.recentMemory) {
+        nextExpiry = Math.min(nextExpiry, envelope.receivedAt + ENVELOPE_TTL_MS);
       }
-      for (const rec of this.memoryBlobs.values()) {
-        nextExpiry = nextExpiry == null ? rec.expiresAt : Math.min(nextExpiry, rec.expiresAt);
+      for (const record of this.memoryBlobs.values()) {
+        nextExpiry = Math.min(nextExpiry, record.expiresAt);
       }
     }
 
-    if (nextExpiry != null) {
-      await this.state.storage.setAlarm(Math.max(now + 1000, nextExpiry));
+    if (Number.isFinite(nextExpiry)) {
+      await this.scheduleAlarmAt(nextExpiry);
     }
   }
 }

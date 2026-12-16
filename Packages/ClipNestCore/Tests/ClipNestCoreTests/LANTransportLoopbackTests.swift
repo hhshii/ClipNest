@@ -1,49 +1,33 @@
 import CryptoKit
 import Foundation
+import Network
 import Testing
 @testable import ClipNestCore
 
-private actor DeliverySignal<T: Sendable> {
-    private var buffered: [T] = []
-    private var waiters: [CheckedContinuation<T, any Error>] = []
+private actor DeliverySignal<Value: Sendable> {
+    private var buffered: [Value] = []
 
-    func post(_ value: T) {
-        if let waiter = waiters.first {
-            waiters.removeFirst()
-            waiter.resume(returning: value)
-        } else {
-            buffered.append(value)
-        }
+    func post(_ value: Value) {
+        buffered.append(value)
     }
 
-    func next(timeout: Duration = .seconds(3)) async throws -> T {
-        if !buffered.isEmpty {
-            return buffered.removeFirst()
+    func next(timeout: Duration) async throws -> Value {
+        let deadline = ContinuousClock.now + timeout
+        while buffered.isEmpty {
+            guard ContinuousClock.now < deadline else { throw CancellationError() }
+            try await Task.sleep(for: .milliseconds(5))
         }
-        return try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await self.waitNext()
-            }
-            group.addTask {
-                try await Task.sleep(for: timeout)
-                throw CancellationError()
-            }
-            guard let first = try await group.next() else {
-                throw CancellationError()
-            }
-            group.cancelAll()
-            return first
-        }
+        return buffered.removeFirst()
     }
+}
 
-    private func waitNext() async throws -> T {
-        if !buffered.isEmpty {
-            return buffered.removeFirst()
-        }
-        return try await withCheckedThrowingContinuation { continuation in
-            waiters.append(continuation)
-        }
+private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async -> Bool) async throws -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while !(await condition()) {
+        guard ContinuousClock.now < deadline else { return false }
+        try await Task.sleep(for: .milliseconds(10))
     }
+    return true
 }
 
 @Suite("LANTransport Loopback Tests")
@@ -51,9 +35,11 @@ struct LANTransportLoopbackTests {
     @Test("End-to-end encrypted loopback sync between two SyncCoordinators completes in under 1 second")
     func endToEndEncryptedLoopbackSync() async throws {
         let sharedKey = SymmetricKey(size: .bits256)
+        let macCrypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
+        let iphoneCrypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
 
-        let macLAN = LANTransport(deviceID: "mac-loopback-1", enableBonjour: false)
-        let iphoneLAN = LANTransport(deviceID: "iphone-loopback-1", enableBonjour: false)
+        let macLAN = try LANTransport(deviceID: "mac-loopback-1", credentials: macCrypto.transportCredentials().lan, enableBonjour: false)
+        let iphoneLAN = try LANTransport(deviceID: "iphone-loopback-1", credentials: iphoneCrypto.transportCredentials().lan, enableBonjour: false)
 
         #expect(await macLAN.isAvailable() == false)
         #expect(await iphoneLAN.isAvailable() == false)
@@ -61,12 +47,14 @@ struct LANTransportLoopbackTests {
 
         let macReceived = DeliverySignal<(ClipItem, SyncChannelKind)>()
         let iphoneReceived = DeliverySignal<(ClipItem, SyncChannelKind)>()
+        let mediaDirectory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
 
         let macCoordinator = SyncCoordinator(
             deviceID: "mac-loopback-1",
             deviceName: "MacBook Pro",
             store: InMemoryClipStore(),
-            crypto: E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey)),
+            mediaStore: MediaFileStore(baseDirectory: mediaDirectory.appendingPathComponent("mac", isDirectory: true)),
+            crypto: macCrypto,
             lanTransport: macLAN,
             onRemoteItemReceived: { item, channel in
                 await macReceived.post((item, channel))
@@ -76,7 +64,8 @@ struct LANTransportLoopbackTests {
             deviceID: "iphone-loopback-1",
             deviceName: "iPhone 16 Pro",
             store: InMemoryClipStore(),
-            crypto: E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey)),
+            mediaStore: MediaFileStore(baseDirectory: mediaDirectory.appendingPathComponent("iphone", isDirectory: true)),
+            crypto: iphoneCrypto,
             lanTransport: iphoneLAN,
             onRemoteItemReceived: { item, channel in
                 await iphoneReceived.post((item, channel))
@@ -148,8 +137,10 @@ struct LANTransportLoopbackTests {
 
     @Test("Rejects invalid connect endpoints and unavailable sends, and clears readiness on peer stop")
     func readinessAndErrorHandling() async throws {
-        let server = LANTransport(deviceID: "server-1", enableBonjour: false)
-        let client = LANTransport(deviceID: "client-1", enableBonjour: false)
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let credentials = try crypto.transportCredentials()
+        let server = LANTransport(deviceID: "server-1", credentials: credentials.lan, enableBonjour: false)
+        let client = LANTransport(deviceID: "client-1", credentials: credentials.lan, enableBonjour: false)
 
         await #expect(throws: SyncTransportError.self) {
             try await client.connect(host: "", port: 8080)
@@ -159,7 +150,7 @@ struct LANTransportLoopbackTests {
         }
 
         let sampleEnvelope = SyncEnvelope(
-            roomID: "0123456789abcdef",
+            roomID: credentials.roomID,
             senderDeviceID: "client-1",
             ciphertext: Data([1, 2, 3, 4])
         )
@@ -177,16 +168,82 @@ struct LANTransportLoopbackTests {
         // Stop server and verify client detects EOF and marks itself unavailable.
         await server.stop()
 
-        var becameUnavailable = false
-        for _ in 0..<40 {
-            if await client.isAvailable() == false {
-                becameUnavailable = true
-                break
-            }
-            try await Task.sleep(for: .milliseconds(25))
-        }
-        #expect(becameUnavailable == true)
+        let becameUnavailable = try await waitUntil { await !client.isAvailable() }
+        #expect(becameUnavailable)
 
         await client.stop()
+    }
+
+    @Test("Different master keys fail TLS authentication even with a matching room hint")
+    func rejectsDifferentMasterKey() async throws {
+        let serverCrypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let otherCrypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let serverCredentials = try serverCrypto.transportCredentials().lan
+        let otherCredentials = try otherCrypto.transportCredentials().lan
+        let clientCredentials = LANSessionCredentials(
+            roomID: serverCredentials.roomID,
+            roomTag: serverCredentials.roomTag,
+            preSharedKey: otherCredentials.preSharedKey
+        )
+        let server = LANTransport(deviceID: "server-2", credentials: serverCredentials, enableBonjour: false)
+        let client = LANTransport(deviceID: "client-2", credentials: clientCredentials, enableBonjour: false)
+        defer {
+            Task {
+                await client.stop()
+                await server.stop()
+            }
+        }
+
+        try await server.start()
+        let port = try #require(await server.listeningPort)
+        await #expect(throws: SyncTransportError.self) {
+            try await client.connect(host: "127.0.0.1", port: port)
+        }
+
+        #expect(await !client.isAvailable())
+        #expect(await !server.isAvailable())
+        #expect(await client.totalConnectionCount == 0)
+        let listenerReleasedConnection = try await waitUntil { await server.totalConnectionCount == 0 }
+        #expect(listenerReleasedConnection)
+    }
+
+    @Test("Plain TCP stays unavailable, with pending connection count and lifetime bounded")
+    func boundsUnauthenticatedConnections() async throws {
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let credentials = try crypto.transportCredentials()
+        let server = LANTransport(deviceID: "server-3", credentials: credentials.lan, enableBonjour: false)
+        try await server.start()
+        defer { Task { await server.stop() } }
+
+        let port = try #require(await server.listeningPort)
+        let nwPort = try #require(NWEndpoint.Port(rawValue: port))
+        let parameters = NWParameters.tcp
+        parameters.requiredInterfaceType = .loopback
+        let sockets = (0..<12).map { _ in
+            NWConnection(host: .ipv4(.loopback), port: nwPort, using: parameters)
+        }
+        defer { for socket in sockets { socket.forceCancel() } }
+
+        let queue = DispatchQueue(label: "com.clipnest.lan-transport-tests")
+        for socket in sockets {
+            socket.start(queue: queue)
+        }
+
+        let capReached = try await waitUntil { await server.totalConnectionCount >= 8 }
+        try #require(capReached)
+        #expect(await server.totalConnectionCount == 8)
+        #expect(await server.readyConnectionCount == 0)
+
+        let envelope = SyncEnvelope(roomID: credentials.roomID, senderDeviceID: "server-3", ciphertext: Data([1]))
+        await #expect(throws: SyncTransportError.self) { try await server.send(envelope) }
+
+        let expired = try await waitUntil(timeout: .seconds(6)) { await server.totalConnectionCount == 0 }
+        #expect(expired)
+        #expect(await !server.isAvailable())
+
+        let client = LANTransport(deviceID: "client-3", credentials: credentials.lan, enableBonjour: false)
+        defer { Task { await client.stop() } }
+        try await client.connect(host: "127.0.0.1", port: port)
+        #expect(await client.isAvailable())
     }
 }

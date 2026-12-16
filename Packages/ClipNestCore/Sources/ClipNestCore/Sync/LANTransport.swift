@@ -1,49 +1,48 @@
 import Foundation
 import Network
 
-/// Phase 1 transport: local-network peer-to-peer sync via Bonjour (`_clipnest._tcp`) and TCP length-prefixed framing.
-/// Achieves 10-50ms transfers on the same Wi-Fi without touching any server or Bluetooth/AWDL handoff.
 public actor LANTransport: SyncTransport {
     public nonisolated let channel: SyncChannelKind = .lan
 
     private struct PeerConnectionEntry {
         let connection: NWConnection
         let peerIdentity: String
+        let handshakeDeadline: ContinuousClock.Instant
+        let handshakeTimer: Task<Void, Never>
         var isReady: Bool = false
-        var hasStartedReceiving: Bool = false
+        var isAuthenticated: Bool = false
         var readinessWaiters: [CheckedContinuation<Void, any Error>] = []
     }
 
     private static let maxConnections = 16
+    private static let maxPendingConnections = 8
+    private static let handshakeTimeout: Duration = .seconds(5)
 
     private let serviceType: String
     private let deviceID: String
-    private let roomTag: String?
-    private let expectedRoomID: String?
+    private let credentials: LANSessionCredentials
     private let enableBonjour: Bool
     private let queue = DispatchQueue(label: "com.clipnest.lan-transport")
 
     private var listener: NWListener?
     private var browser: NWBrowser?
     private var boundPort: UInt16?
-    private var startWaiters: [CheckedContinuation<UInt16, any Error>] = []
+    private var startWaiters: [CheckedContinuation<Void, any Error>] = []
 
-    private var connections: [ObjectIdentifier: PeerConnectionEntry] = [:]
-    private var peerKeyToConnectionID: [String: ObjectIdentifier] = [:]
+    private var connections: [UUID: PeerConnectionEntry] = [:]
+    private var peerKeyToConnectionID: [String: UUID] = [:]
 
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
 
     public init(
         deviceID: String,
-        roomTag: String? = nil,
-        expectedRoomID: String? = nil,
+        credentials: LANSessionCredentials,
         serviceType: String = AppGroupConfig.bonjourServiceType,
         enableBonjour: Bool = true
     ) {
         self.deviceID = deviceID
-        self.roomTag = roomTag?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        self.expectedRoomID = expectedRoomID?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        self.credentials = credentials
         self.serviceType = serviceType
         self.enableBonjour = enableBonjour
     }
@@ -69,57 +68,44 @@ public actor LANTransport: SyncTransport {
 
     public func start() async throws {
         ensureStream()
-        if listener != nil, boundPort != nil {
+        if listener != nil {
+            try await waitForListener()
             return
         }
 
-        let parameters = NWParameters.tcp
-        parameters.includePeerToPeer = enableBonjour
+        let parameters = try connectionParameters()
+        if !enableBonjour {
+            parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        }
 
         let newListener = try NWListener(using: parameters)
         if enableBonjour {
-            if let roomTag {
-                newListener.service = NWListener.Service(
-                    name: localServiceName,
-                    type: serviceType,
-                    txtRecord: NWTXTRecord(["r": roomTag])
-                )
-            } else {
-                newListener.service = NWListener.Service(name: localServiceName, type: serviceType)
+            newListener.service = NWListener.Service(
+                name: localServiceName,
+                type: serviceType,
+                txtRecord: NWTXTRecord(["r": credentials.roomTag])
+            )
+        }
+        newListener.newConnectionHandler = { [weak self, weak newListener] connection in
+            guard let self, let newListener else {
+                connection.forceCancel()
+                return
             }
+            Task { await self.acceptIncomingConnection(connection, listener: newListener) }
         }
-        newListener.newConnectionHandler = { [weak self] connection in
-            Task { await self?.acceptIncomingConnection(connection) }
-        }
-        newListener.stateUpdateHandler = { [weak self] state in
+        newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+            guard let newListener else { return }
             Task { await self?.handleListenerState(state, listener: newListener) }
         }
 
-        self.listener = newListener
-        self.boundPort = nil
+        listener = newListener
         newListener.start(queue: queue)
+        try await waitForListener()
+    }
 
-        let readyPort = try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<UInt16, any Error>) in
-            if let existingPort = self.boundPort, self.listener === newListener {
-                continuation.resume(returning: existingPort)
-            } else if self.listener !== newListener {
-                continuation.resume(throwing: SyncTransportError.notConnected)
-            } else {
-                self.startWaiters.append(continuation)
-            }
-        }
-        self.boundPort = readyPort
-
-        if enableBonjour {
-            let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: serviceType, domain: nil)
-            let browseParameters = NWParameters.tcp
-            browseParameters.includePeerToPeer = true
-            let newBrowser = NWBrowser(for: descriptor, using: browseParameters)
-            newBrowser.browseResultsChangedHandler = { [weak self] results, _ in
-                Task { await self?.handleBrowseResults(results) }
-            }
-            newBrowser.start(queue: queue)
-            self.browser = newBrowser
+    private func waitForListener() async throws {
+        if boundPort == nil {
+            try await withCheckedThrowingContinuation { startWaiters.append($0) }
         }
     }
 
@@ -134,14 +120,8 @@ public actor LANTransport: SyncTransport {
         browser?.cancel()
         browser = nil
 
-        let allEntries = Array(connections.values)
-        connections.removeAll()
-        peerKeyToConnectionID.removeAll()
-        for entry in allEntries {
-            for waiter in entry.readinessWaiters {
-                waiter.resume(throwing: SyncTransportError.notConnected)
-            }
-            entry.connection.forceCancel()
+        for key in Array(connections.keys) {
+            removeConnection(key: key, error: nil)
         }
 
         continuation?.finish()
@@ -149,11 +129,10 @@ public actor LANTransport: SyncTransport {
         stream = nil
     }
 
-    /// Explicitly connects to a peer over TCP (e.g. `127.0.0.1` loopback for deterministic testing
-    /// or direct LAN IP fallback) and awaits until the connection reaches `.ready`.
     public func connect(host: String, port: UInt16) async throws {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedHost.isEmpty, port > 0, let nwPort = NWEndpoint.Port(rawValue: port) else {
+        guard !trimmedHost.isEmpty, enableBonjour || trimmedHost == "127.0.0.1",
+              port > 0, let nwPort = NWEndpoint.Port(rawValue: port) else {
             throw SyncTransportError.invalidEndpoint
         }
 
@@ -162,16 +141,18 @@ public actor LANTransport: SyncTransport {
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(trimmedHost), port: nwPort)
         let peerID = Self.peerIdentity(for: endpoint)
 
-        let key: ObjectIdentifier
+        let key: UUID
         if let existingKey = peerKeyToConnectionID[peerID], let existing = connections[existingKey] {
             if existing.isReady {
                 return
             }
             key = existingKey
         } else {
-            let parameters = NWParameters.tcp
-            let connection = NWConnection(to: endpoint, using: parameters)
-            key = registerConnection(connection, peerIdentity: peerID)
+            let connection = NWConnection(to: endpoint, using: try connectionParameters())
+            guard let registeredKey = registerConnection(connection, peerIdentity: peerID) else {
+                throw SyncTransportError.notConnected
+            }
+            key = registeredKey
         }
 
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
@@ -187,7 +168,7 @@ public actor LANTransport: SyncTransport {
 
     public func send(_ envelope: SyncEnvelope) async throws {
         let readyConnections = connections.values.filter(\.isReady).map(\.connection)
-        guard !readyConnections.isEmpty else {
+        guard !readyConnections.isEmpty, envelope.roomID.lowercased() == credentials.roomID else {
             throw SyncTransportError.notConnected
         }
 
@@ -236,11 +217,21 @@ public actor LANTransport: SyncTransport {
         "clipnest-\(deviceID.prefix(8))"
     }
 
+    private func connectionParameters() throws -> NWParameters {
+        let parameters = try LANTLS.parameters(preSharedKey: credentials.preSharedKey)
+        if enableBonjour {
+            parameters.includePeerToPeer = true
+        } else {
+            parameters.requiredInterfaceType = .loopback
+        }
+        return parameters
+    }
+
     private func ensureStream() {
         if stream == nil {
-            let (s, c) = AsyncStream<SyncEnvelope>.makeStream()
-            stream = s
-            continuation = c
+            let (newStream, newContinuation) = AsyncStream<SyncEnvelope>.makeStream()
+            stream = newStream
+            continuation = newContinuation
         }
     }
 
@@ -250,7 +241,10 @@ public actor LANTransport: SyncTransport {
         case .ready:
             if let port = listener.port?.rawValue, port > 0 {
                 boundPort = port
-                resumeStartWaiters(with: .success(port))
+                if enableBonjour, browser == nil {
+                    startBrowsing()
+                }
+                resumeStartWaiters(with: .success(()))
             } else {
                 boundPort = nil
                 resumeStartWaiters(with: .failure(SyncTransportError.invalidEndpoint))
@@ -270,7 +264,7 @@ public actor LANTransport: SyncTransport {
         }
     }
 
-    private func resumeStartWaiters(with result: Result<UInt16, any Error>) {
+    private func resumeStartWaiters(with result: Result<Void, any Error>) {
         let waiters = startWaiters
         startWaiters.removeAll()
         for waiter in waiters {
@@ -278,38 +272,40 @@ public actor LANTransport: SyncTransport {
         }
     }
 
-    private func handleBrowseResults(_ results: Set<NWBrowser.Result>) {
-        guard browser != nil else { return }
+    private func startBrowsing() {
+        let descriptor = NWBrowser.Descriptor.bonjourWithTXTRecord(type: serviceType, domain: nil)
+        let browseParameters = NWParameters.tcp
+        browseParameters.includePeerToPeer = true
+        let newBrowser = NWBrowser(for: descriptor, using: browseParameters)
+        newBrowser.browseResultsChangedHandler = { [weak self, weak newBrowser] results, _ in
+            guard let newBrowser else { return }
+            Task { await self?.handleBrowseResults(results, browser: newBrowser) }
+        }
+        browser = newBrowser
+        newBrowser.start(queue: queue)
+    }
+
+    private func handleBrowseResults(_ results: Set<NWBrowser.Result>, browser: NWBrowser) {
+        guard self.browser === browser, listener != nil else { return }
         let localName = localServiceName
         for result in results {
+            guard canRegisterConnection else { break }
             if case .service(let name, _, _, _) = result.endpoint, name == localName {
                 continue
             }
-            // Isolate rooms on shared Wi-Fi networks (cafes/offices) using Bonjour TXT room tag.
-            if let expectedRoomTag = roomTag {
-                guard case .bonjour(let txtRecord) = result.metadata,
-                      let peerRoomTag = txtRecord["r"]?.lowercased(),
-                      peerRoomTag == expectedRoomTag else {
-                    continue
-                }
-            }
+            guard case .bonjour(let txtRecord) = result.metadata,
+                  txtRecord["r"]?.lowercased() == credentials.roomTag else { continue }
             let peerID = Self.peerIdentity(for: result.endpoint)
-            guard peerKeyToConnectionID[peerID] == nil else {
+            guard peerKeyToConnectionID[peerID] == nil, let parameters = try? connectionParameters() else {
                 continue
             }
-            let parameters = NWParameters.tcp
-            parameters.includePeerToPeer = true
             let connection = NWConnection(to: result.endpoint, using: parameters)
             _ = registerConnection(connection, peerIdentity: peerID)
         }
     }
 
-    private func acceptIncomingConnection(_ connection: NWConnection) {
-        guard listener != nil else {
-            connection.forceCancel()
-            return
-        }
-        guard connections.count < Self.maxConnections else {
+    private func acceptIncomingConnection(_ connection: NWConnection, listener: NWListener) {
+        guard self.listener === listener else {
             connection.forceCancel()
             return
         }
@@ -321,13 +317,32 @@ public actor LANTransport: SyncTransport {
         _ = registerConnection(connection, peerIdentity: peerID)
     }
 
-    @discardableResult
-    private func registerConnection(_ connection: NWConnection, peerIdentity: String) -> ObjectIdentifier {
-        let key = ObjectIdentifier(connection)
-        if connections[key] != nil {
-            return key
+    private var canRegisterConnection: Bool {
+        connections.count < Self.maxConnections
+            && connections.values.lazy.filter { !$0.isAuthenticated }.count < Self.maxPendingConnections
+    }
+
+    private func registerConnection(_ connection: NWConnection, peerIdentity: String) -> UUID? {
+        guard canRegisterConnection else {
+            connection.forceCancel()
+            return nil
         }
-        connections[key] = PeerConnectionEntry(connection: connection, peerIdentity: peerIdentity)
+        let key = UUID()
+        let deadline = ContinuousClock.now + Self.handshakeTimeout
+        let timer = Task { [weak self] in
+            do {
+                try await Task.sleep(until: deadline, clock: .continuous)
+            } catch {
+                return
+            }
+            await self?.expirePendingConnection(key: key)
+        }
+        connections[key] = PeerConnectionEntry(
+            connection: connection,
+            peerIdentity: peerIdentity,
+            handshakeDeadline: deadline,
+            handshakeTimer: timer
+        )
         peerKeyToConnectionID[peerIdentity] = key
 
         connection.stateUpdateHandler = { [weak self] state in
@@ -340,25 +355,35 @@ public actor LANTransport: SyncTransport {
         return key
     }
 
-    private func handleConnectionViability(_ isViable: Bool, key: ObjectIdentifier) {
-        guard var entry = connections[key] else { return }
-        if !isViable {
-            entry.isReady = false
-            connections[key] = entry
-        } else if entry.connection.state == .ready {
-            entry.isReady = true
-            connections[key] = entry
-        }
+    private func expirePendingConnection(key: UUID) {
+        guard connections[key]?.isAuthenticated == false else { return }
+        removeConnection(key: key, error: SyncTransportError.sendFailed("LAN authentication timed out"))
     }
 
-    private func handleConnectionState(_ state: NWConnection.State, key: ObjectIdentifier) {
+    private func handleConnectionViability(_ isViable: Bool, key: UUID) {
+        guard var entry = connections[key], entry.isAuthenticated else { return }
+        entry.isReady = isViable && entry.connection.state == .ready
+        connections[key] = entry
+    }
+
+    private func handleConnectionState(_ state: NWConnection.State, key: UUID) {
         guard var entry = connections[key] else { return }
 
         switch state {
         case .ready:
+            guard entry.connection.state == .ready else { return }
+            guard entry.isAuthenticated || ContinuousClock.now < entry.handshakeDeadline else {
+                expirePendingConnection(key: key)
+                return
+            }
+            guard LANTLS.isAuthenticated(entry.connection) else {
+                removeConnection(key: key, error: SyncTransportError.notConnected)
+                return
+            }
+            let shouldStartReceive = !entry.isAuthenticated
+            entry.handshakeTimer.cancel()
+            entry.isAuthenticated = true
             entry.isReady = true
-            let shouldStartReceive = !entry.hasStartedReceiving
-            entry.hasStartedReceiving = true
             let waiters = entry.readinessWaiters
             entry.readinessWaiters.removeAll()
             connections[key] = entry
@@ -400,20 +425,19 @@ public actor LANTransport: SyncTransport {
         }
     }
 
-    private func removeConnection(key: ObjectIdentifier, error: (any Error)?) {
+    private func removeConnection(key: UUID, error: (any Error)?) {
         guard let entry = connections.removeValue(forKey: key) else { return }
+        entry.handshakeTimer.cancel()
         if peerKeyToConnectionID[entry.peerIdentity] == key {
             peerKeyToConnectionID.removeValue(forKey: entry.peerIdentity)
         }
         for waiter in entry.readinessWaiters {
             waiter.resume(throwing: error ?? SyncTransportError.notConnected)
         }
-        entry.connection.cancel()
+        entry.connection.forceCancel()
     }
 
-    private func receiveNextFrame(from connection: NWConnection, key: ObjectIdentifier) {
-        guard connections[key] != nil else { return }
-
+    private func receiveNextFrame(from connection: NWConnection, key: UUID) {
         connection.receive(
             minimumIncompleteLength: LANFrameCodec.headerByteCount,
             maximumLength: LANFrameCodec.headerByteCount
@@ -443,32 +467,25 @@ public actor LANTransport: SyncTransport {
                 }
 
                 let envelope = try? LANFrameCodec.decodePayload(payload)
-                let expectedRoom = self.expectedRoomID
                 Task {
-                    if let envelope {
-                        if let expected = expectedRoom,
-                           envelope.roomID.lowercased() != expected {
-                            // Disconnect unauthorized/foreign-room inbound peers immediately.
-                            await self.removeConnection(key: key, error: nil)
-                            return
-                        }
-                        await self.yield(envelope)
-                    } else {
-                        await self.removeConnection(key: key, error: nil)
-                        return
-                    }
-                    if payloadComplete {
-                        await self.removeConnection(key: key, error: nil)
-                    } else {
-                        await self.receiveNextFrame(from: connection, key: key)
-                    }
+                    await self.handleReceivedEnvelope(envelope, isComplete: payloadComplete, key: key)
                 }
             }
         }
     }
 
-    private func yield(_ envelope: SyncEnvelope) {
+    private func handleReceivedEnvelope(_ envelope: SyncEnvelope?, isComplete: Bool, key: UUID) {
+        guard let entry = connections[key], entry.isAuthenticated else { return }
+        guard let envelope, envelope.roomID.lowercased() == credentials.roomID else {
+            removeConnection(key: key, error: nil)
+            return
+        }
         continuation?.yield(envelope)
+        if isComplete {
+            removeConnection(key: key, error: nil)
+        } else {
+            receiveNextFrame(from: entry.connection, key: key)
+        }
     }
 
     private static func sendFramed(_ data: Data, over connection: NWConnection) async throws {

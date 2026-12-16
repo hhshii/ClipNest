@@ -64,7 +64,7 @@ public actor SyncCoordinator {
     private var onDiagnosticEvent: (@Sendable (SyncDiagnosticEvent) async -> Void)?
 
     private var listenerTasks: [Task<Void, Never>] = []
-    private var inFlightBlobDownloads: [UUID: Task<URL?, Never>] = [:]
+    private var inFlightBlobDownloads: [UUID: (token: UUID, contentHash: String, blobID: String, task: Task<URL?, Never>)] = [:]
     private var isStopped = false
 
     public init(
@@ -128,8 +128,8 @@ public actor SyncCoordinator {
             task.cancel()
         }
         listenerTasks.removeAll()
-        for task in inFlightBlobDownloads.values {
-            task.cancel()
+        for download in inFlightBlobDownloads.values {
+            download.task.cancel()
         }
         inFlightBlobDownloads.removeAll()
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
@@ -208,21 +208,17 @@ public actor SyncCoordinator {
         expiresAt: Date? = nil
     ) async throws -> SyncDeliveryReport {
         let itemID = UUID()
-        let ext = MediaFileStore.fileExtension(for: kind, mimeType: mimeType, fileName: fileName)
-        let savedLocalName = try mediaStore.save(data: data, id: itemID, fileExtension: ext)
-        let resolvedName = fileName ?? savedLocalName
         let hash = ClipItem.computeHash(kind: kind, text: nil, payloadData: data)
 
         // Store metadata-only item locally (raw binary lives in AppGroup/Media/ for speed & low RAM).
-        let storedItem = ClipItem(
+        var item = ClipItem(
             id: itemID,
             kind: kind,
             payloadData: nil,
             thumbnailData: thumbnailData,
-            mediaFileName: resolvedName,
+            mediaFileName: fileName,
             mediaMimeType: mimeType,
             mediaByteSize: data.count,
-            localMediaFileName: savedLocalName,
             contentHash: hash,
             originDeviceID: deviceID,
             originDeviceName: deviceName,
@@ -230,7 +226,26 @@ public actor SyncCoordinator {
             expiresAt: expiresAt
         )
 
-        let outcome = try await store.upsert(storedItem)
+        guard item.canUseContent() else {
+            return SyncDeliveryReport(item: item, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
+        let ext = MediaFileStore.fileExtension(for: kind, mimeType: mimeType, fileName: fileName)
+        let savedLocalName = try mediaStore.save(data: data, id: itemID, fileExtension: ext)
+        item.localMediaFileName = savedLocalName
+        item.mediaFileName = fileName ?? savedLocalName
+        let storedItem = item
+
+        let outcome: UpsertOutcome
+        do {
+            guard storedItem.canUseContent() else {
+                mediaStore.delete(fileName: savedLocalName)
+                return SyncDeliveryReport(item: storedItem, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
+            outcome = try await store.upsert(storedItem)
+        } catch {
+            mediaStore.delete(fileName: savedLocalName)
+            throw error
+        }
         if case .ignoredDuplicate(let existing) = outcome {
             mediaStore.delete(fileName: savedLocalName)
             return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
@@ -244,7 +259,7 @@ public actor SyncCoordinator {
         let senderID = deviceID
 
         async let lanSucceeded: Bool = {
-            guard let lan, await lan.isAvailable() else { return false }
+            guard let lan, await lan.isAvailable(), storedItem.canUseContent() else { return false }
             var lanItem = storedItem
             lanItem.payloadData = data
             lanItem.localMediaFileName = nil
@@ -261,7 +276,7 @@ public actor SyncCoordinator {
 
         async let relayResult: (Bool, String?) = {
             let wsAvailable = if let relay { await relay.isAvailable() } else { false }
-            guard wsAvailable || activeBlobClient != nil else { return (false, nil) }
+            guard wsAvailable || activeBlobClient != nil, storedItem.canUseContent() else { return (false, nil) }
             do {
                 var relayItem = storedItem
                 relayItem.localMediaFileName = nil
@@ -273,6 +288,7 @@ public actor SyncCoordinator {
                     let blobID = itemID.uuidString.lowercased()
                     let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
                     let encryptedBlob = try activeCrypto.sealBlob(data, authenticating: aad)
+                    guard storedItem.canUseContent() else { return (false, nil) }
                     try await activeBlobClient.uploadEncryptedBlob(
                         encryptedBlob,
                         roomID: creds.roomID,
@@ -286,6 +302,7 @@ public actor SyncCoordinator {
                 }
 
                 let relayEnvelope = try activeCrypto.seal(item: relayItem, senderDeviceID: senderID)
+                guard storedItem.canUseContent() else { return (false, nil) }
                 if let relay, wsAvailable {
                     do {
                         try await relay.send(relayEnvelope)
@@ -294,7 +311,7 @@ public actor SyncCoordinator {
                         // Fall through to HTTPS /publish below if WebSocket failed mid-flight.
                     }
                 }
-                if let activeBlobClient {
+                if let activeBlobClient, storedItem.canUseContent() {
                     try await activeBlobClient.publishEnvelope(relayEnvelope, roomAuthToken: creds.roomAuthToken)
                     return (true, nil)
                 }
@@ -312,7 +329,7 @@ public actor SyncCoordinator {
         var channelsUsed: Set<SyncChannelKind> = []
         if didLAN { channelsUsed.insert(.lan) }
         if didRelay { channelsUsed.insert(.relay) }
-        if !didRelay, let relayErrorReason {
+        if !didRelay, let relayErrorReason, storedItem.canUseContent() {
             await onDiagnosticEvent?(.mediaTransferFailed(itemID: itemID, reason: relayErrorReason))
         }
 
@@ -331,7 +348,7 @@ public actor SyncCoordinator {
     }
 
     public func captureLocalItem(_ item: ClipItem) async throws -> SyncDeliveryReport {
-        if let text = item.text, ClipItem.isExcludedSecretText(text) {
+        guard item.canUseContent() else {
             return SyncDeliveryReport(item: item, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
         let outcome = try await store.upsert(item)
@@ -350,7 +367,7 @@ public actor SyncCoordinator {
         let cloud = cloudKitTransport
 
         async let didLAN: Bool = {
-            guard let lan, await lan.isAvailable() else { return false }
+            guard let lan, await lan.isAvailable(), item.canUseContent() else { return false }
             do {
                 try await lan.send(envelope)
                 return true
@@ -360,7 +377,7 @@ public actor SyncCoordinator {
         }()
 
         async let didRelay: Bool = {
-            if let relay, await relay.isAvailable() {
+            if let relay, await relay.isAvailable(), item.canUseContent() {
                 do {
                     try await relay.send(envelope)
                     return true
@@ -368,7 +385,7 @@ public actor SyncCoordinator {
                     // Fall back to HTTPS POST /publish if WebSocket send fails or is half-open.
                 }
             }
-            if let activeBlobClient {
+            if let activeBlobClient, item.canUseContent() {
                 let roomAuth = try? activeCrypto.deriveRoomAuthToken()
                 do {
                     try await activeBlobClient.publishEnvelope(envelope, roomAuthToken: roomAuth)
@@ -381,7 +398,7 @@ public actor SyncCoordinator {
         }()
 
         async let didCloud: Bool = {
-            guard let cloud, await cloud.isAvailable() else { return false }
+            guard let cloud, await cloud.isAvailable(), item.canUseContent() else { return false }
             do {
                 try await cloud.send(envelope)
                 return true
@@ -407,122 +424,148 @@ public actor SyncCoordinator {
         )
     }
 
-    public func handleIncoming(envelope: SyncEnvelope, via channel: SyncChannelKind) async {
+    @discardableResult
+    public func handleIncoming(
+        envelope: SyncEnvelope,
+        via channel: SyncChannelKind,
+        downloadRemoteMedia: Bool = true
+    ) async -> ClipItem? {
         // Ignore self-originated echoes.
-        guard envelope.senderDeviceID != deviceID else { return }
+        guard !isStopped, envelope.senderDeviceID != deviceID else { return nil }
 
         // Silently ignore envelopes destined for another room (e.g., strangers on shared Wi-Fi).
-        if let expectedRoomID = try? crypto.deriveRoomID(),
-           envelope.roomID.lowercased() != expectedRoomID.lowercased() {
-            return
+        guard let expectedRoomID = try? crypto.deriveRoomID(),
+              envelope.roomID.lowercased() == expectedRoomID.lowercased() else {
+            return nil
         }
 
         guard var item = try? crypto.open(envelope: envelope) else {
             await onDiagnosticEvent?(.decryptionFailed(senderDeviceID: envelope.senderDeviceID, channel: channel))
-            return
+            return nil
         }
-        guard item.originDeviceID != deviceID else { return }
+        guard item.originDeviceID != deviceID, item.canUseContent() else { return nil }
 
         // Strip local-only filesystem references supplied by remote peers to prevent local path injection.
         item.localMediaFileName = nil
 
         // Persist inline binary payloads into MediaFileStore so clips-v1.json stays lightweight.
         var freshlySavedFileName: String?
-        if let rawData = item.payloadData, (item.kind == .image || item.kind == .video || item.kind == .file) {
-            let ext = MediaFileStore.fileExtension(for: item.kind, mimeType: item.mediaMimeType, fileName: item.mediaFileName)
-            if let savedName = try? mediaStore.save(data: rawData, id: item.id, fileExtension: ext) {
+        if item.hasBinaryMedia, let rawData = item.payloadData {
+            guard item.matchesMediaHash(rawData), item.canUseContent() else { return nil }
+            if let savedName = try? saveDetachedMedia(rawData, for: item) {
                 item.localMediaFileName = savedName
-                item.mediaByteSize = item.mediaByteSize ?? rawData.count
+                item.mediaByteSize = rawData.count
                 item.payloadData = nil
                 freshlySavedFileName = savedName
             }
         }
 
-        guard let outcome = try? await store.upsert(item) else {
+        guard item.canUseContent(), let outcome = try? await store.upsert(item) else {
             if let savedName = freshlySavedFileName {
                 mediaStore.delete(fileName: savedName)
             }
-            return
+            return nil
         }
 
-        if case .ignoredDuplicate(let existing) = outcome {
+        switch outcome {
+        case .ignoredDuplicate(let existing):
             // If Relay pointer arrived first (without local file) and LAN arrived second with the full payload,
             // attach the LAN-delivered file immediately instead of discarding it!
-            if existing.localMediaFileName == nil, let savedName = freshlySavedFileName {
-                cancelMediaDownload(for: existing.id)
-                let byteSize = item.mediaByteSize ?? existing.mediaByteSize ?? 0
-                if let updated = try? await store.updateLocalMedia(
-                    id: existing.id,
+            let sameContent = existing.kind == item.kind && existing.contentHash == item.contentHash
+            if let savedName = freshlySavedFileName {
+                if sameContent, existing.canUseContent(), item.canUseContent(),
+                   existing.localMediaFileName == nil,
+                   let byteSize = item.mediaByteSize,
+                   let updated = try? await store.attachLocalMedia(
+                    matching: existing,
                     localMediaFileName: savedName,
                     mediaByteSize: byteSize
-                ), updated.localMediaFileName == savedName {
-                    await onDiagnosticEvent?(.mediaReady(itemID: existing.id, localFileName: savedName))
-                } else {
-                    mediaStore.delete(fileName: savedName)
+                   ) {
+                    cancelMediaDownload(for: existing.id)
+                    guard updated.canUseContent(), !isStopped else { return nil }
+                    await onDiagnosticEvent?(.mediaReady(itemID: updated.id, localFileName: savedName))
+                    return updated.canUseContent() ? updated : nil
                 }
-            } else if let savedName = freshlySavedFileName, existing.localMediaFileName != savedName {
-                // Only delete if it is a genuinely different file from what the existing record points to.
                 mediaStore.delete(fileName: savedName)
             }
-            return
-        }
-
-        if case .inserted(let saved) = outcome {
+            return sameContent && item.canUseContent() && existing.canUseContent() && !isStopped ? existing : nil
+        case .inserted(let saved):
+            guard saved.canUseContent(), !isStopped else { return nil }
             await onRemoteItemReceived?(saved, channel)
             // If full media lives in remote encrypted blob storage, eagerly download & decrypt in background.
-            if saved.localMediaFileName == nil, let blobID = saved.remoteBlobID {
+            if downloadRemoteMedia, saved.canUseContent(), !isStopped, saved.hasBinaryMedia,
+               saved.localMediaFileName == nil, let blobID = saved.remoteBlobID {
                 startCoalescedBlobDownload(for: saved, blobID: blobID)
             }
+            return saved.canUseContent() && !isStopped ? saved : nil
+        case .updated(let saved):
+            return saved.canUseContent() && !isStopped ? saved : nil
         }
     }
 
     public func ensureLocalMediaURL(for item: ClipItem) async -> URL? {
+        guard item.canUseContent(), item.hasBinaryMedia else { return nil }
         if let localName = item.localMediaFileName, mediaStore.exists(fileName: localName) {
             return mediaStore.fileURL(for: localName)
         }
-        if let rawData = item.payloadData {
-            let ext = MediaFileStore.fileExtension(for: item.kind, mimeType: item.mediaMimeType, fileName: item.mediaFileName)
-            if let savedName = try? mediaStore.save(data: rawData, id: item.id, fileExtension: ext) {
+        if let rawData = item.payloadData, item.matchesMediaHash(rawData), item.canUseContent() {
+            if let savedName = try? saveDetachedMedia(rawData, for: item) {
                 return mediaStore.fileURL(for: savedName)
             }
         }
         if let blobID = item.remoteBlobID {
             let task = startCoalescedBlobDownload(for: item, blobID: blobID)
-            return await task.value
+            let url = await task.value
+            return item.canUseContent() ? url : nil
         }
         return nil
     }
 
     public func cancelMediaDownload(for itemID: UUID) {
-        inFlightBlobDownloads[itemID]?.cancel()
-        inFlightBlobDownloads.removeValue(forKey: itemID)
+        inFlightBlobDownloads.removeValue(forKey: itemID)?.task.cancel()
     }
 
     @discardableResult
     private func startCoalescedBlobDownload(for item: ClipItem, blobID: String) -> Task<URL?, Never> {
-        if let existing = inFlightBlobDownloads[item.id] {
-            return existing
+        if let existing = inFlightBlobDownloads[item.id],
+           existing.contentHash == item.contentHash, existing.blobID == blobID {
+            return existing.task
         }
+        cancelMediaDownload(for: item.id)
+        let token = UUID()
         let task = Task<URL?, Never> { [weak self] in
             guard let self else { return nil }
             let url = await self.downloadAndAttachBlob(for: item, blobID: blobID)
-            await self.clearInFlightDownload(for: item.id)
+            await self.clearInFlightDownload(for: item.id, token: token)
             return url
         }
-        inFlightBlobDownloads[item.id] = task
+        inFlightBlobDownloads[item.id] = (token, item.contentHash, blobID, task)
         return task
     }
 
-    private func clearInFlightDownload(for itemID: UUID) {
-        inFlightBlobDownloads.removeValue(forKey: itemID)
+    private func clearInFlightDownload(for itemID: UUID, token: UUID) {
+        if inFlightBlobDownloads[itemID]?.token == token {
+            inFlightBlobDownloads.removeValue(forKey: itemID)
+        }
+    }
+
+    private func saveDetachedMedia(_ data: Data, for item: ClipItem) throws -> String {
+        let ext = MediaFileStore.fileExtension(for: item.kind, mimeType: item.mediaMimeType, fileName: item.mediaFileName)
+        return try mediaStore.save(data: data, id: UUID(), fileExtension: ext)
     }
 
     @discardableResult
     private func downloadAndAttachBlob(for item: ClipItem, blobID: String) async -> URL? {
-        guard !isStopped, !Task.isCancelled else { return nil }
+        guard !isStopped, !Task.isCancelled, item.canUseContent(), item.hasBinaryMedia else { return nil }
         guard let blobClient,
+              let current = try? await store.list(limit: nil, query: nil, pinnedOnly: false).first(where: { $0.id == item.id }),
+              current.canUseContent(), current.kind == item.kind, current.contentHash == item.contentHash,
+              current.remoteBlobID == blobID, !isStopped, !Task.isCancelled, item.canUseContent(),
               let creds = try? crypto.sessionCredentials() else {
             return nil
+        }
+        if let localName = current.localMediaFileName {
+            return mediaStore.exists(fileName: localName) ? mediaStore.fileURL(for: localName) : nil
         }
         do {
             let encrypted = try await blobClient.downloadEncryptedBlob(
@@ -530,36 +573,35 @@ public actor SyncCoordinator {
                 blobID: blobID,
                 roomAuthToken: creds.roomAuthToken
             )
-            guard !isStopped, !Task.isCancelled else { return nil }
+            guard !isStopped, !Task.isCancelled, item.canUseContent() else { return nil }
 
             let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
             let plaintext = try crypto.openBlob(encrypted, authenticating: aad)
 
             // Verify blob integrity against the authenticated ClipItem's contentHash.
-            let actualHash = ClipItem.computeHash(kind: item.kind, text: nil, payloadData: plaintext)
-            guard actualHash == item.contentHash else {
+            guard item.matchesMediaHash(plaintext) else {
                 await onDiagnosticEvent?(.mediaTransferFailed(itemID: item.id, reason: "媒体哈希校验失败，已拒绝写入"))
                 return nil
             }
 
-            let ext = MediaFileStore.fileExtension(for: item.kind, mimeType: item.mediaMimeType, fileName: item.mediaFileName)
-            let savedName = try mediaStore.save(data: plaintext, id: item.id, fileExtension: ext)
+            guard item.canUseContent(), current.canUseContent() else { return nil }
+            let savedName = try saveDetachedMedia(plaintext, for: item)
 
             // Update existing record only — never resurrect an item deleted while downloading.
-            guard let updated = try? await store.updateLocalMedia(
-                id: item.id,
+            guard let updated = try? await store.attachLocalMedia(
+                matching: item,
                 localMediaFileName: savedName,
                 mediaByteSize: plaintext.count
-            ), updated.localMediaFileName == savedName else {
+            ) else {
                 mediaStore.delete(fileName: savedName)
                 return nil
             }
 
-            guard !isStopped, !Task.isCancelled else { return nil }
+            guard !isStopped, !Task.isCancelled, item.canUseContent(), updated.canUseContent() else { return nil }
             await onDiagnosticEvent?(.mediaReady(itemID: item.id, localFileName: savedName))
-            return mediaStore.fileURL(for: savedName)
+            return updated.canUseContent() ? mediaStore.fileURL(for: savedName) : nil
         } catch {
-            if !Task.isCancelled && !isStopped {
+            if !Task.isCancelled && !isStopped && item.canUseContent() {
                 await onDiagnosticEvent?(.mediaTransferFailed(itemID: item.id, reason: error.localizedDescription))
             }
             return nil

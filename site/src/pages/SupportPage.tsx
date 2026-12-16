@@ -86,7 +86,7 @@ export function SupportPage() {
         },
         {
           q: "支持同步图片和视频吗？文件大小有限制吗？",
-          a: "支持！剪存支持文本、链接、颜色、原图（上限 25 MB）与视频文件（MP4 / MOV / M4V，上限 50 MB）。所有媒体均先在端侧 AES-256-GCM 加密，中继大文件密文块在 1 小时后自动过期销毁。",
+          a: "支持！剪存支持文本、链接、颜色、图片与视频文件（MP4 / MOV / M4V）。所有媒体均先在端侧用 AES-256-GCM 加密。中继媒体密文单文件上限为 SQLite 16 MiB 或 R2 50 MiB，1 小时后过期。",
         },
         {
           q: "如何自托管自己的 Cloudflare Workers 加密中继？",
@@ -112,7 +112,7 @@ export function SupportPage() {
         },
         {
           q: "Are images and videos supported, and what are the size limits?",
-          a: "Yes! ClipNest syncs text, URLs, colors, images up to 25 MB, and video files (MP4 / MOV / M4V) up to 50 MB. All media is encrypted on-device with AES-256-GCM; encrypted relay blobs automatically expire after 1 hour.",
+          a: "Yes! ClipNest syncs text, URLs, colors, images, and video files (MP4 / MOV / M4V). All media is encrypted on-device with AES-256-GCM. Encrypted media blobs on the relay are limited to 16 MiB each with SQLite or 50 MiB with R2 and expire after 1 hour.",
         },
         {
           q: "How do I self-host the Cloudflare Workers relay?",

@@ -10,6 +10,7 @@ public enum UpsertOutcome: Equatable, Sendable {
 public protocol ClipStore: Sendable {
     func upsert(_ item: ClipItem) async throws -> UpsertOutcome
     func updateLocalMedia(id: UUID, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem?
+    func attachLocalMedia(matching expected: ClipItem, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem?
     func list(limit: Int?, query: String?, pinnedOnly: Bool) async throws -> [ClipItem]
     func togglePin(id: UUID) async throws -> ClipItem?
     func delete(id: UUID) async throws
@@ -17,121 +18,38 @@ public protocol ClipStore: Sendable {
 }
 
 public actor InMemoryClipStore: ClipStore {
-    private var itemsByID: [UUID: ClipItem] = [:]
+    private var history: ClipHistory
 
     public init(initialItems: [ClipItem] = []) {
-        for item in initialItems {
-            itemsByID[item.id] = item
-        }
-    }
-
-    /// Replaces the entire in-memory snapshot directly by ID (used when loading authoritative disk snapshots).
-    func replaceAll(with items: [ClipItem]) {
-        var next: [UUID: ClipItem] = [:]
-        next.reserveCapacity(items.count)
-        for item in items {
-            if let existing = next[item.id] {
-                if item.updatedAt > existing.updatedAt {
-                    next[item.id] = item
-                }
-            } else {
-                next[item.id] = item
-            }
-        }
-        itemsByID = next
+        history = ClipHistory(items: initialItems, keepNewestVersion: false)
     }
 
     public func upsert(_ item: ClipItem) async throws -> UpsertOutcome {
-        if let existing = itemsByID[item.id] {
-            if item.updatedAt > existing.updatedAt {
-                itemsByID[item.id] = item
-                return .updated(item)
-            }
-            return .ignoredDuplicate(existing)
-        }
-
-        // Collapse unchanged top-of-history duplicate content (e.g., cold relaunch re-reading
-        // the same pasteboard image/text, or cross-device echo right after write-back).
-        if let latest = itemsByID.values.max(by: { $0.createdAt < $1.createdAt }),
-           latest.contentHash == item.contentHash {
-            return .ignoredDuplicate(latest)
-        }
-
-        // Collapse immediate consecutive duplicate from the same device within 5 seconds.
-        if let recentSame = itemsByID.values.first(where: {
-            $0.originDeviceID == item.originDeviceID &&
-            $0.contentHash == item.contentHash &&
-            abs($0.createdAt.timeIntervalSince(item.createdAt)) < 5.0
-        }) {
-            return .ignoredDuplicate(recentSame)
-        }
-
-        itemsByID[item.id] = item
-        return .inserted(item)
+        history.upsert(item, now: Date())
     }
 
     public func updateLocalMedia(id: UUID, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem? {
-        guard var existing = itemsByID[id] else {
-            return nil
-        }
-        existing.localMediaFileName = localMediaFileName
-        existing.mediaByteSize = mediaByteSize
-        existing.updatedAt = Date()
-        itemsByID[id] = existing
-        return existing
+        history.updateLocalMedia(id: id, localMediaFileName: localMediaFileName, mediaByteSize: mediaByteSize, now: Date())
+    }
+
+    public func attachLocalMedia(matching expected: ClipItem, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem? {
+        history.attachLocalMedia(matching: expected, localMediaFileName: localMediaFileName, mediaByteSize: mediaByteSize, now: Date())
     }
 
     public func list(limit: Int? = nil, query: String? = nil, pinnedOnly: Bool = false) async throws -> [ClipItem] {
-        var result = Array(itemsByID.values)
-        if pinnedOnly {
-            result = result.filter(\.isPinned)
-        }
-        if let query, !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            let needle = query.lowercased()
-            result = result.filter { item in
-                (item.text?.lowercased().contains(needle) ?? false) ||
-                item.tags.contains(where: { $0.lowercased().contains(needle) }) ||
-                item.originDeviceName.lowercased().contains(needle)
-            }
-        }
-        result.sort { lhs, rhs in
-            if lhs.isPinned != rhs.isPinned {
-                return lhs.isPinned && !rhs.isPinned
-            }
-            return lhs.createdAt > rhs.createdAt
-        }
-        if let limit, limit > 0, result.count > limit {
-            return Array(result.prefix(limit))
-        }
-        return result
+        history.list(limit: limit, query: query, pinnedOnly: pinnedOnly)
     }
 
     public func togglePin(id: UUID) async throws -> ClipItem? {
-        guard var item = itemsByID[id] else { return nil }
-        item.isPinned.toggle()
-        item.updatedAt = Date()
-        itemsByID[id] = item
-        return item
+        history.togglePin(id: id, now: Date())
     }
 
     public func delete(id: UUID) async throws {
-        itemsByID.removeValue(forKey: id)
+        history.delete(id: id)
     }
 
     public func pruneExpired(now: Date = Date(), maxUnpinnedItems: Int = 200) async throws {
-        for (id, item) in itemsByID {
-            if let expiresAt = item.expiresAt, expiresAt <= now {
-                itemsByID.removeValue(forKey: id)
-            }
-        }
-        let unpinned = itemsByID.values
-            .filter { !$0.isPinned }
-            .sorted { $0.createdAt > $1.createdAt }
-        if unpinned.count > maxUnpinnedItems {
-            for overflow in unpinned.dropFirst(maxUnpinnedItems) {
-                itemsByID.removeValue(forKey: overflow.id)
-            }
-        }
+        history.pruneExpired(now: now, maxUnpinnedItems: maxUnpinnedItems)
     }
 }
 
@@ -140,116 +58,390 @@ public actor InMemoryClipStore: ClipStore {
 /// processes (Host App, Widgets, Share Extension, Custom Keyboard) never lose writes or resurrect deletions.
 public actor FileClipStore: ClipStore {
     private let fileURL: URL
+    private let filePath: String
     private let lockURL: URL
-    private let memory = InMemoryClipStore()
     private let maxUnpinnedItems: Int
+    private var cachedVersion: FileVersion?
+    private var history = ClipHistory()
 
     public init(fileURL: URL = AppGroupConfig.sharedStoreURL(), maxUnpinnedItems: Int = 200) {
         self.fileURL = fileURL
+        self.filePath = fileURL.path
         self.lockURL = fileURL.appendingPathExtension("lock")
         self.maxUnpinnedItems = maxUnpinnedItems
     }
 
     public func upsert(_ item: ClipItem) async throws -> UpsertOutcome {
-        try await withFileLock(exclusive: true) {
-            try await reloadSnapshotLocked()
-            let outcome = try await memory.upsert(item)
+        try withWriteTransaction { pending in
+            let now = Date()
+            let outcome = pending.upsert(item, now: now)
             if case .ignoredDuplicate = outcome {
-                return outcome
+                return (outcome, false)
             }
-            try await memory.pruneExpired(now: Date(), maxUnpinnedItems: maxUnpinnedItems)
-            try await persistLocked()
-            return outcome
+            pending.pruneExpired(now: now, maxUnpinnedItems: maxUnpinnedItems)
+            return (outcome, true)
         }
     }
 
     public func updateLocalMedia(id: UUID, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem? {
-        try await withFileLock(exclusive: true) {
-            try await reloadSnapshotLocked()
-            guard let updated = try await memory.updateLocalMedia(
+        try withWriteTransaction { pending in
+            let updated = pending.updateLocalMedia(
                 id: id,
                 localMediaFileName: localMediaFileName,
-                mediaByteSize: mediaByteSize
-            ) else {
-                return nil
-            }
-            try await persistLocked()
-            return updated
+                mediaByteSize: mediaByteSize,
+                now: Date()
+            )
+            return (updated, updated != nil)
+        }
+    }
+
+    public func attachLocalMedia(matching expected: ClipItem, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem? {
+        try withWriteTransaction { pending in
+            let updated = pending.attachLocalMedia(
+                matching: expected,
+                localMediaFileName: localMediaFileName,
+                mediaByteSize: mediaByteSize,
+                now: Date()
+            )
+            return (updated, updated != nil)
         }
     }
 
     public func list(limit: Int? = nil, query: String? = nil, pinnedOnly: Bool = false) async throws -> [ClipItem] {
-        try await withFileLock(exclusive: false) {
-            try await reloadSnapshotLocked()
-            return try await memory.list(limit: limit, query: query, pinnedOnly: pinnedOnly)
+        if try fileVersion() != cachedVersion {
+            try withFileLock(operation: LOCK_SH) {
+                try reloadIfNeededLocked()
+            }
         }
+        return history.list(limit: limit, query: query, pinnedOnly: pinnedOnly)
     }
 
     public func togglePin(id: UUID) async throws -> ClipItem? {
-        try await withFileLock(exclusive: true) {
-            try await reloadSnapshotLocked()
-            let updated = try await memory.togglePin(id: id)
-            if updated != nil {
-                try await persistLocked()
-            }
-            return updated
+        try withWriteTransaction { pending in
+            let updated = pending.togglePin(id: id, now: Date())
+            return (updated, updated != nil)
         }
     }
 
     public func delete(id: UUID) async throws {
-        try await withFileLock(exclusive: true) {
-            try await reloadSnapshotLocked()
-            try await memory.delete(id: id)
-            try await persistLocked()
+        try withWriteTransaction { pending in
+            pending.delete(id: id)
+            return ((), true)
         }
     }
 
     public func pruneExpired(now: Date = Date(), maxUnpinnedItems: Int = 200) async throws {
-        try await withFileLock(exclusive: true) {
-            try await reloadSnapshotLocked()
-            try await memory.pruneExpired(now: now, maxUnpinnedItems: maxUnpinnedItems)
-            try await persistLocked()
+        try withWriteTransaction { pending in
+            pending.pruneExpired(now: now, maxUnpinnedItems: maxUnpinnedItems)
+            return ((), true)
         }
     }
 
-    private func reloadSnapshotLocked() async throws {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            await memory.replaceAll(with: [])
-            return
+    private func reloadIfNeededLocked() throws {
+        let version = try fileVersion()
+        guard cachedVersion != version else { return }
+        cachedVersion = nil
+
+        var items: [ClipItem] = []
+        if version != .missing {
+            let data = try Data(contentsOf: fileURL)
+            if !data.isEmpty {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                items = try decoder.decode([ClipItem].self, from: data)
+            }
         }
-        let data = try Data(contentsOf: fileURL)
-        guard !data.isEmpty else {
-            await memory.replaceAll(with: [])
-            return
+        history = ClipHistory(items: items)
+        if try fileVersion() == version {
+            cachedVersion = version
         }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let decoded = try decoder.decode([ClipItem].self, from: data)
-        await memory.replaceAll(with: decoded)
     }
 
-    private func persistLocked() async throws {
-        let items = try await memory.list(limit: nil, query: nil, pinnedOnly: false)
-        let dir = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(items)
-        try data.write(to: fileURL, options: .atomic)
+    private func withWriteTransaction<Result>(
+        _ mutate: (inout ClipHistory) -> (result: Result, changed: Bool)
+    ) throws -> Result {
+        try withFileLock(operation: LOCK_EX) {
+            try reloadIfNeededLocked()
+            var pending = history
+            let (result, changed) = mutate(&pending)
+            if changed {
+                let encoder = JSONEncoder()
+                encoder.dateEncodingStrategy = .iso8601
+                let data = try encoder.encode(pending.items)
+                try data.write(to: fileURL, options: .atomic)
+                pending.normalizePersistedDates()
+                let version = try? fileVersion()
+                cachedVersion = version == .missing ? nil : version
+                history = pending
+            }
+            return result
+        }
     }
 
-    private func withFileLock<T: Sendable>(exclusive: Bool, body: () async throws -> T) async throws -> T {
+    private func withFileLock<Result>(operation: Int32, _ body: () throws -> Result) throws -> Result {
         let dir = lockURL.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fd = open(lockURL.path, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR)
-        guard fd >= 0 else {
-            return try await body()
+        var descriptor: Int32
+        repeat {
+            descriptor = open(lockURL.path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR)
+        } while descriptor < 0 && errno == EINTR
+        guard descriptor >= 0 else { throw Self.posixError(errno) }
+        defer { close(descriptor) }
+
+        while flock(descriptor, operation) != 0 {
+            let code = errno
+            guard code == EINTR else { throw Self.posixError(code) }
         }
-        defer {
-            flock(fd, LOCK_UN)
-            close(fd)
+        return try body()
+    }
+
+    private func fileVersion() throws -> FileVersion {
+        var info = stat()
+        while stat(filePath, &info) != 0 {
+            let code = errno
+            if code == ENOENT { return .missing }
+            guard code == EINTR else { throw Self.posixError(code) }
         }
-        flock(fd, exclusive ? LOCK_EX : LOCK_SH)
-        return try await body()
+        guard (info.st_mode & S_IFMT) == S_IFREG else { throw Self.posixError(EINVAL) }
+        return .file(
+            device: info.st_dev,
+            inode: info.st_ino,
+            size: info.st_size,
+            modifiedSeconds: info.st_mtimespec.tv_sec,
+            modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+            changedSeconds: info.st_ctimespec.tv_sec,
+            changedNanoseconds: info.st_ctimespec.tv_nsec,
+            birthSeconds: info.st_birthtimespec.tv_sec,
+            birthNanoseconds: info.st_birthtimespec.tv_nsec
+        )
+    }
+
+    private static func posixError(_ code: Int32) -> POSIXError {
+        POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
+    }
+
+    private enum FileVersion: Equatable {
+        case missing
+        case file(
+            device: dev_t,
+            inode: ino_t,
+            size: off_t,
+            modifiedSeconds: Int,
+            modifiedNanoseconds: Int,
+            changedSeconds: Int,
+            changedNanoseconds: Int,
+            birthSeconds: Int,
+            birthNanoseconds: Int
+        )
+    }
+}
+
+private struct ClipHistory {
+    private(set) var items: [ClipItem] {
+        didSet { refreshListMetadata() }
+    }
+    private var pinnedCount = 0
+    private var firstExpiration: Date?
+    private var searchFields: [SearchFields]?
+    private var recentPrefix: [ClipItem]?
+
+    init(items: [ClipItem] = [], keepNewestVersion: Bool = true) {
+        var uniqueItems: [ClipItem] = []
+        var indexesByID: [UUID: Int] = [:]
+        for item in items {
+            if let index = indexesByID[item.id] {
+                if !keepNewestVersion || item.updatedAt > uniqueItems[index].updatedAt {
+                    uniqueItems[index] = item
+                }
+            } else {
+                indexesByID[item.id] = uniqueItems.count
+                uniqueItems.append(item)
+            }
+        }
+        uniqueItems.removeAll(where: Self.isExcluded)
+        self.items = uniqueItems.sorted(by: Self.isOrderedBefore)
+        refreshListMetadata()
+    }
+
+    mutating func upsert(_ item: ClipItem, now: Date) -> UpsertOutcome {
+        guard item.canUseContent(at: now) else {
+            return .ignoredDuplicate(item)
+        }
+
+        let existingIndex = items.firstIndex { $0.id == item.id }
+        if let existingIndex, !Self.isExpired(items[existingIndex], at: now) {
+            let existing = items[existingIndex]
+            guard item.updatedAt > existing.updatedAt else { return .ignoredDuplicate(existing) }
+            insert(item, replacing: existingIndex)
+            return .updated(item)
+        }
+
+        let newestPinned = items.prefix(pinnedCount).first { !Self.isExpired($0, at: now) }
+        let newestUnpinned = items.dropFirst(pinnedCount).first { !Self.isExpired($0, at: now) }
+        let latest = [newestPinned, newestUnpinned].compactMap { $0 }.max { $0.createdAt < $1.createdAt }
+        if let latest, latest.contentHash == item.contentHash {
+            return .ignoredDuplicate(latest)
+        }
+
+        if let recentSame = items.first(where: {
+            $0.originDeviceID == item.originDeviceID &&
+            $0.contentHash == item.contentHash &&
+            abs($0.createdAt.timeIntervalSince(item.createdAt)) < 5.0 &&
+            !Self.isExpired($0, at: now)
+        }) {
+            return .ignoredDuplicate(recentSame)
+        }
+
+        insert(item, replacing: existingIndex)
+        return .inserted(item)
+    }
+
+    mutating func updateLocalMedia(id: UUID, localMediaFileName: String, mediaByteSize: Int, now: Date) -> ClipItem? {
+        guard let index = visibleIndex(for: id, now: now) else { return nil }
+        return updateLocalMedia(at: index, localMediaFileName: localMediaFileName, mediaByteSize: mediaByteSize, now: now)
+    }
+
+    mutating func attachLocalMedia(
+        matching expected: ClipItem,
+        localMediaFileName: String,
+        mediaByteSize: Int,
+        now: Date
+    ) -> ClipItem? {
+        guard let index = items.firstIndex(where: { $0.id == expected.id }) else { return nil }
+        let current = items[index]
+        guard current.kind == expected.kind, current.contentHash == expected.contentHash,
+              current.localMediaFileName == nil, current.canUseContent(at: now) else { return nil }
+        return updateLocalMedia(at: index, localMediaFileName: localMediaFileName, mediaByteSize: mediaByteSize, now: now)
+    }
+
+    private mutating func updateLocalMedia(at index: Int, localMediaFileName: String, mediaByteSize: Int, now: Date) -> ClipItem {
+        var item = items[index]
+        item.localMediaFileName = localMediaFileName
+        item.mediaByteSize = mediaByteSize
+        item.updatedAt = now
+        items[index] = item
+        return item
+    }
+
+    mutating func list(limit: Int?, query: String?, pinnedOnly: Bool) -> [ClipItem] {
+        let end = pinnedOnly ? pinnedCount : items.endIndex
+        let maxResults = limit.flatMap { $0 > 0 ? min($0, end) : nil } ?? end
+        let now = Date()
+        let needsExpirationCheck = firstExpiration.map { $0 <= now } ?? false
+        let needle = query.flatMap { query in
+            query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : query.lowercased()
+        }
+
+        if needle == nil && !needsExpirationCheck {
+            if maxResults == items.count { return items }
+            if let recentPrefix, recentPrefix.count == maxResults { return recentPrefix }
+            let prefix = Array(items.prefix(maxResults))
+            recentPrefix = prefix
+            return prefix
+        }
+        guard maxResults > 0 else { return [] }
+
+        if needle != nil && searchFields == nil {
+            searchFields = items.map(SearchFields.init)
+        }
+        var result: [ClipItem] = []
+        for index in 0..<end {
+            let item = items[index]
+            if Self.isExpired(item, at: now) { continue }
+            if let needle, searchFields?[index].contains(needle) != true { continue }
+            result.append(item)
+            if result.count == maxResults { break }
+        }
+        return result
+    }
+
+    mutating func togglePin(id: UUID, now: Date) -> ClipItem? {
+        guard let index = visibleIndex(for: id, now: now) else { return nil }
+        var item = items[index]
+        item.isPinned.toggle()
+        item.updatedAt = now
+        insert(item, replacing: index)
+        return item
+    }
+
+    mutating func delete(id: UUID) {
+        if let index = items.firstIndex(where: { $0.id == id }) {
+            items.remove(at: index)
+        }
+    }
+
+    mutating func pruneExpired(now: Date, maxUnpinnedItems: Int) {
+        let maxUnpinnedItems = max(0, maxUnpinnedItems)
+        let containsExpired = firstExpiration.map { $0 <= now } ?? false
+        guard containsExpired || items.count - pinnedCount > maxUnpinnedItems else { return }
+        var unpinnedCount = 0
+        items.removeAll { item in
+            if Self.isExpired(item, at: now) { return true }
+            if item.isPinned { return false }
+            unpinnedCount += 1
+            return unpinnedCount > maxUnpinnedItems
+        }
+    }
+
+    mutating func normalizePersistedDates() {
+        items = items.map { item in
+            var normalized = item
+            normalized.createdAt = Self.wholeSecond(item.createdAt)
+            normalized.updatedAt = Self.wholeSecond(item.updatedAt)
+            normalized.expiresAt = item.expiresAt.map(Self.wholeSecond)
+            return normalized
+        }
+    }
+
+    private mutating func insert(_ item: ClipItem, replacing index: Int?) {
+        var next = items
+        if let index { next.remove(at: index) }
+        let insertionIndex = next.firstIndex { Self.isOrderedBefore(item, $0) } ?? next.endIndex
+        next.insert(item, at: insertionIndex)
+        items = next
+    }
+
+    private func visibleIndex(for id: UUID, now: Date) -> Int? {
+        items.firstIndex { $0.id == id && !Self.isExpired($0, at: now) }
+    }
+
+    private mutating func refreshListMetadata() {
+        pinnedCount = items.firstIndex { !$0.isPinned } ?? items.endIndex
+        firstExpiration = items.lazy.compactMap(\.expiresAt).min()
+        searchFields = nil
+        recentPrefix = nil
+    }
+
+    private static func isOrderedBefore(_ lhs: ClipItem, _ rhs: ClipItem) -> Bool {
+        if lhs.isPinned != rhs.isPinned { return lhs.isPinned }
+        return lhs.createdAt > rhs.createdAt
+    }
+
+    private static func isExpired(_ item: ClipItem, at date: Date) -> Bool {
+        item.expiresAt.map { $0 <= date } ?? false
+    }
+
+    private static func isExcluded(_ item: ClipItem) -> Bool {
+        item.text.map(ClipItem.isExcludedSecretText) ?? false
+    }
+
+    private static func wholeSecond(_ date: Date) -> Date {
+        Date(timeIntervalSince1970: date.timeIntervalSince1970.rounded(.down))
+    }
+
+    private struct SearchFields {
+        let text: String?
+        let tags: [String]
+        let deviceName: String
+
+        init(_ item: ClipItem) {
+            text = item.text?.lowercased()
+            tags = item.tags.map { $0.lowercased() }
+            deviceName = item.originDeviceName.lowercased()
+        }
+
+        func contains(_ needle: String) -> Bool {
+            text?.contains(needle) == true || tags.contains { $0.contains(needle) } || deviceName.contains(needle)
+        }
     }
 }

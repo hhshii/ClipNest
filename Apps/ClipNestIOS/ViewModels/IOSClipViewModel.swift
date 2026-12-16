@@ -48,6 +48,22 @@ final class IOSClipViewModel {
         items.filter { selectedCategory.matches($0) }
     }
 
+    var nextExpiration: Date? {
+        let itemExpiration = items.lazy.compactMap(\.expiresAt).min()
+        guard let previewExpiration = previewTarget?.item.expiresAt else { return itemExpiration }
+        return itemExpiration.map { min($0, previewExpiration) } ?? previewExpiration
+    }
+
+    func discardExpiredContent() {
+        let now = Date()
+        if let expiration = nextExpiration, expiration <= now {
+            items.removeAll { !$0.canUseContent(at: now) }
+        }
+        if let previewTarget, !previewTarget.item.canUseContent(at: now) {
+            self.previewTarget = nil
+        }
+    }
+
     var isAnyRealtimeChannelConnected: Bool {
         runtimeStatus.lanConnected || runtimeStatus.relayConnected
     }
@@ -107,6 +123,7 @@ final class IOSClipViewModel {
             return
         }
         guard newPhase == .active, hasStartedOnce else { return }
+        discardExpiredContent()
         let returningFromBackground = didEnterBackground
         didEnterBackground = false
 
@@ -258,9 +275,10 @@ final class IOSClipViewModel {
     }
 
     func openMediaPreview(_ item: ClipItem) {
+        guard item.canUseContent() else { return }
         Task {
             showToast("正在准备\(item.kind == .video ? "视频" : "图片")…", systemImage: "arrow.down", tone: .info)
-            guard let url = await coordinator.ensureLocalMediaURL(for: item) else {
+            guard let url = await coordinator.ensureLocalMediaURL(for: item), item.canUseContent() else {
                 warningFeedbackCount += 1
                 showToast("媒体暂不可用或已过期", systemImage: "exclamationmark.triangle", tone: .warning)
                 return
@@ -295,7 +313,7 @@ final class IOSClipViewModel {
             markPasteboardHandled(currentCount)
             if let text = pasteboard.string {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, !trimmed.hasPrefix("clipnest-key:") else { return }
+                guard !trimmed.isEmpty, !ClipItem.isExcludedSecretText(text) else { return }
                 let report = try? await coordinator.captureLocalText(text)
                 if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
                     let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
@@ -328,7 +346,7 @@ final class IOSClipViewModel {
 
         let invalidRelay = sanitized.relayEnabled && sanitized.normalizedRelayURL == nil
         let message = invalidRelay
-            ? "Relay 地址无效，请输入 wss:// 开头地址"
+            ? "Relay 地址须使用 wss:// 或 https://"
             : "同步已更新：\(sanitized.activeChannelsSummary)"
         restartCoordinator(
             with: sanitized,
@@ -344,10 +362,13 @@ final class IOSClipViewModel {
             showToast("导出同步密钥失败", systemImage: "exclamationmark.triangle", tone: .warning)
             return
         }
-        UIPasteboard.general.string = "clipnest-key:\(keyBase64)"
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: ClipItem.syncKeyPrefix + keyBase64]],
+            options: [.expirationDate: Date().addingTimeInterval(ClipItem.syncKeyPasteboardLifetime)]
+        )
         markPasteboardHandled()
         successFeedbackCount += 1
-        showToast("已复制同步密钥，请到其他设备导入", systemImage: "key", tone: .success)
+        showToast("已复制同步密钥，请在 2 分钟内到其他设备导入", systemImage: "key", tone: .success)
     }
 
     func copyRoomFingerprint() {
@@ -359,8 +380,8 @@ final class IOSClipViewModel {
 
     func importSyncKey(from text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        let payload = trimmed.hasPrefix("clipnest-key:")
-            ? String(trimmed.dropFirst("clipnest-key:".count))
+        let payload = ClipItem.isExcludedSecretText(trimmed)
+            ? String(trimmed.dropFirst(ClipItem.syncKeyPrefix.count))
             : trimmed
         do {
             try crypto.importMasterKeyBase64(payload)
@@ -422,13 +443,22 @@ final class IOSClipViewModel {
         UIApplication.shared.open(url)
     }
 
-    func reload() async {
-        items = (try? await coordinator.recentItems(
+    func reload(forSearch query: String? = nil) async {
+        let requestedQuery = query ?? searchText
+        guard !Task.isCancelled, requestedQuery == searchText else { return }
+        let refreshedItems = (try? await coordinator.recentItems(
             limit: 120,
-            query: searchText.isEmpty ? nil : searchText,
+            query: requestedQuery.isEmpty ? nil : requestedQuery,
             pinnedOnly: false
         )) ?? []
-        WidgetCenter.shared.reloadAllTimelines()
+        guard !Task.isCancelled else { return }
+        if requestedQuery == searchText {
+            let now = Date()
+            items = refreshedItems.filter { $0.canUseContent(at: now) }
+        }
+        if query == nil {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
     }
 
     func refresh() async {
@@ -493,11 +523,13 @@ final class IOSClipViewModel {
     }
 
     func copy(_ item: ClipItem, cleanURL: Bool = false, localOnly: Bool = false, silent: Bool = false) {
+        guard item.canUseContent() else { return }
         if item.kind == .image {
             Task {
                 if let url = await coordinator.ensureLocalMediaURL(for: item),
                    let data = try? Data(contentsOf: url),
-                   let image = UIImage(data: data) {
+                   let image = UIImage(data: data),
+                   item.canUseContent() {
                     UIPasteboard.general.image = image
                     markPasteboardHandled()
                     if !silent {
@@ -514,6 +546,7 @@ final class IOSClipViewModel {
         if cleanURL && item.kind == .url {
             text = ContentClassifier.cleanTrackingParameters(from: text)
         }
+        guard item.canUseContent(), !ClipItem.isExcludedSecretText(text) else { return }
         var options: [UIPasteboard.OptionsKey: Any] = [:]
         if localOnly {
             options[.localOnly] = true
@@ -531,6 +564,7 @@ final class IOSClipViewModel {
     }
 
     func togglePin(_ item: ClipItem) {
+        guard item.canUseContent() else { return }
         selectionFeedbackCount += 1
         Task {
             _ = try? await store.togglePin(id: item.id)
@@ -539,9 +573,11 @@ final class IOSClipViewModel {
     }
 
     func delete(_ item: ClipItem) {
+        guard item.canUseContent() else { return }
         selectionFeedbackCount += 1
         Task {
             await coordinator.cancelMediaDownload(for: item.id)
+            guard item.canUseContent() else { return }
             if let localName = item.localMediaFileName {
                 mediaStore.delete(fileName: localName)
             }
@@ -630,14 +666,18 @@ final class IOSClipViewModel {
             showToast("设备密钥不一致，请在设置中统一口令", systemImage: "exclamationmark.triangle", tone: .warning)
         case .mediaReady(let itemID, let localFileName):
             await reload()
+            guard let item = items.first(where: { $0.id == itemID }), item.canUseContent(),
+                  item.localMediaFileName == localFileName else { return }
             // Only overwrite the system pasteboard if this downloaded media is still the latest item.
             if syncPreferences.autoWriteRemoteToPasteboard,
                items.first?.id == itemID,
                let data = mediaStore.loadData(fileName: localFileName),
-               let image = UIImage(data: data) {
+               let image = UIImage(data: data),
+               item.canUseContent() {
                 UIPasteboard.general.image = image
                 markPasteboardHandled()
             }
+            guard item.canUseContent() else { return }
             successFeedbackCount += 1
             showToast("远程媒体已就绪", systemImage: "checkmark", tone: .success)
         case .mediaTransferFailed(_, let reason):
@@ -647,6 +687,7 @@ final class IOSClipViewModel {
     }
 
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
+        guard item.canUseContent() else { return }
         keyMismatchWarning = false
         let ch = channel.rawValue.uppercased()
         if item.kind == .video {
@@ -656,12 +697,14 @@ final class IOSClipViewModel {
             if syncPreferences.autoWriteRemoteToPasteboard,
                let localName = item.localMediaFileName,
                let data = mediaStore.loadData(fileName: localName),
-               let image = UIImage(data: data) {
+               let image = UIImage(data: data),
+               item.canUseContent() {
                 UIPasteboard.general.image = image
                 markPasteboardHandled()
                 successFeedbackCount += 1
                 showToast("已接收图片并写入剪贴板（\(ch)）", systemImage: "photo", tone: .success)
             } else {
+                guard item.canUseContent() else { return }
                 showToast("收到 \(item.originDeviceName) 的图片，加载中…", systemImage: "photo", tone: .info)
             }
         } else if syncPreferences.autoWriteRemoteToPasteboard, let text = item.text {
@@ -730,30 +773,30 @@ final class IOSClipViewModel {
         mediaStore: MediaFileStore,
         crypto: E2EECrypto
     ) -> (SyncCoordinator, CloudKitTransport?) {
-        let creds = try? crypto.sessionCredentials()
-        let roomID = creds?.roomID ?? loadOrCreateFallbackRoomID()
-        let roomAuth = creds?.roomAuthToken
+        let credentials = try? crypto.transportCredentials()
 
-        let lan: (any SyncTransport)? = preferences.lanEnabled
-            ? LANTransport(deviceID: deviceID, roomTag: crypto.lanRoomTag(), expectedRoomID: roomID)
-            : nil
+        let lan: LANTransport? = if preferences.lanEnabled, let credentials {
+            LANTransport(deviceID: deviceID, credentials: credentials.lan)
+        } else {
+            nil
+        }
 
         let relay: (any SyncTransport)?
         let blobClient: RelayBlobClient?
-        if preferences.relayEnabled, let relayURL = preferences.normalizedRelayURL {
+        if preferences.relayEnabled, let credentials, let relayURL = preferences.normalizedRelayURL {
             relay = RelayTransport(
                 baseURL: relayURL,
-                roomID: roomID,
+                roomID: credentials.roomID,
                 deviceID: deviceID,
-                roomAuthToken: roomAuth
+                roomAuthToken: credentials.roomAuthToken
             )
-            blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth)
+            blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: credentials.roomAuthToken)
         } else {
             relay = nil
             blobClient = nil
         }
 
-        let cloudKit: CloudKitTransport? = preferences.cloudKitEnabled
+        let cloudKit: CloudKitTransport? = preferences.cloudKitEnabled && credentials != nil
             ? CloudKitTransport()
             : nil
 
@@ -781,16 +824,6 @@ final class IOSClipViewModel {
         }
         let fresh = UUID().uuidString
         shared?.set(fresh, forKey: key)
-        UserDefaults.standard.set(fresh, forKey: key)
-        return fresh
-    }
-
-    private static func loadOrCreateFallbackRoomID() -> String {
-        let key = "clipnest.fallback.room.id"
-        if let existing = UserDefaults.standard.string(forKey: key) {
-            return existing
-        }
-        let fresh = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
         UserDefaults.standard.set(fresh, forKey: key)
         return fresh
     }

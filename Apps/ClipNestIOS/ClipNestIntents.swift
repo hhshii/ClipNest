@@ -53,7 +53,7 @@ enum ClipNestIntentHelper {
         let rawURL = shared.string(forKey: "clipnest.sync.relay.url")
             ?? UserDefaults.standard.string(forKey: "clipnest.sync.relay.url")
             ?? AppGroupConfig.defaultRelayURLString
-        guard let url = URL(string: rawURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+        guard let url = RelayEndpoint.baseURL(from: rawURL) else {
             return nil
         }
         return RelayBlobClient(relayBaseURL: url, roomAuthToken: roomAuthToken)
@@ -80,6 +80,21 @@ enum ClipNestIntentHelper {
         }
         return resized.jpegData(compressionQuality: 0.65)
     }
+
+    @MainActor
+    static func writeToPasteboard(_ item: ClipItem, image: UIImage? = nil) -> Bool {
+        guard item.canUseContent() else { return false }
+        let pasteboard = UIPasteboard.general
+        if let text = item.text {
+            pasteboard.string = text
+        } else if let image {
+            pasteboard.image = image
+        } else {
+            return false
+        }
+        markPasteboardChangeCountHandled(pasteboard.changeCount)
+        return true
+    }
 }
 
 /// One-tap background intent: captures current iOS/iPadOS clipboard (text or image),
@@ -99,20 +114,20 @@ struct SaveClipboardIntent: AppIntent {
         let blobClient = ClipNestIntentHelper.relayBlobClient(roomAuthToken: creds?.roomAuthToken)
 
         let (pasteText, pasteImage, changeCount): (String?, UIImage?, Int) = await MainActor.run {
-            let pb = UIPasteboard.general
-            let count = pb.changeCount
-            if pb.hasStrings || pb.hasURLs {
-                return (pb.string, nil, count)
+            let pasteboard = UIPasteboard.general
+            let count = pasteboard.changeCount
+            if pasteboard.hasStrings || pasteboard.hasURLs {
+                return (pasteboard.string, nil, count)
             }
-            if pb.hasImages {
-                return (nil, pb.image, count)
+            if pasteboard.hasImages {
+                return (nil, pasteboard.image, count)
             }
-            return (pb.string, nil, count)
+            return (pasteboard.string, nil, count)
         }
 
         if let text = pasteText {
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("clipnest-key:") {
+            if ClipItem.isExcludedSecretText(text) {
                 ClipNestIntentHelper.markPasteboardChangeCountHandled(changeCount)
                 return .result(dialog: "同步密钥不会自动收录到剪贴板历史。")
             }
@@ -160,7 +175,13 @@ struct SaveClipboardIntent: AppIntent {
                 originDeviceName: deviceName,
                 tags: ["image"]
             )
-            let outcome = try await store.upsert(localItem)
+            let outcome: UpsertOutcome
+            do {
+                outcome = try await store.upsert(localItem)
+            } catch {
+                mediaStore.delete(fileName: localName)
+                throw error
+            }
             if case .ignoredDuplicate = outcome {
                 mediaStore.delete(fileName: localName)
                 return .result(dialog: "该图片已同步，无需重复上传。")
@@ -226,75 +247,47 @@ struct PullLatestClipIntent: AppIntent {
             deviceID: deviceID,
             roomAuthToken: creds.roomAuthToken
         )) ?? []
-        var latestItem: ClipItem?
+        let coordinator = SyncCoordinator(
+            deviceID: deviceID,
+            deviceName: await MainActor.run { UIDevice.current.name },
+            store: store,
+            mediaStore: mediaStore,
+            crypto: crypto,
+            blobClient: blobClient
+        )
+        var importedIDs: Set<UUID> = []
 
         for envelope in envelopes {
-            guard envelope.senderDeviceID != deviceID,
-                  envelope.roomID.lowercased() == creds.roomID.lowercased(),
-                  var item = try? crypto.open(envelope: envelope),
-                  item.originDeviceID != deviceID else {
-                continue
-            }
-            item.localMediaFileName = nil
-            if let raw = item.payloadData, (item.kind == .image || item.kind == .video || item.kind == .file) {
-                let ext = MediaFileStore.fileExtension(for: item.kind, mimeType: item.mediaMimeType, fileName: item.mediaFileName)
-                if let savedName = try? mediaStore.save(data: raw, id: item.id, fileExtension: ext) {
-                    item.localMediaFileName = savedName
-                    item.mediaByteSize = item.mediaByteSize ?? raw.count
-                    item.payloadData = nil
-                }
-            }
-            _ = try? await store.upsert(item)
-            if latestItem == nil || item.createdAt > latestItem!.createdAt {
-                latestItem = item
+            if let item = await coordinator.handleIncoming(envelope: envelope, via: .relay, downloadRemoteMedia: false) {
+                importedIDs.insert(item.id)
             }
         }
 
-        guard var newest = latestItem else {
+        let items = (try? await store.list()) ?? []
+        guard let newest = items.filter({ importedIDs.contains($0.id) && $0.canUseContent() })
+            .max(by: { $0.createdAt < $1.createdAt }) else {
             WidgetCenter.shared.reloadAllTimelines()
             return .result(dialog: "暂未收到其他设备的新剪贴板内容。")
         }
 
-        // Download encrypted blob on demand if it's an image stored remotely.
-        if newest.kind == .image, newest.localMediaFileName == nil, let blobID = newest.remoteBlobID {
-            let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
-            if let encrypted = try? await blobClient.downloadEncryptedBlob(
-                roomID: creds.roomID,
-                blobID: blobID,
-                roomAuthToken: creds.roomAuthToken
-            ),
-               let plain = try? crypto.openBlob(encrypted, authenticating: aad),
-               ClipItem.computeHash(kind: newest.kind, text: nil, payloadData: plain) == newest.contentHash,
-               let savedName = try? mediaStore.save(data: plain, id: newest.id, fileExtension: "jpg") {
-                newest.localMediaFileName = savedName
-                _ = try? await store.updateLocalMedia(id: newest.id, localMediaFileName: savedName, mediaByteSize: plain.count)
-            }
-        }
-
-        if let text = newest.text {
-            let count = await MainActor.run {
-                UIPasteboard.general.string = text
-                return UIPasteboard.general.changeCount
-            }
-            ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
+        if newest.text != nil, await ClipNestIntentHelper.writeToPasteboard(newest) {
             WidgetCenter.shared.reloadAllTimelines()
             return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的文本，可直接粘贴。")
         }
 
         if newest.kind == .image,
-           let localName = newest.localMediaFileName,
-           let data = mediaStore.loadData(fileName: localName),
-           let image = UIImage(data: data) {
-            let count = await MainActor.run {
-                UIPasteboard.general.image = image
-                return UIPasteboard.general.changeCount
-            }
-            ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
+           let url = await coordinator.ensureLocalMediaURL(for: newest),
+           let data = try? Data(contentsOf: url),
+           let image = UIImage(data: data),
+           await ClipNestIntentHelper.writeToPasteboard(newest, image: image) {
             WidgetCenter.shared.reloadAllTimelines()
             return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的图片，可直接粘贴。")
         }
 
         WidgetCenter.shared.reloadAllTimelines()
+        guard newest.canUseContent() else {
+            return .result(dialog: "最新收到的剪贴板内容已过期。")
+        }
         return .result(dialog: "已收到来自 \(newest.originDeviceName) 的媒体，打开剪存即可查看。")
     }
 }
@@ -323,25 +316,17 @@ struct CopyClipByIDIntent: AppIntent {
         let store = FileClipStore()
         let mediaStore = MediaFileStore()
         let items = (try? await store.list(limit: 100, query: nil, pinnedOnly: false)) ?? []
-        guard let item = items.first(where: { $0.id == targetID }) else {
+        guard let item = items.first(where: { $0.id == targetID }), item.canUseContent() else {
             return .result()
         }
 
-        if let text = item.text {
-            let count = await MainActor.run {
-                UIPasteboard.general.string = text
-                return UIPasteboard.general.changeCount
-            }
-            ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
+        if item.text != nil {
+            _ = await ClipNestIntentHelper.writeToPasteboard(item)
         } else if item.kind == .image,
                   let localName = item.localMediaFileName,
                   let data = mediaStore.loadData(fileName: localName),
                   let image = UIImage(data: data) {
-            let count = await MainActor.run {
-                UIPasteboard.general.image = image
-                return UIPasteboard.general.changeCount
-            }
-            ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
+            _ = await ClipNestIntentHelper.writeToPasteboard(item, image: image)
         }
         return .result()
     }

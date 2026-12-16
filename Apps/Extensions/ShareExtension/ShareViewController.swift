@@ -29,9 +29,12 @@ final class ShareViewController: UIViewController {
         guard let extensionItems = extensionContext?.inputItems as? [NSExtensionItem] else { return }
         let deviceName = UIDevice.current.name
         let sharedDefaults = UserDefaults(suiteName: AppGroupConfig.appGroupID)
-        let deviceID = sharedDefaults?.string(forKey: "clipnest.device.id")
-            ?? UserDefaults.standard.string(forKey: "clipnest.device.id")
+        let deviceIDKey = "clipnest.device.id"
+        let deviceID = sharedDefaults?.string(forKey: deviceIDKey)
+            ?? UserDefaults.standard.string(forKey: deviceIDKey)
             ?? UUID().uuidString
+        sharedDefaults?.set(deviceID, forKey: deviceIDKey)
+        UserDefaults.standard.set(deviceID, forKey: deviceIDKey)
 
         let relayEnabled = (sharedDefaults?.object(forKey: "clipnest.sync.relay.enabled") as? Bool)
             ?? (UserDefaults.standard.object(forKey: "clipnest.sync.relay.enabled") as? Bool)
@@ -41,7 +44,7 @@ final class ShareViewController: UIViewController {
             ?? AppGroupConfig.defaultRelayURLString
         let creds = try? crypto.sessionCredentials()
         let blobClient: RelayBlobClient? = relayEnabled
-            ? URL(string: relayURLString).flatMap { RelayBlobClient(relayBaseURL: $0, roomAuthToken: creds?.roomAuthToken) }
+            ? RelayEndpoint.baseURL(from: relayURLString).flatMap { RelayBlobClient(relayBaseURL: $0, roomAuthToken: creds?.roomAuthToken) }
             : nil
 
         for item in extensionItems {
@@ -92,19 +95,14 @@ final class ShareViewController: UIViewController {
                         originDeviceName: deviceName,
                         tags: ["url", "shared"]
                     )
-                    if let outcome = try? await store.upsert(clip), case .ignoredDuplicate = outcome {
-                        continue
-                    }
-                    if let blobClient, let envelope = try? crypto.seal(item: clip, senderDeviceID: deviceID) {
-                        try? await blobClient.publishEnvelope(envelope, roomAuthToken: creds?.roomAuthToken)
-                    }
+                    await saveAndPublishText(clip, blobClient: blobClient)
                     continue
                 }
 
                 if provider.hasItemConformingToTypeIdentifier(UTType.plainText.identifier),
                    let text = try? await provider.loadItem(forTypeIdentifier: UTType.plainText.identifier) as? String {
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !trimmed.isEmpty, !trimmed.hasPrefix("clipnest-key:") else { continue }
+                    guard !trimmed.isEmpty, !ClipItem.isExcludedSecretText(text) else { continue }
                     let classified = ContentClassifier.classify(text: text)
                     let clip = ClipItem(
                         kind: classified.kind,
@@ -113,14 +111,17 @@ final class ShareViewController: UIViewController {
                         originDeviceName: deviceName,
                         tags: classified.tags + ["shared"]
                     )
-                    if let outcome = try? await store.upsert(clip), case .ignoredDuplicate = outcome {
-                        continue
-                    }
-                    if let blobClient, let envelope = try? crypto.seal(item: clip, senderDeviceID: deviceID) {
-                        try? await blobClient.publishEnvelope(envelope)
-                    }
+                    await saveAndPublishText(clip, blobClient: blobClient)
                 }
             }
+        }
+    }
+
+    private func saveAndPublishText(_ clip: ClipItem, blobClient: RelayBlobClient?) async {
+        guard clip.canUseContent(), let outcome = try? await store.upsert(clip) else { return }
+        if case .ignoredDuplicate = outcome { return }
+        if clip.canUseContent(), let blobClient, let envelope = try? crypto.seal(item: clip, senderDeviceID: clip.originDeviceID) {
+            try? await blobClient.publishEnvelope(envelope)
         }
     }
 
@@ -155,12 +156,16 @@ final class ShareViewController: UIViewController {
             originDeviceName: deviceName,
             tags: tags
         )
-        if let outcome = try? await store.upsert(localItem), case .ignoredDuplicate = outcome {
+        guard localItem.canUseContent(), let outcome = try? await store.upsert(localItem) else {
+            mediaStore.delete(fileName: localName)
+            return
+        }
+        if case .ignoredDuplicate = outcome {
             mediaStore.delete(fileName: localName)
             return
         }
 
-        guard let blobClient, let creds = try? crypto.sessionCredentials() else { return }
+        guard localItem.canUseContent(), let blobClient, let creds = try? crypto.sessionCredentials() else { return }
         var wireItem = localItem
         wireItem.localMediaFileName = nil
         if data.count <= SyncCoordinator.inlineRelayThresholdBytes {
@@ -170,6 +175,7 @@ final class ShareViewController: UIViewController {
             let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
             do {
                 let encryptedBlob = try crypto.sealBlob(data, authenticating: aad)
+                guard localItem.canUseContent() else { return }
                 try await blobClient.uploadEncryptedBlob(
                     encryptedBlob,
                     roomID: creds.roomID,
@@ -182,7 +188,7 @@ final class ShareViewController: UIViewController {
                 return
             }
         }
-        if let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID) {
+        if wireItem.canUseContent(), let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID) {
             try? await blobClient.publishEnvelope(envelope, roomAuthToken: creds.roomAuthToken)
         }
     }

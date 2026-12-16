@@ -1,15 +1,18 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import worker, {
   APP_TOKEN_HEADER,
+  BLOB_CHUNK_BYTES,
   BLOB_TTL_MS,
   ClipRoom,
   ENVELOPE_TTL_MS,
+  MAX_APP_PING_PER_MIN,
   MAX_BLOB_BYTES,
   MAX_PAYLOAD_BYTES,
   MAX_PUBLISH_PER_MIN,
   MAX_RECENT_ENVELOPES,
   MAX_ROOM_BLOBS,
   MAX_SOCKETS_PER_ROOM,
+  ORPHAN_STAGING_TTL_MS,
   ROOM_AUTH_HEADER,
   deriveExpectedRoomID,
   exceedsPayloadLimit,
@@ -110,6 +113,13 @@ class MockWebSocketPair {
   }
 }
 
+class MockWebSocketRequestResponsePair {
+  constructor(
+    readonly request: string,
+    readonly response: string,
+  ) {}
+}
+
 type UpgradeResponse = Response & { webSocket: MockWebSocket };
 
 const VALID_AUTH = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90";
@@ -119,9 +129,64 @@ let VALID_ROOM = "";
 interface MockRoomHarness {
   room: ClipRoom;
   scheduledAlarms: number[];
+  getAlarmTime(): number | null;
+  runAlarm(): Promise<void>;
+  restart(): void;
 }
 
-function createTestEnv(options?: { hibernation?: boolean; appToken?: string }): {
+type SQLInputValue = string | number | Uint8Array | null;
+type SQLTestRow = Record<string, SQLInputValue | ArrayBuffer>;
+interface TestDatabase {
+  close(): void;
+  exec(query: string): void;
+  prepare(query: string): {
+    get(...bindings: SQLInputValue[]): SQLTestRow | undefined;
+    iterate(...bindings: SQLInputValue[]): Iterable<SQLTestRow>;
+    run(...bindings: SQLInputValue[]): void;
+  };
+}
+
+const sqlite = (globalThis as unknown as {
+  process: {
+    getBuiltinModule(name: "node:sqlite"): { DatabaseSync: new (path: string) => TestDatabase } | undefined;
+  };
+}).process.getBuiltinModule("node:sqlite");
+
+function mockSql(database: TestDatabase) {
+  return vi.fn((query: string, ...bindings: SQLInputValue[]) => {
+    if (/^\s*CREATE TABLE\b/.test(query)) {
+      database.exec(query);
+      return;
+    }
+    const statement = database.prepare(query);
+    if (!/^\s*(SELECT|PRAGMA)\b/.test(query)) {
+      statement.run(...bindings);
+      return;
+    }
+    const rows = function* () {
+      for (const row of statement.iterate(...bindings)) {
+        for (const [column, value] of Object.entries(row)) {
+          if (value instanceof Uint8Array) {
+            row[column] = new Uint8Array(value).buffer;
+          }
+        }
+        yield row;
+      }
+    };
+    return {
+      [Symbol.iterator]: rows,
+      toArray: () => [...rows()],
+      one: () => rows().next().value,
+    };
+  });
+}
+
+function createTestEnv(options?: {
+  hibernation?: boolean;
+  appToken?: string;
+  sql?: ReturnType<typeof mockSql>;
+  bucket?: R2Bucket;
+}): {
   env: Env;
   rooms: Map<string, MockRoomHarness>;
 } {
@@ -139,20 +204,30 @@ function createTestEnv(options?: { hibernation?: boolean; appToken?: string }): 
       let harness = rooms.get(key);
       if (!harness) {
         const scheduledAlarms: number[] = [];
+        let alarmTime: number | null = null;
+        let autoResponse: MockWebSocketRequestResponsePair | undefined;
         const hibernated = new Map<MockWebSocket, string[]>();
         const mockState: Record<string, unknown> = {
           storage: {
+            sql: options?.sql && { exec: options.sql },
+            getAlarm: async () => alarmTime,
             setAlarm: async (ts: number) => {
+              alarmTime = ts;
               scheduledAlarms.push(ts);
             },
           },
         };
         if (options?.hibernation) {
+          mockState.setWebSocketAutoResponse = (pair: MockWebSocketRequestResponsePair) => {
+            autoResponse = pair;
+          };
           mockState.acceptWebSocket = (ws: MockWebSocket, tags: string[] = []) => {
             ws.accept();
             hibernated.set(ws, tags);
             ws.addEventListener("message", (ev) => {
-              if (typeof ev.data === "string" || ev.data instanceof ArrayBuffer) {
+              if (autoResponse && ev.data === autoResponse.request) {
+                ws.send(autoResponse.response);
+              } else if (typeof ev.data === "string" || ev.data instanceof ArrayBuffer) {
                 void harness!.room.webSocketMessage(ws as unknown as WebSocket, ev.data);
               }
             });
@@ -165,8 +240,19 @@ function createTestEnv(options?: { hibernation?: boolean; appToken?: string }): 
             Array.from(hibernated.keys()).filter((ws) => !ws.closed);
           mockState.getTags = (ws: MockWebSocket) => hibernated.get(ws) ?? [];
         }
-        const room = new ClipRoom(mockState as unknown as DurableObjectState);
-        harness = { room, scheduledAlarms };
+        const createRoom = () => new ClipRoom(mockState as unknown as DurableObjectState, env);
+        harness = {
+          room: createRoom(),
+          scheduledAlarms,
+          getAlarmTime: () => alarmTime,
+          async runAlarm() {
+            alarmTime = null;
+            await this.room.alarm();
+          },
+          restart() {
+            this.room = createRoom();
+          },
+        };
         rooms.set(key, harness);
       }
       return {
@@ -180,6 +266,7 @@ function createTestEnv(options?: { hibernation?: boolean; appToken?: string }): 
 
   const env: Env = {
     CLIP_ROOM: namespace,
+    CLIP_BLOBS: options?.bucket,
     ...(options?.appToken ? { RELAY_APP_TOKEN: options.appToken } : {}),
   };
   return { env, rooms };
@@ -214,6 +301,12 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
 }
 
+function relayRequest(env: Env, path: string, init?: RequestInit): Promise<Response> {
+  const headers = new Headers(init?.headers);
+  headers.set(ROOM_AUTH_HEADER, VALID_AUTH);
+  return worker.fetch(new Request(`https://relay.example${path}`, { ...init, headers }), env);
+}
+
 describe("clipnest-relay worker & ClipRoom", () => {
   const originalWebSocketPair = (globalThis as Record<string, unknown>).WebSocketPair;
   const originalResponse = globalThis.Response;
@@ -221,6 +314,12 @@ describe("clipnest-relay worker & ClipRoom", () => {
   beforeAll(async () => {
     VALID_ROOM = await deriveExpectedRoomID(VALID_AUTH);
     (globalThis as Record<string, unknown>).WebSocketPair = MockWebSocketPair;
+    vi.stubGlobal("WebSocketRequestResponsePair", MockWebSocketRequestResponsePair);
+    vi.stubGlobal("FixedLengthStream", class extends TransformStream<Uint8Array, Uint8Array> {
+      constructor() {
+        super();
+      }
+    });
 
     const PatchedResponse = class extends originalResponse {
       constructor(
@@ -246,6 +345,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
 
   afterAll(() => {
     (globalThis as Record<string, unknown>).WebSocketPair = originalWebSocketPair;
+    vi.unstubAllGlobals();
     (globalThis as Record<string, unknown>).Response = originalResponse;
   });
 
@@ -330,6 +430,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
         env,
       );
       expect(missingRes.status).toBe(401);
+      expect(missingRes.headers.get("Cache-Control")).toBe("no-store");
       expect(rooms.size).toBe(0);
 
       // Query-string auth is NOT accepted (header-only prevents URL log leakage).
@@ -373,6 +474,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
         env,
       );
       expect(auth.status).toBe(200);
+      expect(auth.headers.get("Cache-Control")).toBe("no-store");
     });
 
     it("rejects /ws without WebSocket Upgrade header with 426", async () => {
@@ -393,8 +495,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
 
       expect(rooms.size).toBe(1);
       a.send('{"ciphertext":"abc"}');
-      await flushMicrotasks();
-      expect(b.received).toEqual(['{"ciphertext":"abc"}']);
+      await vi.waitFor(() => expect(b.received).toEqual(['{"ciphertext":"abc"}']));
     });
   });
 
@@ -417,8 +518,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
         ciphertext: "Y2lwaGVydGV4dA==",
       });
       deviceA.send(textEnvelope);
-      await flushMicrotasks();
-
+      await vi.waitFor(() => expect(deviceC.received).toHaveLength(2));
       expect(deviceA.received).toHaveLength(0);
       for (const peer of [deviceB, deviceC]) {
         expect(peer.received).toHaveLength(2);
@@ -458,10 +558,8 @@ describe("clipnest-relay worker & ClipRoom", () => {
 
       deviceB.close(1000, "going away");
       deviceA.send('{"ciphertext":"after-close"}');
-      await flushMicrotasks();
-
+      await vi.waitFor(() => expect(deviceC.received).toEqual(['{"ciphertext":"after-close"}']));
       expect(deviceB.received).toHaveLength(0);
-      expect(deviceC.received).toEqual(['{"ciphertext":"after-close"}']);
     });
   });
 
@@ -514,8 +612,8 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const harness = rooms.get(VALID_ROOM)!;
       expect(harness.scheduledAlarms.length).toBeGreaterThan(0);
 
-      vi.advanceTimersByTime(ENVELOPE_TTL_MS + 1000);
-      await harness.room.alarm();
+      vi.advanceTimersByTime(ENVELOPE_TTL_MS);
+      await harness.runAlarm();
 
       const { socket: deviceC } = await connectDevice(env, "iphone-1");
       expect(deviceC.received).toHaveLength(0);
@@ -559,6 +657,233 @@ describe("clipnest-relay worker & ClipRoom", () => {
     });
   });
 
+  describe.skipIf(!sqlite)("SQLite-backed relay", () => {
+    let database: TestDatabase;
+    let sql: ReturnType<typeof mockSql>;
+
+    beforeEach(() => {
+      database = new sqlite!.DatabaseSync(":memory:");
+      sql = mockSql(database);
+    });
+
+    afterEach(() => database.close());
+
+    it("filters the current device in SQL and streams a consistent ordered JSON response at full payload size", async () => {
+      const { env, rooms } = createTestEnv({ sql });
+      const { socket } = await connectDevice(env, "sender");
+      const recentPath = `/recent?room=${VALID_ROOM}&device=reader`;
+      const publishPath = `/publish?room=${VALID_ROOM}&device=sender`;
+      const blobPrefix = '{"ciphertext":"';
+      const ciphertext = "a".repeat(MAX_PAYLOAD_BYTES - blobPrefix.length - 2);
+      const largestFrame = `${blobPrefix}${ciphertext}"}`;
+      const encode = (value: string) => new TextEncoder().encode(value);
+      const publish = (body: Uint8Array) => relayRequest(env, publishPath, { method: "POST", body });
+
+      socket.send('{"source":"text"}');
+      expect((await publish(encode(largestFrame))).status).toBe(200);
+      await publish(encode('{"injection":true}],"discard":['));
+      await publish(new Uint8Array([34, 255, 34]));
+      await publish(encode("null"));
+      await publish(encode('{"source":"binary","number":1e400}'));
+      await relayRequest(env, `/publish?room=${VALID_ROOM}&device=reader`, {
+        method: "POST",
+        body: encode(largestFrame),
+      });
+
+      sql.mockClear();
+      const response = await relayRequest(env, recentPath);
+      expect(response.headers.get("Cache-Control")).toBe("no-store");
+      const payloadQueries = sql.mock.calls.filter(([query]) => query.includes("SELECT is_binary, payload"));
+      expect(payloadQueries).toEqual([
+        ["SELECT is_binary, payload FROM recent_envelopes WHERE sender_device_id <> ? ORDER BY seq ASC", "reader"],
+      ]);
+
+      vi.advanceTimersByTime(ENVELOPE_TTL_MS);
+      await rooms.get(VALID_ROOM)!.runAlarm();
+      expect(database.prepare("SELECT COUNT(*) AS count FROM recent_envelopes").get()?.count).toBe(0);
+      await publish(encode('{"source":"next"}'));
+      expect(await response.json()).toEqual({
+        ok: true,
+        envelopes: [{ source: "text" }, { ciphertext }, { source: "binary", number: null }],
+      });
+      expect(await (await relayRequest(env, recentPath)).json()).toEqual({
+        ok: true,
+        envelopes: [{ source: "next" }],
+      });
+    });
+
+    it("limits nonstandard pings across hibernation without charging publish or exact auto-pongs", async () => {
+      const { env, rooms } = createTestEnv({ hibernation: true, sql });
+      const { socket: sender } = await connectDevice(env, "sender");
+      const { socket: recipient } = await connectDevice(env, "recipient");
+      const nonstandard = new Uint8Array(new TextEncoder().encode(' { "type" : "ping" } ')).buffer;
+      for (let count = 0; count < MAX_APP_PING_PER_MIN; count += 1) {
+        sender.send(nonstandard);
+      }
+      rooms.get(VALID_ROOM)!.restart();
+      sender.send('  {"type":"ping"}');
+      sender.send('{"type":"ping"}');
+      expect(sender.received).toHaveLength(MAX_APP_PING_PER_MIN + 1);
+      expect(sender.received.every((frame) => frame === '{"type":"pong"}')).toBe(true);
+      expect(database.prepare("SELECT count FROM rate_limits WHERE bucket = 'publish'").get()).toBeUndefined();
+
+      const envelope = '{"ciphertext":"fresh"}';
+      sender.send(envelope);
+      await vi.waitFor(() => expect(recipient.received).toEqual([envelope]));
+      vi.advanceTimersByTime(60_000);
+      sender.send(nonstandard);
+      expect(sender.received).toHaveLength(MAX_APP_PING_PER_MIN + 2);
+    });
+
+    it("arms cleanup for the first orphan chunk and preserves the earliest alarm", async () => {
+      const { env, rooms } = createTestEnv({ sql });
+      const blobPath = `/blob/${VALID_ROOM}/12345678`;
+      const staged = new Uint8Array(BLOB_CHUNK_BYTES).fill(1);
+      let uploadBody!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          uploadBody = controller;
+          uploadBody.enqueue(staged);
+        },
+      });
+      const put = relayRequest(env, blobPath, { method: "PUT", body, duplex: "half" } as RequestInit);
+      try {
+        await vi.waitFor(() => {
+          expect(database.prepare("SELECT COUNT(*) AS count FROM blob_chunks").get()?.count).toBe(1);
+        });
+        const scheduledAt = Number(database.prepare("SELECT created_at FROM blob_chunks").get()?.created_at);
+        const harness = rooms.get(VALID_ROOM)!;
+        expect(harness.getAlarmTime()).toBe(scheduledAt + ORPHAN_STAGING_TTL_MS);
+        await relayRequest(env, `/publish?room=${VALID_ROOM}&device=sender`, {
+          method: "POST",
+          body: '{"ciphertext":"later"}',
+        });
+        expect(harness.getAlarmTime()).toBe(scheduledAt + ORPHAN_STAGING_TTL_MS);
+
+        harness.restart();
+        vi.setSystemTime(scheduledAt + ORPHAN_STAGING_TTL_MS);
+        await harness.runAlarm();
+        expect(database.prepare("SELECT COUNT(*) AS count FROM blob_chunks").get()?.count).toBe(0);
+        expect(harness.getAlarmTime()).toBeGreaterThan(Date.now());
+      } finally {
+        uploadBody.error(new Error("Simulated interrupted upload"));
+        expect((await put).status).toBe(499);
+      }
+    });
+
+    it("does not reap a live SQLite upload and removes its committed chunks exactly at blob TTL", async () => {
+      const { env, rooms } = createTestEnv({ sql });
+      const blobPath = `/blob/${VALID_ROOM}/12345678`;
+      let uploadBody!: ReadableStreamDefaultController<Uint8Array>;
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          uploadBody = controller;
+          controller.enqueue(new Uint8Array(BLOB_CHUNK_BYTES).fill(7));
+        },
+      });
+      const put = relayRequest(env, blobPath, { method: "PUT", body, duplex: "half" } as RequestInit);
+      await vi.waitFor(() => {
+        expect(database.prepare("SELECT COUNT(*) AS count FROM blob_chunks").get()?.count).toBe(1);
+      });
+      const harness = rooms.get(VALID_ROOM)!;
+      const stagingDeadline = harness.getAlarmTime()!;
+      vi.setSystemTime(stagingDeadline);
+      await harness.runAlarm();
+      expect(database.prepare("SELECT COUNT(*) AS count FROM blob_chunks").get()?.count).toBe(1);
+      expect(harness.getAlarmTime()).toBeGreaterThan(stagingDeadline + 1_000);
+      uploadBody.enqueue(new Uint8Array([8]));
+      uploadBody.close();
+      const response = await put;
+      expect(response.status).toBe(200);
+      const { expiresAt } = await response.json() as { expiresAt: number };
+      const downloaded = await relayRequest(env, blobPath);
+      expect(downloaded.status).toBe(200);
+      expect(downloaded.headers.get("Cache-Control")).toBe("no-store");
+      const bytes = new Uint8Array(await downloaded.arrayBuffer());
+      expect(bytes).toHaveLength(BLOB_CHUNK_BYTES + 1);
+      expect(bytes[0]).toBe(7);
+      expect(bytes[BLOB_CHUNK_BYTES]).toBe(8);
+
+      vi.setSystemTime(harness.getAlarmTime()!);
+      await harness.runAlarm();
+      expect(harness.getAlarmTime()).toBe(expiresAt);
+      vi.setSystemTime(expiresAt);
+      await harness.runAlarm();
+      expect(database.prepare("SELECT COUNT(*) AS count FROM blob_chunks").get()?.count).toBe(0);
+      expect(database.prepare("SELECT COUNT(*) AS count FROM blob_meta").get()?.count).toBe(0);
+      expect(harness.getAlarmTime()).toBeNull();
+    });
+
+    it("retries failed R2 cleanup when no other entries can wake the room", async () => {
+      const deleteObject = vi.fn()
+        .mockRejectedValueOnce(new Error("Unavailable"))
+        .mockRejectedValueOnce(new Error("Still unavailable"))
+        .mockResolvedValue(undefined);
+      const bucket = {
+        async put() {
+          throw new Error("Upload failed");
+        },
+        delete: deleteObject,
+      } as unknown as R2Bucket;
+      const { env, rooms } = createTestEnv({ sql, bucket });
+      const blobPath = `/blob/${VALID_ROOM}/12345678`;
+      const response = await relayRequest(env, blobPath, {
+        method: "PUT",
+        headers: { "Content-Length": "1" },
+        body: new Uint8Array([4]),
+      });
+      expect(response.status).toBe(400);
+      const harness = rooms.get(VALID_ROOM)!;
+      const firstRetry = harness.getAlarmTime()!;
+      expect(firstRetry).toBe(Date.now() + 60_000);
+      expect(deleteObject).toHaveBeenCalledTimes(1);
+
+      harness.restart();
+      vi.setSystemTime(firstRetry);
+      await harness.runAlarm();
+      expect(deleteObject).toHaveBeenCalledTimes(2);
+      expect(harness.getAlarmTime()).toBe(firstRetry + 60_000);
+      vi.setSystemTime(firstRetry + 60_000);
+      await harness.runAlarm();
+      expect(deleteObject).toHaveBeenCalledTimes(3);
+      expect(database.prepare("SELECT COUNT(*) AS count FROM pending_r2_deletes").get()?.count).toBe(0);
+      expect(harness.getAlarmTime()).toBeNull();
+    });
+
+    it("waits for R2 put to settle before deleting after a request body failure", async () => {
+      let startPut!: () => void;
+      let finishPut!: () => void;
+      const putStarted = new Promise<void>((resolve) => { startPut = resolve; });
+      const putFinished = new Promise<void>((resolve) => { finishPut = resolve; });
+      const deleteObject = vi.fn().mockResolvedValue(undefined);
+      const bucket = {
+        put() {
+          startPut();
+          return putFinished;
+        },
+        delete: deleteObject,
+      } as unknown as R2Bucket;
+      const { env } = createTestEnv({ sql, bucket });
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.error(new Error("Upload body failed"));
+        },
+      });
+      const response = relayRequest(env, `/blob/${VALID_ROOM}/12345678`, {
+        method: "PUT",
+        headers: { "Content-Length": "1" },
+        body,
+        duplex: "half",
+      } as RequestInit);
+      await putStarted;
+      await vi.advanceTimersByTimeAsync(1);
+      expect(deleteObject).not.toHaveBeenCalled();
+      finishPut();
+      expect((await response).status).toBe(400);
+      expect(deleteObject).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe("encrypted media blob storage (/blob), quotas & rate limiting", () => {
     it("uploads, downloads, and expires encrypted media blobs via PUT/GET /blob/:room/:blobID", async () => {
       const { env } = createTestEnv();
@@ -587,6 +912,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
         env,
       );
       expect(getRes.status).toBe(200);
+      expect(getRes.headers.get("Cache-Control")).toBe("no-store");
       const downloaded = new Uint8Array(await getRes.arrayBuffer());
       expect(downloaded.byteLength).toBe(payload.byteLength);
       expect(downloaded[0]).toBe(payload[0]);
@@ -601,6 +927,7 @@ describe("clipnest-relay worker & ClipRoom", () => {
         env,
       );
       expect(expiredRes.status).toBe(404);
+      expect(expiredRes.headers.get("Cache-Control")).toBe("no-store");
     });
 
     it("enforces per-room blob count quota by evicting the oldest blob", async () => {

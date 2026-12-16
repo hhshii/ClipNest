@@ -23,7 +23,7 @@ export function HomePage() {
           name: "Cloudflare 零知识中继",
           tech: "Workers + Durable Objects",
           latency: "100–300 ms",
-          desc: "5G、代理或隔离网下实时接力，仅透传密文，唤醒自动补发近 20 条。",
+          desc: "5G、代理或隔离网下实时接力，短期持久化存储最近 20 条以内的密文和路由元数据，10 分钟过期。",
           badgeClass: "bg-[var(--soft)] text-[var(--action)]",
         },
         {
@@ -49,7 +49,7 @@ export function HomePage() {
           name: "Zero-Knowledge Relay",
           tech: "Cloudflare Workers + DO",
           latency: "100–300 ms",
-          desc: "Real-time across 5G or VPNs. Ciphertext-only with 20-item wake catch-up.",
+          desc: "Real-time across 5G or VPNs. The relay persists up to 20 recent encrypted items and routing metadata for 10 minutes.",
           badgeClass: "bg-[var(--soft)] text-[var(--action)]",
         },
         {
@@ -466,8 +466,8 @@ export function HomePage() {
                   </h3>
                   <p className="mt-3 text-[14.5px] sm:text-[15.5px] leading-[1.7] text-[#a1a1a1]">
                     {isZh
-                      ? "不仅支持文本、链接与色值，更原生支持 25 MB 原图与 50 MB 视频（MP4 / MOV / M4V）端到端分片加密传输。整个中继代码位于仓库 Relay/ 目录，使用 SQLite Durable Object 暂存密文块并在 1 小时后自动销毁——随时可部署到你自己的 Cloudflare 账号。"
-                      : "Beyond text, URLs, and color swatches, ClipNest encrypts and streams up to 25 MB images and 50 MB videos (MP4/MOV/M4V) in chunks. The complete Cloudflare Workers + SQLite Durable Objects relay lives in Relay/ and auto-expires blobs after 1 hour."}
+                      ? "除了文本、链接与色值，剪存还支持图片与视频（MP4 / MOV / M4V）的端到端分片加密传输。中继媒体密文单文件上限为 SQLite 16 MiB 或 R2 50 MiB，1 小时后过期。中继代码位于仓库 Relay/ 目录，可部署到你自己的 Cloudflare 账号。"
+                      : "Beyond text, URLs, and color swatches, ClipNest encrypts and streams images and videos (MP4/MOV/M4V) in chunks. The relay limits each encrypted media file to 16 MiB with SQLite or 50 MiB with R2 and expires it after 1 hour. The relay code lives in Relay/ and can be deployed to your own Cloudflare account."}
                   </p>
 
                   <div className="mt-6 flex flex-wrap gap-2.5">
@@ -490,15 +490,18 @@ export function HomePage() {
                 <div className="space-y-3">
                   <div className="grid grid-cols-2 gap-2.5">
                     {[
-                      { k: isZh ? "原图上限" : "Max Image", v: "25 MB" },
-                      { k: isZh ? "视频上限" : "Max Video", v: "50 MB" },
+                      {
+                        k: isZh ? "SQLite 媒体密文上限" : "SQLite Encrypted Media Limit",
+                        v: "16 MiB",
+                      },
+                      { k: isZh ? "R2 媒体密文上限" : "R2 Encrypted Media Limit", v: "50 MiB" },
                       {
                         k: isZh ? "离线热缓存" : "Hot Cache",
                         v: isZh ? "20 条 / 10m" : "20 / 10 min",
                       },
                       {
                         k: isZh ? "媒体块销毁" : "Blob TTL",
-                        v: isZh ? "1 小时自动清空" : "1h Auto-Expire",
+                        v: isZh ? "1 小时自动过期" : "1h Auto-Expire",
                       },
                     ].map((spec) => (
                       <div

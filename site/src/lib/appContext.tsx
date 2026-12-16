@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useRef, useState, type ReactNode } from "react";
 
 export type Lang = "zh" | "en";
 export type Theme = "light" | "dark";
@@ -31,12 +31,28 @@ interface AppContextValue {
 
 const AppContext = createContext<AppContextValue | null>(null);
 
+function readPreference(key: string): string | null {
+  try {
+    return window.localStorage.getItem(key);
+  } catch {
+    return null;
+  }
+}
+
+function writePreference(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    return;
+  }
+}
+
 function detectInitialLang(): Lang {
   if (typeof window === "undefined") return "zh";
   const params = new URLSearchParams(window.location.search);
   const queryLang = params.get("lang");
   if (queryLang === "en" || queryLang === "zh") return queryLang;
-  const saved = window.localStorage.getItem("clipnest-lang");
+  const saved = readPreference("clipnest-lang");
   if (saved === "en" || saved === "zh") return saved;
   const nav = window.navigator.language.toLowerCase();
   return nav.startsWith("zh") ? "zh" : "en";
@@ -50,21 +66,20 @@ function detectInitialTheme(): Theme {
 export function AppProvider({ children }: { children: ReactNode }) {
   const [lang, setLangState] = useState<Lang>(detectInitialLang);
   const [theme, setTheme] = useState<Theme>(detectInitialTheme);
+  const hasThemeOverride = useRef(false);
 
   const setLang = (next: Lang) => {
     setLangState(next);
-    window.localStorage.setItem("clipnest-lang", next);
+    writePreference("clipnest-lang", next);
   };
 
   const toggleLang = () => setLang(lang === "zh" ? "en" : "zh");
 
   const toggleTheme = () => {
-    setTheme((prev) => {
-      const next: Theme = prev === "dark" ? "light" : "dark";
-      window.localStorage.setItem("clipnest-theme", next);
-      document.documentElement.classList.toggle("dark", next === "dark");
-      return next;
-    });
+    const next = theme === "dark" ? "light" : "dark";
+    hasThemeOverride.current = true;
+    setTheme(next);
+    writePreference("clipnest-theme", next);
   };
 
   useEffect(() => {
@@ -72,6 +87,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, [lang]);
 
   useEffect(() => {
+    document.documentElement.classList.toggle("dark", theme === "dark");
     const color = theme === "dark" ? "#000000" : "#FAFAFA";
     let meta = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]:not([media])');
     if (!meta) {
@@ -85,10 +101,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = (event: MediaQueryListEvent) => {
-      if (!window.localStorage.getItem("clipnest-theme")) {
-        const next: Theme = event.matches ? "dark" : "light";
-        setTheme(next);
-        document.documentElement.classList.toggle("dark", next === "dark");
+      const saved = readPreference("clipnest-theme");
+      if (!hasThemeOverride.current && saved !== "dark" && saved !== "light") {
+        setTheme(event.matches ? "dark" : "light");
       }
     };
     media.addEventListener("change", onChange);

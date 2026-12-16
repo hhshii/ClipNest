@@ -14,13 +14,11 @@ public struct RelayBlobClient: Sendable {
     private let session: URLSession
 
     public init?(relayBaseURL: URL, roomAuthToken: String? = nil, session: URLSession = .shared) {
-        guard var components = URLComponents(url: relayBaseURL, resolvingAgainstBaseURL: false),
-              let scheme = components.scheme?.lowercased(),
-              let host = components.host,
-              !host.isEmpty else {
+        guard session.configuration.identifier == nil,
+              var components = RelayEndpoint.validatedComponents(for: relayBaseURL) else {
             return nil
         }
-        switch scheme {
+        switch components.scheme {
         case "wss", "https":
             components.scheme = "https"
         case "ws", "http":
@@ -60,7 +58,7 @@ public struct RelayBlobClient: Sendable {
         applyAuthHeader(to: &request, overrideToken: overrideToken)
         request.timeoutInterval = 120
 
-        let (_, response) = try await session.upload(for: request, from: ciphertext)
+        let (_, response) = try await session.upload(for: request, from: ciphertext, delegate: RelayRedirectDelegate.shared)
         guard let http = response as? HTTPURLResponse else {
             throw RelayBlobError.invalidResponse
         }
@@ -83,7 +81,7 @@ public struct RelayBlobClient: Sendable {
         applyAuthHeader(to: &request, overrideToken: overrideToken)
         request.timeoutInterval = 120
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: RelayRedirectDelegate.shared)
         guard let http = response as? HTTPURLResponse else {
             throw RelayBlobError.invalidResponse
         }
@@ -117,7 +115,7 @@ public struct RelayBlobClient: Sendable {
         applyAuthHeader(to: &request, overrideToken: overrideToken)
         request.timeoutInterval = 30
 
-        let (_, response) = try await session.upload(for: request, from: body)
+        let (_, response) = try await session.upload(for: request, from: body, delegate: RelayRedirectDelegate.shared)
         guard let http = response as? HTTPURLResponse else {
             throw RelayBlobError.invalidResponse
         }
@@ -149,7 +147,7 @@ public struct RelayBlobClient: Sendable {
         applyAuthHeader(to: &request, overrideToken: overrideToken)
         request.timeoutInterval = 15
 
-        let (data, response) = try await session.data(for: request)
+        let (data, response) = try await session.data(for: request, delegate: RelayRedirectDelegate.shared)
         guard let http = response as? HTTPURLResponse else {
             throw RelayBlobError.invalidResponse
         }

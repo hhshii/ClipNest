@@ -28,7 +28,8 @@ public enum ContentClassifier {
         if trimmed.range(of: #"^\d{4,8}$"#, options: .regularExpression) != nil {
             tags.append("code")
         }
-        if trimmed.range(of: #"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, options: .regularExpression) != nil {
+        if trimmed.utf8.contains(64),
+           trimmed.range(of: #"[A-Za-z0-9._%+-]@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#, options: .regularExpression) != nil {
             tags.append("email")
         }
         if trimmed.range(of: #"https?://\S+"#, options: .regularExpression) != nil, !tags.contains("url") {

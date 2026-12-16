@@ -101,7 +101,7 @@ struct IOSSyncSettingsSheet: View {
                     Text("中继服务器地址")
                 } footer: {
                     if draft.relayEnabled && draft.normalizedRelayURL == nil {
-                        Text("请输入有效的 wss:// 或 ws:// 中继地址后生效。")
+                        Text("请输入有效的 wss:// 或 https:// 中继地址。明文 ws:// 和 http:// 仅限本机回环地址。")
                             .foregroundStyle(.orange)
                     } else {
                         Text("所有文字、图片与视频均在本机完成 AES-256-GCM 端到端加密后再转发。")

@@ -7,7 +7,7 @@
     <title>隐私政策 · Privacy Policy — ClipNest 剪存</title>
     <meta
       name="description"
-      content="ClipNest 剪存隐私政策：默认 AES-256-GCM 端到端加密，密钥仅保存在您的 iCloud Keychain，中继仅透传密文，自动屏蔽密码管理器敏感剪贴板，无账号追踪与第三方 SDK。"
+      content="ClipNest 剪存隐私政策：默认 AES-256-GCM 端到端加密，密钥仅保存在您的 iCloud Keychain，中继短期存储密文和路由元数据，自动屏蔽密码管理器敏感剪贴板，无账号追踪与第三方 SDK。"
     />
     <meta property="og:type" content="article" />
     <meta property="og:title" content="ClipNest 隐私政策 · Privacy Policy" />
@@ -18,14 +18,7 @@
     <meta name="theme-color" content="#FAFAFA" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <script>
-      (function () {
-        var t = localStorage.getItem("clipnest-theme");
-        var dark =
-          t === "dark" || (!t && window.matchMedia("(prefers-color-scheme: dark)").matches);
-        if (dark) document.documentElement.classList.add("dark");
-      })();
-    </script>
+    <script src="/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>
@@ -45,15 +38,15 @@
           synced clipboard text, images, and videos on your device with AES-256-GCM before anything
           leaves your Mac or iPhone. Encryption keys are stored solely in your iCloud Keychain (or
           derived from your own passphrase) and never touch any developer server. The optional
-          Cloudflare Workers relay only forwards opaque ciphertext and short-lived encrypted caches
-          and can be self-hosted. ClipNest has no user accounts, no analytics, and no third-party
-          tracking SDKs.
+          Cloudflare Workers relay briefly persists ciphertext and routing metadata and can be
+          self-hosted. ClipNest has no user accounts, no analytics, and no third-party tracking
+          SDKs.
         </p>
         <p>
           <strong>零明文收集与默认端到端加密：</strong
           >剪存（ClipNest）在任何文本、图片或视频离开您的 Mac 或 iPhone 前，均在端侧使用 AES-256-GCM
           完成加密。主密钥仅存放在您的 iCloud Keychain
-          中（或由自定义口令派生），永不上传开发者服务器；可选加密中继仅透传密文且支持完全自托管，无账号体系、无统计追踪、无第三方
+          中（或由自定义口令派生），永不上传开发者服务器；可选加密中继短期存储密文和路由元数据，支持完全自托管，无账号体系、无统计追踪、无第三方
           SDK。
         </p>
         <p>

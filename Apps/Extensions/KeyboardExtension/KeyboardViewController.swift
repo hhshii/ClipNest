@@ -16,17 +16,27 @@ private final class KeyboardViewModel {
     var selectedTab: KeyboardFilterTab = .all
     var toastMessage: String?
 
-    private var store = FileClipStore()
+    private let store = FileClipStore()
     private var toastTask: Task<Void, Never>?
 
+    var nextExpiration: Date? { items.lazy.compactMap(\.expiresAt).min() }
+
     func reload() async {
-        let freshStore = FileClipStore()
-        store = freshStore
-        items = (try? await freshStore.list(
+        let tab = selectedTab
+        let recent = (try? await store.list(
             limit: 30,
             query: nil,
-            pinnedOnly: selectedTab == .pinned
+            pinnedOnly: tab == .pinned
         )) ?? []
+        guard !Task.isCancelled, selectedTab == tab else { return }
+        let now = Date()
+        items = recent.filter { $0.canUseContent(at: now) }
+    }
+
+    func discardExpiredItems() {
+        let now = Date()
+        guard let expiration = nextExpiration, expiration <= now else { return }
+        items.removeAll { !$0.canUseContent(at: now) }
     }
 
     func selectTab(_ tab: KeyboardFilterTab) {
@@ -47,9 +57,12 @@ private final class KeyboardViewModel {
             showToast("剪贴板暂无可收录文本")
             return
         }
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.hasPrefix("clipnest-key:") else {
-            showToast(trimmed.hasPrefix("clipnest-key:") ? "同步密钥不会收录到历史" : "剪贴板暂无可收录文本")
+        guard !ClipItem.isExcludedSecretText(text) else {
+            showToast("同步密钥不会收录到历史")
+            return
+        }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            showToast("剪贴板暂无可收录文本")
             return
         }
 
@@ -65,10 +78,8 @@ private final class KeyboardViewModel {
         )
 
         Task {
-            let freshStore = FileClipStore()
-            self.store = freshStore
             do {
-                let outcome = try await freshStore.upsert(clip)
+                let outcome = try await store.upsert(clip)
                 await reload()
                 switch outcome {
                 case .inserted, .updated:
@@ -110,6 +121,7 @@ private final class KeyboardViewModel {
 final class KeyboardViewController: UIInputViewController {
     private let viewModel = KeyboardViewModel()
     private var hostingController: UIHostingController<KeyboardRootView>?
+    private var appearanceReloadTask: Task<Void, Never>?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -148,9 +160,16 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        Task {
+        viewModel.discardExpiredItems()
+        appearanceReloadTask?.cancel()
+        appearanceReloadTask = Task { [viewModel] in
             await viewModel.reload()
         }
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        appearanceReloadTask?.cancel()
     }
 }
 
@@ -162,6 +181,7 @@ private struct KeyboardRootView: View {
     let onDeleteBackward: () -> Void
 
     var body: some View {
+        let expiration = viewModel.nextExpiration
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 Button(action: onNextKeyboard) {
@@ -243,6 +263,10 @@ private struct KeyboardRootView: View {
                     LazyVStack(spacing: 6) {
                         ForEach(viewModel.items) { item in
                             Button {
+                                guard item.canUseContent() else {
+                                    viewModel.discardExpiredItems()
+                                    return
+                                }
                                 if let text = item.text {
                                     onInsertText(text)
                                     viewModel.showToast("已插入")
@@ -303,8 +327,13 @@ private struct KeyboardRootView: View {
             }
         }
         .animation(.easeInOut(duration: 0.2), value: viewModel.toastMessage)
-        .task {
-            await viewModel.reload()
+        .task(id: expiration) {
+            guard let expiration else { return }
+            while expiration > .now, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(expiration.timeIntervalSinceNow), tolerance: .zero)
+            }
+            guard !Task.isCancelled else { return }
+            viewModel.discardExpiredItems()
         }
     }
 }

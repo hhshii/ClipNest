@@ -11,6 +11,9 @@ public enum ClipContentKind: String, Codable, Hashable, Sendable, CaseIterable {
 }
 
 public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
+    public static let syncKeyPrefix = "clipnest-key:"
+    public static let syncKeyPasteboardLifetime: TimeInterval = 120
+
     public let id: UUID
     public var kind: ClipContentKind
     public var text: String?
@@ -72,7 +75,20 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
 
     public static func isExcludedSecretText(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.lowercased().hasPrefix("clipnest-key:")
+        return trimmed.prefix(syncKeyPrefix.count).lowercased() == syncKeyPrefix
+    }
+
+    public func canUseContent(at now: Date = Date()) -> Bool {
+        if let expiresAt, expiresAt <= now { return false }
+        return text.map { !Self.isExcludedSecretText($0) } ?? true
+    }
+
+    var hasBinaryMedia: Bool {
+        kind == .image || kind == .video || kind == .file
+    }
+
+    func matchesMediaHash(_ data: Data) -> Bool {
+        Self.computeHash(kind: kind, text: text, payloadData: data) == contentHash
     }
 
     public static func computeHash(kind: ClipContentKind, text: String?, payloadData: Data?) -> String {

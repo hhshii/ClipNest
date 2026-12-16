@@ -492,9 +492,11 @@ export function SpatialBridgeHero() {
   const isDark = theme === "dark";
 
   const [scenarioIdx, setScenarioIdx] = useState(0);
-  const [phase, setPhase] = useState(0); // 0 -> 1 inside current scenario
+  const [animatedPhase, setAnimatedPhase] = useState(0);
   const [reducedMotion, setReducedMotion] = useState(false);
+  const phase = reducedMotion ? 0.92 : animatedPhase;
 
+  const heroRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const portElementsRef = useRef<Record<string, HTMLSpanElement | null>>({});
   const elapsedRef = useRef(0);
@@ -542,31 +544,60 @@ export function SpatialBridgeHero() {
     };
   }, [measurePorts, lang]);
 
-  // Autonomous choreography clock (cycles continuously across all 5 scenarios)
   useEffect(() => {
-    if (reducedMotion) {
-      setPhase(0.92);
-      return;
-    }
+    const hero = heroRef.current;
+    if (reducedMotion || !hero) return;
 
-    let rafId = 0;
-    let lastNow = performance.now();
+    let isInViewport = false;
+    let rafId: number | null = null;
+    let lastNow: number | null = null;
+
+    const stopAnimation = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = null;
+      lastNow = null;
+    };
 
     const tick = (now: number) => {
-      const dt = Math.min(64, now - lastNow);
+      rafId = null;
+      if (!isInViewport || document.hidden) {
+        stopAnimation();
+        return;
+      }
+
+      if (lastNow !== null) elapsedRef.current += Math.min(64, now - lastNow);
       lastNow = now;
-      elapsedRef.current += dt;
 
       if (elapsedRef.current >= SCENARIO_DURATION_MS) {
         elapsedRef.current = elapsedRef.current % SCENARIO_DURATION_MS;
         setScenarioIdx((prev) => (prev + 1) % SCENARIOS.length);
       }
-      setPhase(elapsedRef.current / SCENARIO_DURATION_MS);
+      setAnimatedPhase(elapsedRef.current / SCENARIO_DURATION_MS);
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    const syncAnimation = () => {
+      if (!isInViewport || document.hidden) {
+        stopAnimation();
+      } else if (rafId === null) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    const observer = new IntersectionObserver((entries) => {
+      const entry = entries.at(-1);
+      if (!entry) return;
+      isInViewport = entry.isIntersecting;
+      syncAnimation();
+    });
+    observer.observe(hero);
+    document.addEventListener("visibilitychange", syncAnimation);
+    return () => {
+      isInViewport = false;
+      observer.disconnect();
+      document.removeEventListener("visibilitychange", syncAnimation);
+      stopAnimation();
+    };
   }, [reducedMotion]);
 
   const registerPort = (key: string) => (el: HTMLSpanElement | null) => {
@@ -724,7 +755,7 @@ export function SpatialBridgeHero() {
   const primaryHex = toneColor(primaryTone);
 
   return (
-    <div className="relative">
+    <div ref={heroRef} className="relative">
       {/* DESKTOP 3-COLUMN ROUTING TOPOLOGY STAGE (blended seamlessly into page background) */}
       <div
         ref={stageRef}

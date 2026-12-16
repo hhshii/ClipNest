@@ -80,6 +80,7 @@ public actor RelayTransport: SyncTransport {
     }
 
     public func start() async throws {
+        guard session.configuration.identifier == nil else { throw SyncTransportError.invalidEndpoint }
         let wsURL = try Self.makeWebSocketURL(baseURL: baseURL, roomID: roomID, deviceID: deviceID)
         let wsRequest = Self.makeWebSocketRequest(wsURL: wsURL, roomAuthToken: roomAuthToken)
         ensureStream()
@@ -95,6 +96,7 @@ public actor RelayTransport: SyncTransport {
         unansweredPingCount = 0
 
         let initialTask = session.webSocketTask(with: wsRequest)
+        initialTask.delegate = RelayRedirectDelegate.shared
         initialTask.resume()
         webSocketTask = initialTask
         connected = true
@@ -152,9 +154,7 @@ public actor RelayTransport: SyncTransport {
         let trimmedDevice = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRoom.isEmpty,
               !trimmedDevice.isEmpty,
-              var components = URLComponents(url: baseURL, resolvingAgainstBaseURL: false),
-              let host = components.host,
-              !host.isEmpty else {
+              var components = RelayEndpoint.validatedComponents(for: baseURL) else {
             throw SyncTransportError.invalidEndpoint
         }
 
@@ -170,6 +170,7 @@ public actor RelayTransport: SyncTransport {
         }
 
         components.path = "/ws"
+        components.fragment = nil
         components.queryItems = [
             URLQueryItem(name: "room", value: trimmedRoom),
             URLQueryItem(name: "device", value: trimmedDevice),
@@ -182,7 +183,9 @@ public actor RelayTransport: SyncTransport {
 
     public static func makeWebSocketRequest(wsURL: URL, roomAuthToken: String? = nil) -> URLRequest {
         var request = URLRequest(url: wsURL)
-        if let token = roomAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
+        if let scheme = RelayEndpoint.validatedComponents(for: wsURL)?.scheme,
+           scheme == "wss" || scheme == "ws",
+           let token = roomAuthToken?.trimmingCharacters(in: .whitespacesAndNewlines), !token.isEmpty {
             request.setValue(token, forHTTPHeaderField: "X-ClipNest-Room-Auth")
         }
         return request
@@ -296,6 +299,7 @@ public actor RelayTransport: SyncTransport {
 
             totalReconnects += 1
             let nextTask = session.webSocketTask(with: wsRequest)
+            nextTask.delegate = RelayRedirectDelegate.shared
             nextTask.resume()
             webSocketTask = nextTask
             connected = true

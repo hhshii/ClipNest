@@ -17,7 +17,7 @@ export function TermsPage() {
         },
         {
           title: "3. 加密中继与临时密文缓存",
-          body: "当您启用中继通道时，系统仅按匿名房间哈希转发端侧加密后的密文，内存热缓存（最近 20 条，10 分钟过期）与加密媒体块（单文件上限 50 MB，1 小时过期）均仅用于短时跨端接力，不作为长期网盘或备份服务。您也可以随时切换至您自行部署的 Cloudflare Workers 中继。",
+          body: "当您启用中继通道时，系统会按匿名房间标识转发端侧加密后的密文，并为每个房间持久化存储最近最多 20 条密文及相关路由元数据，10 分钟过期。媒体密文单文件上限为 SQLite 16 MiB 或 R2 50 MiB，1 小时过期。这些数据仅用于短时跨端接力，不作为长期网盘或备份服务。您也可以随时切换至您自行部署的 Cloudflare Workers 中继。",
         },
         {
           title: "4. 系统平台与网络环境依赖",
@@ -43,7 +43,7 @@ export function TermsPage() {
         },
         {
           title: "3. Encrypted Relay & Temporary Retention",
-          body: "When Relay sync is enabled, only opaque ciphertext is routed by an anonymous room hash. Short-lived memory caching (up to 20 frames for 10 minutes) and encrypted media blobs (up to 50 MB, expiring after 1 hour) are strictly for transient cross-device handoff—not permanent cloud storage. You may deploy and use your own self-hosted Cloudflare Workers relay at any time.",
+          body: "When Relay sync is enabled, the relay routes device-encrypted ciphertext by anonymous room identifier and persists up to 20 recent encrypted frames and their routing metadata per room for 10 minutes. Encrypted media blobs are limited to 16 MiB each with SQLite or 50 MiB with R2 and expire after 1 hour. This temporary storage is strictly for transient cross-device handoff. You may deploy and use your own self-hosted Cloudflare Workers relay at any time.",
         },
         {
           title: "4. Platform & Network Dependencies",

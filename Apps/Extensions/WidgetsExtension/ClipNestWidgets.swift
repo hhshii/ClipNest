@@ -8,11 +8,21 @@ import WidgetKit
 private struct ClipWidgetEntry: TimelineEntry {
     let date: Date
     let items: [ClipItem]
+
+    var visibleItems: [ClipItem] {
+        let now = max(date, Date())
+        return items.filter { $0.canUseContent(at: now) }
+    }
 }
 
 private struct ClipWidgetProvider: TimelineProvider {
+    private static let store = FileClipStore()
+
     func placeholder(in context: Context) -> ClipWidgetEntry {
-        ClipWidgetEntry(
+        if context.family == .accessoryRectangular {
+            return ClipWidgetEntry(date: Date(), items: [])
+        }
+        return ClipWidgetEntry(
             date: Date(),
             items: [
                 ClipItem(
@@ -25,31 +35,29 @@ private struct ClipWidgetProvider: TimelineProvider {
         )
     }
 
-    func getSnapshot(in context: Context, completion: @escaping (ClipWidgetEntry) -> Void) {
-        let items = Self.loadRecentItemsSync(limit: 6)
-        completion(ClipWidgetEntry(date: Date(), items: items))
+    func getSnapshot(in context: Context, completion: @escaping @Sendable (ClipWidgetEntry) -> Void) {
+        completion(context.isPreview ? placeholder(in: context) : ClipWidgetEntry(date: Date(), items: []))
     }
 
-    func getTimeline(in context: Context, completion: @escaping (Timeline<ClipWidgetEntry>) -> Void) {
-        let items = Self.loadRecentItemsSync(limit: 6)
-        let entry = ClipWidgetEntry(date: Date(), items: items)
-        let nextRefresh = Calendar.current.date(byAdding: .minute, value: 15, to: Date()) ?? Date().addingTimeInterval(900)
-        completion(Timeline(entries: [entry], policy: .after(nextRefresh)))
-    }
-
-    private static func loadRecentItemsSync(limit: Int) -> [ClipItem] {
-        let url = AppGroupConfig.sharedStoreURL()
-        guard let data = try? Data(contentsOf: url) else { return [] }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        guard var items = try? decoder.decode([ClipItem].self, from: data) else { return [] }
-        items.sort { lhs, rhs in
-            if lhs.isPinned != rhs.isPinned {
-                return lhs.isPinned && !rhs.isPinned
-            }
-            return lhs.createdAt > rhs.createdAt
+    func getTimeline(in context: Context, completion: @escaping @Sendable (Timeline<ClipWidgetEntry>) -> Void) {
+        if context.family == .accessoryRectangular {
+            completion(Timeline(entries: [ClipWidgetEntry(date: Date(), items: [])], policy: .never))
+            return
         }
-        return Array(items.prefix(limit))
+        Task {
+            let items = (try? await Self.store.list()) ?? []
+            let now = Date()
+            let nextRefresh = now.addingTimeInterval(900)
+            let expirations = Set(items.compactMap(\.expiresAt).filter { $0 > now })
+            var entries: [ClipWidgetEntry] = []
+            for date in [now] + expirations.sorted() {
+                let visible = Array(items.lazy.filter { $0.canUseContent(at: date) }.prefix(6))
+                if entries.last?.items.map(\.id) != visible.map(\.id) {
+                    entries.append(ClipWidgetEntry(date: date, items: visible))
+                }
+            }
+            completion(Timeline(entries: entries, policy: .after(nextRefresh)))
+        }
     }
 }
 
@@ -85,12 +93,13 @@ private struct ClipNestWidgetEntryView: View {
                 Spacer()
             }
 
-            if let latest = entry.items.first {
+            if let latest = entry.visibleItems.first {
                 Text(latest.displayPreview)
                     .font(.caption2)
                     .lineLimit(2)
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .privacySensitive()
             } else {
                 Text("快捷双向同步")
                     .font(.caption2)
@@ -134,7 +143,8 @@ private struct ClipNestWidgetEntryView: View {
     }
 
     private func mediumOrLargeView(maxItems: Int) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let items = entry.visibleItems.prefix(maxItems)
+        return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Label("剪存", systemImage: "doc.on.clipboard")
                     .font(.subheadline.weight(.semibold))
@@ -163,7 +173,7 @@ private struct ClipNestWidgetEntryView: View {
                 .tint(.teal)
             }
 
-            if entry.items.isEmpty {
+            if items.isEmpty {
                 Spacer()
                 Text("暂无记录，点右上角按钮即可免打开 App 双向同步。")
                     .font(.caption)
@@ -172,7 +182,7 @@ private struct ClipNestWidgetEntryView: View {
                 Spacer()
             } else {
                 VStack(spacing: 5) {
-                    ForEach(entry.items.prefix(maxItems)) { item in
+                    ForEach(items) { item in
                         Button(intent: CopyClipByIDIntent(itemID: item.id)) {
                             HStack(spacing: 6) {
                                 Image(systemName: iconName(for: item))
@@ -194,6 +204,7 @@ private struct ClipNestWidgetEntryView: View {
                             .background(rowBackground, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
                         }
                         .buttonStyle(.plain)
+                        .privacySensitive()
                     }
                 }
                 Spacer(minLength: 0)
@@ -214,7 +225,7 @@ private struct ClipNestWidgetEntryView: View {
             Label("剪存", systemImage: "doc.on.clipboard")
                 .font(.caption2.weight(.semibold))
                 .widgetAccentable()
-            Text(entry.items.first?.displayPreview ?? "轻点同步剪贴板")
+            Text("轻点同步剪贴板")
                 .font(.caption2)
                 .lineLimit(2)
         }

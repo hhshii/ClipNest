@@ -50,16 +50,7 @@ public struct SyncSettings: Codable, Equatable, Hashable, Sendable {
 
     /// Validated Relay base URL parsed from `relayBaseURLString`, if present and syntactically valid.
     public var relayBaseURL: URL? {
-        guard let raw = Self.normalizedURLString(relayBaseURLString),
-              let url = URL(string: raw),
-              let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              let scheme = components.scheme?.lowercased(),
-              ["ws", "wss", "http", "https"].contains(scheme),
-              let host = components.host,
-              !host.isEmpty else {
-            return nil
-        }
-        return url
+        relayBaseURLString.flatMap { RelayEndpoint.baseURL(from: $0) }
     }
 
     public func isChannelEnabled(_ channel: SyncChannelKind) -> Bool {

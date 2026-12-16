@@ -54,10 +54,26 @@ struct PickedMovieTransferable: Transferable {
     }
 }
 
-struct MediaPreviewTarget: Identifiable {
+struct MediaPreviewTarget: Identifiable, Transferable {
     let id = UUID()
     let item: ClipItem
     let fileURL: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(exportedContentType: .image) { (target: Self) in
+            try target.fileForSharing()
+        }
+        .exportingCondition { $0.item.kind == .image && $0.item.canUseContent() }
+        FileRepresentation(exportedContentType: .movie) { (target: Self) in
+            try target.fileForSharing()
+        }
+        .exportingCondition { $0.item.kind == .video && $0.item.canUseContent() }
+    }
+
+    private func fileForSharing() throws -> SentTransferredFile {
+        guard item.canUseContent() else { throw CocoaError(.fileReadNoPermission) }
+        return SentTransferredFile(fileURL)
+    }
 }
 
 struct ToastBanner: Equatable, Identifiable {
@@ -123,25 +139,7 @@ struct IOSSyncPreferences: Equatable {
     }
 
     var normalizedRelayURL: URL? {
-        let trimmed = relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              var components = URLComponents(string: trimmed),
-              let scheme = components.scheme?.lowercased(),
-              let host = components.host,
-              !host.isEmpty else {
-            return nil
-        }
-        switch scheme {
-        case "wss", "ws":
-            break
-        case "https":
-            components.scheme = "wss"
-        case "http":
-            components.scheme = "ws"
-        default:
-            return nil
-        }
-        return components.url
+        RelayEndpoint.baseURL(from: relayURL)
     }
 
     var activeChannelsSummary: String {

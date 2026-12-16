@@ -1,5 +1,6 @@
 import AppKit
 import AVFoundation
+import ClipNestCore
 import Foundation
 import UniformTypeIdentifiers
 
@@ -64,6 +65,8 @@ final class MacClipboardMonitor {
         if let types = pasteboard.types, !Self.ignoredTypes.isDisjoint(with: Set(types)) {
             return
         }
+        let text = pasteboard.string(forType: .string)
+        if let text, ClipItem.isExcludedSecretText(text) { return }
 
         // 1. Check copied file URLs from Finder first (videos or image files).
         if let urls = pasteboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
@@ -81,15 +84,9 @@ final class MacClipboardMonitor {
         }
 
         // 2. Check copied text (skip internal ClipNest pairing keys).
-        if let text = pasteboard.string(forType: .string) {
-            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty, !trimmed.hasPrefix("clipnest-key:") {
-                onLocalCopy?(text)
-                return
-            }
-            if trimmed.hasPrefix("clipnest-key:") {
-                return
-            }
+        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            onLocalCopy?(text)
+            return
         }
 
         // 3. Check copied screenshots / images in pasteboard.

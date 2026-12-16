@@ -7,8 +7,10 @@ struct ContentView: View {
     @State private var viewModel = IOSClipViewModel()
     @State private var showingSettings = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
+    @State private var searchTask: Task<Void, Never>?
 
     var body: some View {
+        let expiration = viewModel.nextExpiration
         NavigationStack {
             List {
                 if viewModel.keyMismatchWarning {
@@ -167,15 +169,21 @@ struct ContentView: View {
             .onChange(of: scenePhase) { _, newPhase in
                 viewModel.handleScenePhaseChange(to: newPhase)
             }
-            .onChange(of: viewModel.searchText) {
-                Task { await viewModel.reload() }
+            .onChange(of: viewModel.searchText) { _, query in
+                searchTask?.cancel()
+                searchTask = Task { await viewModel.reload(forSearch: query) }
+            }
+            .onDisappear {
+                searchTask?.cancel()
             }
             .sensoryFeedback(.success, trigger: viewModel.successFeedbackCount)
             .sensoryFeedback(.selection, trigger: viewModel.selectionFeedbackCount)
             .sensoryFeedback(.warning, trigger: viewModel.warningFeedbackCount)
             .sheet(item: $viewModel.previewTarget) { target in
-                MediaPreviewSheet(target: target) {
-                    viewModel.copy(target.item)
+                if target.item.canUseContent() {
+                    MediaPreviewSheet(target: target) {
+                        viewModel.copy(target.item)
+                    }
                 }
             }
             .sheet(isPresented: $showingSettings) {
@@ -193,6 +201,14 @@ struct ContentView: View {
                     }
                 )
             }
+        }
+        .task(id: expiration) {
+            guard let expiration else { return }
+            while expiration > .now, !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(expiration.timeIntervalSinceNow), tolerance: .zero)
+            }
+            guard !Task.isCancelled else { return }
+            viewModel.discardExpiredContent()
         }
     }
 
