@@ -31,6 +31,10 @@ struct CategoryFilterBar: View {
                         .font(.subheadline.weight(.semibold))
                         .foregroundStyle(isSelected ? Color(.systemBackground) : .secondary)
                         .scaleEffect(isSelected && !reduceMotion ? 1.02 : 1.0)
+                        .animation(
+                            ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
+                            value: isSelected
+                        )
                         .frame(maxWidth: .infinity)
                         .frame(height: 34)
                         .background {
@@ -54,10 +58,6 @@ struct CategoryFilterBar: View {
                         }
                         .padding(.vertical, 5)
                         .contentShape(Rectangle())
-                        .animation(
-                            ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
-                            value: isSelected
-                        )
                 }
                 .buttonStyle(ScalePressButtonStyle(pressedScale: 0.94, pressedOpacity: 0.92))
                 .hoverEffect(.highlight)

@@ -10,13 +10,20 @@ struct IOSSyncSettingsSheet: View {
     @State private var showDebugSection = false
     @State private var copiedTarget: CopiedTarget?
     @State private var feedbackTrigger = 0
+    @State private var warningTrigger = 0
     @State private var selectionTrigger = 0
     @State private var isCleaningICloud = false
     @State private var cleanupFeedback: CleanupFeedback?
     @State private var expandedChannels: Set<SyncChannelKind> = []
 
     private struct InlineFeedback: Equatable, Identifiable {
+        enum Tone: Equatable {
+            case success
+            case warning
+        }
+
         let id = UUID()
+        let tone: Tone
         let message: String
     }
 
@@ -286,6 +293,11 @@ struct IOSSyncSettingsSheet: View {
                                 Text(roomFingerprint)
                                     .font(.callout.monospaced())
                                     .foregroundStyle(isCopied ? Color.green : .secondary)
+                                    .contentTransition(.opacity)
+                                    .animation(
+                                        ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
+                                        value: roomFingerprint
+                                    )
                                 Image(systemName: isCopied ? "checkmark" : "doc.on.doc")
                                     .font(.caption.weight(.semibold))
                                     .foregroundStyle(isCopied ? Color.green : Color.accentColor)
@@ -621,18 +633,23 @@ struct IOSSyncSettingsSheet: View {
                 } footer: {
                     VStack(alignment: .leading, spacing: 8) {
                         if let inlineFeedback {
-                            Label(inlineFeedback.message, systemImage: "checkmark.circle.fill")
-                                .font(.footnote.weight(.medium))
-                                .foregroundStyle(.green)
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .background(Color.green.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
-                                .overlay {
-                                    RoundedRectangle(cornerRadius: 10)
-                                        .strokeBorder(Color.green.opacity(0.24), lineWidth: 0.75)
-                                }
-                                .id(inlineFeedback.id)
-                                .transition(ClipTransition.banner(reduceMotion: reduceMotion, edge: .top))
+                            let isWarning = inlineFeedback.tone == .warning
+                            let bannerColor: Color = isWarning ? .orange : .green
+                            Label(
+                                inlineFeedback.message,
+                                systemImage: isWarning ? "exclamationmark.triangle.fill" : "checkmark.circle.fill"
+                            )
+                            .font(.footnote.weight(.medium))
+                            .foregroundStyle(bannerColor)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(bannerColor.opacity(0.11), in: RoundedRectangle(cornerRadius: 10))
+                            .overlay {
+                                RoundedRectangle(cornerRadius: 10)
+                                    .strokeBorder(bannerColor.opacity(0.24), lineWidth: 0.75)
+                            }
+                            .id(inlineFeedback.id)
+                            .transition(ClipTransition.banner(reduceMotion: reduceMotion, edge: .top))
                         }
                         Text("若 Mac 与 iPhone / iPad 的「房间指纹」不一致，在两端输入相同口令，或一端复制密钥、另一端点击粘贴导入即可立即互通。")
                     }
@@ -749,6 +766,7 @@ struct IOSSyncSettingsSheet: View {
                 }
             }
             .sensoryFeedback(.success, trigger: feedbackTrigger)
+            .sensoryFeedback(.warning, trigger: warningTrigger)
             .sensoryFeedback(.selection, trigger: selectionTrigger)
             .onAppear {
                 if draft.relayEnabled && draft.normalizedRelayURL == nil {
@@ -839,6 +857,14 @@ struct IOSSyncSettingsSheet: View {
     private func applyPassphraseIfValid() {
         let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard trimmed.count >= E2EECrypto.minimumPassphraseLength else {
+            warningTrigger += 1
+            showInlineFeedback(
+                "同步口令至少需要 \(E2EECrypto.minimumPassphraseLength) 位字符",
+                tone: .warning
+            )
+            return
+        }
         onApplyPassphrase(trimmed)
         withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
             passphrase = ""
@@ -854,9 +880,9 @@ struct IOSSyncSettingsSheet: View {
         showInlineFeedback(message)
     }
 
-    private func showInlineFeedback(_ message: String) {
+    private func showInlineFeedback(_ message: String, tone: InlineFeedback.Tone = .success) {
         withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
-            inlineFeedback = InlineFeedback(message: message)
+            inlineFeedback = InlineFeedback(tone: tone, message: message)
         }
     }
 

@@ -311,7 +311,15 @@ private final class TactileControlButton: UIButton {
     override var isHighlighted: Bool {
         didSet {
             guard oldValue != isHighlighted else { return }
-            pressAnimator?.stopAnimation(true)
+            if pressAnimator?.isRunning == true, let pres = layer.presentation() {
+                let presTransform = pres.affineTransform()
+                let presAlpha = pres.opacity
+                pressAnimator?.stopAnimation(true)
+                transform = presTransform
+                alpha = CGFloat(presAlpha)
+            } else {
+                pressAnimator?.stopAnimation(true)
+            }
             let reduceMotion = UIAccessibility.isReduceMotionEnabled
             let targetTransform: CGAffineTransform = (isHighlighted && !reduceMotion)
                 ? CGAffineTransform(scaleX: 0.86, y: 0.86)
@@ -754,7 +762,13 @@ private final class XPhotoHeroViewController: UIViewController, UIScrollViewDele
     }
 
     private func animateHighResSharpness(to alpha: CGFloat, duration: TimeInterval) {
-        sharpnessAnimator?.stopAnimation(true)
+        if sharpnessAnimator?.isRunning == true, let pres = highResImageView.layer.presentation() {
+            let presAlpha = pres.opacity
+            sharpnessAnimator?.stopAnimation(true)
+            highResImageView.alpha = CGFloat(presAlpha)
+        } else {
+            sharpnessAnimator?.stopAnimation(true)
+        }
         let anim = UIViewPropertyAnimator(duration: duration, curve: .easeInOut) {
             self.highResImageView.alpha = alpha
         }
@@ -919,6 +933,7 @@ private final class XPhotoHeroViewController: UIViewController, UIScrollViewDele
                 performReturnToOriginDismiss(initialVelocity: visualVelocity)
             } else {
                 isDraggingToDismiss = false
+                needsPostOpenFrameSync = false
                 normalizeContainerTransformToFrame()
                 let fullRect = fittedFullRect(for: activeImage?.size)
                 let springVelocity = normalizedSpringVelocity(
@@ -933,6 +948,7 @@ private final class XPhotoHeroViewController: UIViewController, UIScrollViewDele
                 animator.addAnimations {
                     self.clipContainer.frame = fullRect
                     self.layoutClipContainerChildren()
+                    self.clipContainer.alpha = 1
                     self.clipContainer.layer.cornerRadius = 0
                     self.clipContainer.layer.borderWidth = 0
                     self.backdropView.alpha = 1
@@ -1163,6 +1179,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
     private var videoDurationSeconds: Double = 0
     private var isVideoReadyForDisplay = false
     private var isPlaying = false
+    private var hasUserControlledPlayback = false
     private var isMuted = false
     private var isScrubbing = false
     private var wasPlayingBeforeScrub = false
@@ -1626,7 +1643,6 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
         guard !isDismissing else { return }
         if hasStartedOpenAnimation {
             animateVideoLayerAlpha(to: 1, duration: 0.20)
-            player?.play()
         }
     }
 
@@ -1758,7 +1774,9 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
         if isVideoReadyForDisplay {
             animateVideoLayerAlpha(to: 1, duration: 0.20)
         }
-        player?.play()
+        if !hasUserControlledPlayback {
+            player?.play()
+        }
 
         setControlsChromeVisible(true, immersiveTap: false)
     }
@@ -1788,7 +1806,13 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
     }
 
     private func animateVideoLayerAlpha(to alpha: CGFloat, duration: TimeInterval) {
-        videoFadeAnimator?.stopAnimation(true)
+        if videoFadeAnimator?.isRunning == true, let pres = playerLayerView.layer.presentation() {
+            let presAlpha = pres.opacity
+            videoFadeAnimator?.stopAnimation(true)
+            playerLayerView.alpha = CGFloat(presAlpha)
+        } else {
+            videoFadeAnimator?.stopAnimation(true)
+        }
         let anim = UIViewPropertyAnimator(duration: duration, curve: .easeOut) {
             self.playerLayerView.alpha = alpha
         }
@@ -1799,7 +1823,15 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
     private func setControlsChromeVisible(_ visible: Bool, immersiveTap: Bool) {
         onChromeStateChanged(visible, immersiveTap)
 
-        controlsAnimator?.stopAnimation(true)
+        if controlsAnimator?.isRunning == true, let pres = controlsBarContainer.layer.presentation() {
+            let presAlpha = pres.opacity
+            let presTransform = pres.affineTransform()
+            controlsAnimator?.stopAnimation(true)
+            controlsBarContainer.alpha = CGFloat(presAlpha)
+            controlsBarContainer.transform = presTransform
+        } else {
+            controlsAnimator?.stopAnimation(true)
+        }
         controlsBarContainer.isUserInteractionEnabled = visible
         let duration: TimeInterval = visible ? (reduceMotion ? 0.16 : 0.28) : (reduceMotion ? 0.14 : 0.18)
         let anim: UIViewPropertyAnimator
@@ -1973,6 +2005,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
                 performReturnToOriginDismiss(initialVelocity: visualVelocity)
             } else {
                 isDraggingToDismiss = false
+                needsPostOpenFrameSync = false
                 normalizeContainerTransformToFrame()
                 let fullRect = fittedFullRect(for: videoDisplaySize)
                 let springVelocity = normalizedSpringVelocity(
@@ -1987,6 +2020,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
                 animator.addAnimations {
                     self.clipContainer.frame = fullRect
                     self.layoutClipContainerChildren()
+                    self.clipContainer.alpha = 1
                     self.clipContainer.layer.cornerRadius = 0
                     self.clipContainer.layer.borderWidth = 0
                     self.backdropView.alpha = 1
@@ -1994,6 +2028,9 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
                     self.bottomScrimView.alpha = 0
                     self.sizeBadgePill.alpha = 0
                     self.sizeBadgePill.transform = Self.hiddenBadgeTransform
+                    if self.isVideoReadyForDisplay {
+                        self.playerLayerView.alpha = 1
+                    }
                 }
                 animator.addCompletion { [weak self] position in
                     guard let self, position == .end, !self.isDismissing, !self.isDraggingToDismiss else { return }
@@ -2040,6 +2077,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
 
     @objc private func togglePlayPause() {
         guard let player else { return }
+        hasUserControlledPlayback = true
         if isPlaying {
             player.pause()
         } else {
@@ -2075,6 +2113,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
     }
 
     @objc private func scrubberTouchDown() {
+        hasUserControlledPlayback = true
         isScrubbing = true
         wasPlayingBeforeScrub = isPlaying
         player?.pause()

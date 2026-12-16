@@ -84,13 +84,13 @@ final class IOSClipViewModel {
 
     @ObservationIgnored private var coordinator: SyncCoordinator
     @ObservationIgnored private var cloudKitTransport: CloudKitTransport?
-    @ObservationIgnored private var toastTask: Task<Void, Never>?
-    @ObservationIgnored private var copiedResetTask: Task<Void, Never>?
-    @ObservationIgnored private var deferredPromotionTasks: [UUID: Task<Void, Never>] = [:]
+    @ObservationIgnored nonisolated(unsafe) private var toastTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var copiedResetTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var deferredPromotionTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var pendingPromotedItems: [UUID: ClipItem] = [:]
-    @ObservationIgnored private var statusPollTask: Task<Void, Never>?
-    @ObservationIgnored private var intentObserver: NSObjectProtocol?
-    @ObservationIgnored private var iCloudPolicyObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var statusPollTask: Task<Void, Never>?
+    @ObservationIgnored nonisolated(unsafe) private var intentObserver: NSObjectProtocol?
+    @ObservationIgnored nonisolated(unsafe) private var iCloudPolicyObserver: NSObjectProtocol?
     @ObservationIgnored private var lastHandledPasteboardChangeCount: Int
     @ObservationIgnored private var lastLocalUserCopyAt: Date?
     @ObservationIgnored private var isCapturingPasteboard = false
@@ -306,6 +306,21 @@ final class IOSClipViewModel {
             MainActor.assumeIsolated {
                 self?.reconcileICloudSettingsFromCloud()
             }
+        }
+    }
+
+    deinit {
+        if let intentObserver {
+            NotificationCenter.default.removeObserver(intentObserver)
+        }
+        if let iCloudPolicyObserver {
+            NotificationCenter.default.removeObserver(iCloudPolicyObserver)
+        }
+        statusPollTask?.cancel()
+        toastTask?.cancel()
+        copiedResetTask?.cancel()
+        for task in deferredPromotionTasks.values {
+            task.cancel()
         }
     }
 

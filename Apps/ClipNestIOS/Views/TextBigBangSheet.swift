@@ -220,28 +220,20 @@ struct TextBigBangSheet: View {
                             Text(mode.title)
                                 .font(.subheadline.weight(isSelected ? .semibold : .medium))
                                 .foregroundStyle(isSelected ? .white : .secondary)
+                                .animation(
+                                    ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
+                                    value: isSelected
+                                )
                                 .padding(.horizontal, 13)
                                 .padding(.vertical, 7)
                                 .background {
                                     if isSelected {
-                                        Capsule()
-                                            .fill(Color.accentColor)
-                                            .shadow(
-                                                color: Color.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.24),
-                                                radius: 6,
-                                                x: 0,
-                                                y: 2
-                                            )
-                                            .matchedGeometryEffect(id: "bigbang-mode-pill", in: modePillNamespace)
+                                        modePillBackground
                                     }
                                 }
                                 .contentShape(Capsule())
                         }
                         .buttonStyle(ScalePressButtonStyle(pressedScale: 0.94))
-                        .animation(
-                            ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
-                            value: isSelected
-                        )
                     }
                 }
                 .padding(3)
@@ -253,6 +245,10 @@ struct TextBigBangSheet: View {
                             lineWidth: 0.75
                         )
                 }
+                .animation(
+                    ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion),
+                    value: displayMode
+                )
             }
 
             if contentOverflowsViewport {
@@ -300,6 +296,25 @@ struct TextBigBangSheet: View {
             ClipMotion.adaptive(ClipMotion.tactile, reduceMotion: reduceMotion),
             value: isSwipeLockEnabled
         )
+    }
+
+    @ViewBuilder
+    private var modePillBackground: some View {
+        let capsule = Capsule()
+            .fill(Color.accentColor)
+            .shadow(
+                color: Color.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.24),
+                radius: 6,
+                x: 0,
+                y: 2
+            )
+        if reduceMotion {
+            capsule
+                .transition(.opacity)
+        } else {
+            capsule
+                .matchedGeometryEffect(id: "bigbang-mode-pill", in: modePillNamespace)
+        }
     }
 
     private func switchDisplayMode(to newMode: BigBangDisplayMode) {

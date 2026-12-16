@@ -185,16 +185,18 @@ struct LiquidGlassDock: View {
             }
             .font(.subheadline.weight(.semibold))
             .frame(width: 18, height: 18)
+            .opacity(isActive ? 0.88 : 1.0)
+            .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: shouldReduceMotion), value: isActive)
 
             Text(title)
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(isActive ? .secondary : .primary)
+                .opacity(isActive ? 0.78 : 1.0)
+                .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: shouldReduceMotion), value: isActive)
         }
-        .opacity(isActive ? 0.78 : 1.0)
         .frame(minWidth: 112, minHeight: barHeight)
         .padding(.horizontal, 10)
         .contentShape(Rectangle())
-        .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: shouldReduceMotion), value: isActive)
     }
 
     private func toastAccent(for tone: ToastBanner.Tone) -> Color {

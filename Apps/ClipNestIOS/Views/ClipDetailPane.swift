@@ -444,6 +444,7 @@ struct ClipDetailPane: View {
 
     private func imageStage(for item: ClipItem) -> some View {
         let hasImage = previewImage != nil
+        let isPendingDownload = item.localMediaFileName == nil && item.remoteBlobID != nil
         return VStack(spacing: 12) {
             Button {
                 onPreviewMedia(item)
@@ -464,15 +465,21 @@ struct ClipDetailPane: View {
                         RoundedRectangle(cornerRadius: ClipMetrics.cardRadius)
                             .fill(Color(.tertiarySystemFill))
                             .frame(height: 240)
-                        if item.localMediaFileName == nil && item.remoteBlobID != nil {
-                            ProgressView("正在加载图片…")
-                                .transition(.opacity)
-                        } else {
-                            Image(systemName: "photo")
-                                .font(.largeTitle)
-                                .foregroundStyle(.secondary)
-                                .transition(.opacity)
+                        ZStack {
+                            if isPendingDownload {
+                                ProgressView("正在加载图片…")
+                                    .transition(ClipTransition.pop(reduceMotion: reduceMotion))
+                            } else {
+                                Image(systemName: "photo")
+                                    .font(.largeTitle)
+                                    .foregroundStyle(.secondary)
+                                    .transition(ClipTransition.pop(reduceMotion: reduceMotion))
+                            }
                         }
+                        .animation(
+                            ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion),
+                            value: isPendingDownload
+                        )
                     }
                 }
                 .animation(
