@@ -62,6 +62,7 @@ final class MacAppViewModel {
     var showingSettings = false
     var roomFingerprint: String
     var runtimeStatus = SyncRuntimeStatus(lanConnected: false, relayConnected: false, cloudKitAvailable: false)
+    var iCloudDiagnostics = ICloudDiagnostics()
     var keyMismatchWarning = false
 
     var nextExpiration: Date? { items.lazy.compactMap(\.expiresAt).min() }
@@ -133,6 +134,7 @@ final class MacAppViewModel {
             Task { @MainActor in
                 do {
                     let report = try await self.coordinator.captureLocalText(text)
+                    await self.refreshRuntimeStatus()
                     self.statusText = self.deliveryStatusText(for: report, mediaPrefix: nil)
                     if !report.realtimeChannelsUsed.isEmpty || report.archivedToCloudKit {
                         syncLogger.info("Synced local text (room=\(self.roomFingerprint, privacy: .private))")
@@ -144,7 +146,6 @@ final class MacAppViewModel {
                     syncLogger.error("Failed to capture/sync local text: \(error.localizedDescription, privacy: .public)")
                 }
                 await self.reload()
-                await self.refreshRuntimeStatus()
             }
         }
 
@@ -159,6 +160,7 @@ final class MacAppViewModel {
                         fileName: media.fileName,
                         mimeType: media.mimeType
                     )
+                    await self.refreshRuntimeStatus()
                     self.statusText = self.deliveryStatusText(for: report, mediaPrefix: "图片")
                     if !report.realtimeChannelsUsed.isEmpty || report.archivedToCloudKit {
                         syncLogger.info("Synced local image (\(media.data.count) B)")
@@ -170,7 +172,6 @@ final class MacAppViewModel {
                     syncLogger.error("Failed to capture/sync local image: \(error.localizedDescription, privacy: .public)")
                 }
                 await self.reload()
-                await self.refreshRuntimeStatus()
             }
         }
 
@@ -253,17 +254,77 @@ final class MacAppViewModel {
 
     private func deliveryStatusText(for report: SyncDeliveryReport, mediaPrefix: String?) -> String {
         var channels = report.realtimeChannelsUsed.map { $0.rawValue.uppercased() }.sorted()
+        let prefix = mediaPrefix ?? ""
         if report.archivedToCloudKit {
+            if channels.isEmpty {
+                return "\(prefix)iCloud 上传：\(iCloudDiagnostics.lastUploadResult)"
+            }
             channels.append("iCloud")
         }
-        let prefix = mediaPrefix ?? ""
         if !channels.isEmpty {
             return "\(prefix)已同步至 \(channels.joined(separator: "+"))"
+        }
+        if let cloudError = report.cloudError, !cloudError.isEmpty {
+            return "\(prefix)iCloud 上传失败：\(cloudError)"
         }
         if !hasAnySyncChannelEnabled {
             return "\(prefix)已保存到本地（仅本地模式）"
         }
         return "\(prefix)已保存到本地（等待通道连接）"
+    }
+
+    func pullFromCloudNow() {
+        Task {
+            guard let activeCloudKit = cloudKitTransport else {
+                statusText = "请先开启 iCloud 云端同步"
+                return
+            }
+            statusText = "正在从 iCloud 拉取…"
+            let beforeIDs = Set(items.map(\.id))
+            let expectedRoom = (try? crypto.deriveRoomID())?.lowercased()
+            do {
+                let report = try await activeCloudKit.pullRecentWithReport(limit: 20)
+                var otherRoomCount = 0
+                for env in report.envelopes where env.senderDeviceID != deviceID {
+                    if let expectedRoom, env.roomID.lowercased() != expectedRoom {
+                        otherRoomCount += 1
+                        continue
+                    }
+                    await coordinator.handleIncoming(envelope: env, via: .cloudKit)
+                }
+                await reload()
+                await refreshRuntimeStatus()
+                let imported = items.filter { !beforeIDs.contains($0.id) }.count
+                if imported > 0 {
+                    statusText = "iCloud 拉取成功：新增 \(imported) 条（KVS \(report.kvsCount) · CK \(report.cloudKitCount)）"
+                } else if otherRoomCount > 0 {
+                    statusText = "iCloud 发现 \(otherRoomCount) 条但房间指纹不一致（本机 \(roomFingerprint)）"
+                } else {
+                    let ckDesc = report.cloudKitError.map { " · \($0)" } ?? ""
+                    statusText = "iCloud 拉取：KVS \(report.kvsCount) 条 · CK \(report.cloudKitCount) 条\(ckDesc)（无新条目）"
+                }
+            } catch {
+                await refreshRuntimeStatus()
+                statusText = "iCloud 拉取失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    func copyICloudDiagnostics() {
+        let text = """
+        [ClipNest Mac iCloud 诊断]
+        房间指纹: \(roomFingerprint)
+        通道: \(activeChannelsSummary)
+        账户: \(iCloudDiagnostics.accountStatus)
+        KVS 键数: \(iCloudDiagnostics.kvsKeyCount)
+        最近上传: \(iCloudDiagnostics.lastUploadResult)
+        最近拉取: \(iCloudDiagnostics.lastPullResult)
+        """
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+        monitor.markCurrentPasteboardHandled()
+        statusText = "已复制 iCloud 诊断信息"
     }
 
     func setChannelEnabled(_ channel: SyncChannelKind, _ enabled: Bool) {
@@ -521,6 +582,11 @@ final class MacAppViewModel {
     func refreshRuntimeStatus() async {
         runtimeStatus = await coordinator.runtimeStatus()
         roomFingerprint = crypto.roomFingerprint()
+        if let activeCloudKit = cloudKitTransport {
+            iCloudDiagnostics = await activeCloudKit.diagnostics()
+        } else {
+            iCloudDiagnostics = ICloudDiagnostics(accountStatus: "已关闭")
+        }
     }
 
     private func restartCoordinator(with prefs: MacSyncPreferences, statusMessage: String) {
@@ -1128,11 +1194,41 @@ private struct MacSyncSettingsView: View {
                 ChannelSettingCard(
                     icon: "icloud",
                     title: "iCloud 云端同步 (CloudKit)",
-                    subtitle: "私有云端归档与多设备历史恢复",
+                    subtitle: "私有云端实时 KVS 与多设备历史恢复",
                     statusLabel: cloudKitStatus.0,
                     statusColor: cloudKitStatus.1,
                     isOn: cloudKitBinding
-                )
+                ) {
+                    if viewModel.cloudKitEnabled {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("账户：\(viewModel.iCloudDiagnostics.accountStatus) · KVS \(viewModel.iCloudDiagnostics.kvsKeyCount) 条")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                            Text("上传：\(viewModel.iCloudDiagnostics.lastUploadResult)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            Text("拉取：\(viewModel.iCloudDiagnostics.lastPullResult)")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                            HStack(spacing: 8) {
+                                Button("立即拉取") {
+                                    viewModel.pullFromCloudNow()
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+
+                                Button("复制诊断") {
+                                    viewModel.copyICloudDiagnostics()
+                                }
+                                .buttonStyle(.borderless)
+                                .font(.caption2)
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                }
 
                 if !viewModel.hasAnySyncChannelEnabled {
                     Label("所有连接方式已关闭，当前仅在本地保存剪贴板历史。", systemImage: "internaldrive")

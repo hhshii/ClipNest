@@ -4,9 +4,59 @@ import OSLog
 
 private let iCloudLogger = Logger(subsystem: "app.fawen.clipnest", category: "icloud-sync")
 
+public struct ICloudDiagnostics: Equatable, Sendable {
+    public let accountStatus: String
+    public let kvsKeyCount: Int
+    public let cloudKitAvailable: Bool
+    public let lastUploadTime: Date?
+    public let lastUploadResult: String
+    public let lastPullTime: Date?
+    public let lastPullResult: String
+
+    public init(
+        accountStatus: String = "未启动",
+        kvsKeyCount: Int = 0,
+        cloudKitAvailable: Bool = false,
+        lastUploadTime: Date? = nil,
+        lastUploadResult: String = "尚未上传",
+        lastPullTime: Date? = nil,
+        lastPullResult: String = "尚未拉取"
+    ) {
+        self.accountStatus = accountStatus
+        self.kvsKeyCount = kvsKeyCount
+        self.cloudKitAvailable = cloudKitAvailable
+        self.lastUploadTime = lastUploadTime
+        self.lastUploadResult = lastUploadResult
+        self.lastPullTime = lastPullTime
+        self.lastPullResult = lastPullResult
+    }
+}
+
+public struct ICloudPullReport: Sendable {
+    public let envelopes: [SyncEnvelope]
+    public let kvsCount: Int
+    public let cloudKitCount: Int
+    public let kvsSyncOK: Bool
+    public let cloudKitError: String?
+
+    public init(
+        envelopes: [SyncEnvelope],
+        kvsCount: Int,
+        cloudKitCount: Int,
+        kvsSyncOK: Bool,
+        cloudKitError: String?
+    ) {
+        self.envelopes = envelopes
+        self.kvsCount = kvsCount
+        self.cloudKitCount = cloudKitCount
+        self.kvsSyncOK = kvsSyncOK
+        self.cloudKitError = cloudKitError
+    }
+}
+
 /// Phase 3 transport: zero-schema Apple iCloud sync powered by E2EE per-message
 /// `NSUbiquitousKeyValueStore` (instant push across macOS/iOS, zero Dev/Prod environment split)
-/// backed by best-effort CloudKit Custom Zone archival.
+/// backed by best-effort CloudKit Custom Zone archival, with full upload/pull diagnostics.
 public actor CloudKitTransport: SyncTransport {
     public nonisolated let channel: SyncChannelKind = .cloudKit
 
@@ -30,6 +80,12 @@ public actor CloudKitTransport: SyncTransport {
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
 
+    private var accountStatusText = "未启动"
+    private var lastUploadTime: Date?
+    private var lastUploadResult = "尚未上传"
+    private var lastPullTime: Date?
+    private var lastPullResult = "尚未拉取"
+
     public init(
         containerIdentifier: String = AppGroupConfig.iCloudContainerID,
         keyValueStore: NSUbiquitousKeyValueStore = .default
@@ -48,18 +104,32 @@ public actor CloudKitTransport: SyncTransport {
         isStarted
     }
 
+    public func diagnostics() async -> ICloudDiagnostics {
+        let count = kvs.dictionaryRepresentation.keys.filter { $0.hasPrefix(Self.kvsKeyPrefix) }.count
+        return ICloudDiagnostics(
+            accountStatus: accountStatusText,
+            kvsKeyCount: count,
+            cloudKitAvailable: cloudKitAvailable,
+            lastUploadTime: lastUploadTime,
+            lastUploadResult: lastUploadResult,
+            lastPullTime: lastPullTime,
+            lastPullResult: lastPullResult
+        )
+    }
+
     public func start() async throws {
         ensureStream()
 
-        // Register real-time external change observer on iCloud KVS.
         if kvsObserver == nil {
             kvsObserver = NotificationCenter.default.addObserver(
                 forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
                 object: kvs,
                 queue: nil
-            ) { [weak self] _ in
+            ) { [weak self] notification in
+                let reason = notification.userInfo?[NSUbiquitousKeyValueStoreChangeReasonKey] as? Int
+                let keysCount = (notification.userInfo?[NSUbiquitousKeyValueStoreChangedKeysKey] as? [String])?.count ?? 0
                 Task {
-                    await self?.ingestKVSEnvelopes(emitAll: false)
+                    await self?.handleKVSExternalChange(reason: reason, changedKeyCount: keysCount)
                 }
             }
         }
@@ -68,14 +138,31 @@ public actor CloudKitTransport: SyncTransport {
         let hasUbiquityToken = FileManager.default.ubiquityIdentityToken != nil
 
         var ckOK = false
+        var ckStatusLabel = ""
         do {
             let container = CKContainer(identifier: containerIdentifier)
             let status = try await container.accountStatus()
-            ckOK = (status == .available)
+            switch status {
+            case .available:
+                ckOK = true
+                ckStatusLabel = "CloudKit 可用"
+            case .noAccount:
+                ckStatusLabel = "未登录 iCloud"
+            case .restricted:
+                ckStatusLabel = "iCloud 受限"
+            case .temporarilyUnavailable:
+                ckStatusLabel = "iCloud 暂时不可用"
+            case .couldNotDetermine:
+                ckStatusLabel = "iCloud 状态未知"
+            @unknown default:
+                ckStatusLabel = "iCloud 状态(\(status.rawValue))"
+            }
         } catch {
+            ckStatusLabel = "CloudKit 检测失败(\(Self.shortError(error)))"
             iCloudLogger.warning("CloudKit accountStatus check failed: \(error.localizedDescription, privacy: .public)")
         }
         cloudKitAvailable = ckOK
+        accountStatusText = "\(ckStatusLabel) · KVS \(kvsSynced ? "就绪" : "未同步") · Token \(hasUbiquityToken ? "有" : "无")"
 
         guard ckOK || hasUbiquityToken || kvsSynced else {
             isStarted = false
@@ -83,15 +170,15 @@ public actor CloudKitTransport: SyncTransport {
         }
 
         isStarted = true
-        iCloudLogger.info("iCloud transport started (kvsSynced=\(kvsSynced, privacy: .public), ubiquity=\(hasUbiquityToken, privacy: .public), cloudKit=\(ckOK, privacy: .public))")
+        iCloudLogger.info("iCloud transport started: \(self.accountStatusText, privacy: .public)")
 
-        // Immediately emit any envelopes already present in iCloud KVS.
         await ingestKVSEnvelopes(emitAll: false)
     }
 
     public func stop() async {
         isStarted = false
         cloudKitAvailable = false
+        accountStatusText = "已关闭"
         if let observer = kvsObserver {
             NotificationCenter.default.removeObserver(observer)
             kvsObserver = nil
@@ -102,55 +189,83 @@ public actor CloudKitTransport: SyncTransport {
     }
 
     public func send(_ envelope: SyncEnvelope) async throws {
-        guard isStarted else { throw SyncTransportError.notConnected }
+        guard isStarted else {
+            lastUploadTime = Date()
+            lastUploadResult = "失败：iCloud 通道未启动（\(accountStatusText)）"
+            throw SyncTransportError.notConnected
+        }
 
-        var delivered = false
         let encoded = try encoder.encode(envelope)
+        var kvsPart: String
+        var kvsDelivered = false
 
-        // 1. Primary zero-schema real-time iCloud path: per-message E2EE key in NSUbiquitousKeyValueStore.
         if encoded.count <= Self.maxSingleEnvelopeBytes {
             seenMessageIDs.insert(envelope.messageID)
             let key = Self.kvsKeyPrefix + envelope.messageID.uuidString.lowercased()
             kvs.set(encoded, forKey: key)
             pruneKVSKeys()
-            _ = kvs.synchronize()
-            delivered = true
-            iCloudLogger.info("Saved envelope \(envelope.messageID.uuidString, privacy: .public) (\(encoded.count) B) to iCloud KVS")
+            let synced = kvs.synchronize()
+            kvsDelivered = synced
+            kvsPart = synced ? "KVS 成功(\(Self.formatBytes(encoded.count)))" : "KVS synchronize=false"
+        } else {
+            kvsPart = "KVS 跳过(超 \(Self.maxSingleEnvelopeBytes / 1024)KB)"
         }
 
-        // 2. Best-effort durable CloudKit Custom Zone save (no index requirement).
+        var ckPart: String
+        var ckDelivered = false
         if cloudKitAvailable {
             do {
                 try await saveToCloudKitCustomZone(envelope)
-                delivered = true
+                ckDelivered = true
+                ckPart = "CK 成功"
             } catch {
-                iCloudLogger.warning("CloudKit custom-zone save skipped/failed: \(error.localizedDescription, privacy: .public)")
+                ckPart = "CK 失败(\(Self.shortError(error)))"
+                iCloudLogger.warning("CloudKit custom-zone save failed: \(error.localizedDescription, privacy: .public)")
             }
+        } else {
+            ckPart = "CK 不可用"
         }
 
-        guard delivered else {
-            throw SyncTransportError.sendFailed("iCloud 传输失败或内容超过 iCloud 单条大小上限")
+        lastUploadTime = Date()
+        lastUploadResult = "\(kvsPart) · \(ckPart)"
+        iCloudLogger.info("iCloud send result: \(self.lastUploadResult, privacy: .public)")
+
+        guard kvsDelivered || ckDelivered else {
+            throw SyncTransportError.sendFailed(lastUploadResult)
         }
     }
 
-    /// Actively pulls recent envelopes from iCloud KVS (and CloudKit Custom Zone if available).
-    @discardableResult
-    public func pullRecent(limit: Int = 20) async throws -> [SyncEnvelope] {
-        guard isStarted else { throw SyncTransportError.notConnected }
+    /// Actively pulls recent envelopes from iCloud KVS and CloudKit Custom Zone, returning full diagnostics.
+    public func pullRecentWithReport(limit: Int = 20) async throws -> ICloudPullReport {
+        guard isStarted else {
+            lastPullTime = Date()
+            lastPullResult = "失败：iCloud 通道未启动（\(accountStatusText)）"
+            throw SyncTransportError.notConnected
+        }
 
-        _ = kvs.synchronize()
+        let kvsSyncOK = kvs.synchronize()
         var byID: [UUID: SyncEnvelope] = [:]
 
-        for env in readAllKVSEnvelopes() {
+        let kvsEnvelopes = readAllKVSEnvelopes()
+        for env in kvsEnvelopes {
             byID[env.messageID] = env
         }
 
+        var ckCount = 0
+        var ckErrorText: String?
         if cloudKitAvailable {
-            if let ckEnvelopes = try? await fetchFromCloudKitCustomZone(limit: limit) {
+            do {
+                let ckEnvelopes = try await fetchFromCloudKitCustomZone(limit: limit)
+                ckCount = ckEnvelopes.count
                 for env in ckEnvelopes {
                     byID[env.messageID] = env
                 }
+            } catch {
+                ckErrorText = Self.shortError(error)
+                iCloudLogger.warning("CloudKit custom-zone fetch failed: \(error.localizedDescription, privacy: .public)")
             }
+        } else {
+            ckErrorText = "CloudKit 未就绪"
         }
 
         let sorted = byID.values
@@ -163,7 +278,25 @@ public actor CloudKitTransport: SyncTransport {
                 continuation?.yield(env)
             }
         }
-        return result
+
+        let ckDesc = ckErrorText.map { "CK 失败(\($0))" } ?? "CK \(ckCount) 条"
+        lastPullTime = Date()
+        lastPullResult = "KVS \(kvsEnvelopes.count) 条(\(kvsSyncOK ? "sync✓" : "sync✗")) · \(ckDesc)"
+        iCloudLogger.info("iCloud pull result: \(self.lastPullResult, privacy: .public)")
+
+        return ICloudPullReport(
+            envelopes: result,
+            kvsCount: kvsEnvelopes.count,
+            cloudKitCount: ckCount,
+            kvsSyncOK: kvsSyncOK,
+            cloudKitError: ckErrorText
+        )
+    }
+
+    /// Convenience wrapper returning only envelopes.
+    @discardableResult
+    public func pullRecent(limit: Int = 20) async throws -> [SyncEnvelope] {
+        try await pullRecentWithReport(limit: limit).envelopes
     }
 
     public func incomingStream() async -> AsyncStream<SyncEnvelope> {
@@ -172,6 +305,25 @@ public actor CloudKitTransport: SyncTransport {
     }
 
     // MARK: - Private iCloud KVS Helpers
+
+    private func handleKVSExternalChange(reason: Int?, changedKeyCount: Int) async {
+        let reasonLabel: String
+        switch reason {
+        case NSUbiquitousKeyValueStoreServerChange:
+            reasonLabel = "云端推送"
+        case NSUbiquitousKeyValueStoreInitialSyncChange:
+            reasonLabel = "首次同步"
+        case NSUbiquitousKeyValueStoreQuotaViolationChange:
+            reasonLabel = "配额超限"
+        case NSUbiquitousKeyValueStoreAccountChange:
+            reasonLabel = "iCloud 账户变更"
+        default:
+            reasonLabel = "外部变更"
+        }
+        lastPullTime = Date()
+        lastPullResult = "KVS \(reasonLabel)（\(changedKeyCount) 键）"
+        await ingestKVSEnvelopes(emitAll: false)
+    }
 
     private func ingestKVSEnvelopes(emitAll: Bool) async {
         guard isStarted else { return }
@@ -207,7 +359,6 @@ public actor CloudKitTransport: SyncTransport {
             let sentAt = (try? decoder.decode(SyncEnvelope.self, from: data))?.sentAt ?? .distantPast
             entries.append((key: key, sentAt: sentAt, size: data.count))
         }
-        // Keep newest first; remove entries exceeding count or byte budget.
         entries.sort { $0.sentAt > $1.sentAt }
         var totalBytes = 0
         for (index, entry) in entries.enumerated() {
@@ -284,5 +435,19 @@ public actor CloudKitTransport: SyncTransport {
             stream = s
             continuation = c
         }
+    }
+
+    private static func shortError(_ error: Error) -> String {
+        if let ck = error as? CKError {
+            return "CKError.\(ck.code.rawValue): \(ck.localizedDescription)"
+        }
+        return error.localizedDescription
+    }
+
+    private static func formatBytes(_ count: Int) -> String {
+        if count >= 1024 {
+            return String(format: "%.1fKB", Double(count) / 1024.0)
+        }
+        return "\(count)B"
     }
 }

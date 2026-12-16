@@ -8,8 +8,10 @@ struct IOSSyncSettingsSheet: View {
     @State private var inlineFeedback: String?
 
     let runtimeStatus: SyncRuntimeStatus
+    let iCloudDiagnostics: ICloudDiagnostics
     let roomFingerprint: String
     let onCopyFingerprint: () -> Void
+    let onCopyDiagnostics: () -> Void
     let onCopyKey: () -> Void
     let onImportKey: (String) -> Void
     let onApplyPassphrase: (String) -> Void
@@ -19,8 +21,10 @@ struct IOSSyncSettingsSheet: View {
     init(
         initialPreferences: IOSSyncPreferences,
         runtimeStatus: SyncRuntimeStatus,
+        iCloudDiagnostics: ICloudDiagnostics,
         roomFingerprint: String,
         onCopyFingerprint: @escaping () -> Void,
+        onCopyDiagnostics: @escaping () -> Void,
         onCopyKey: @escaping () -> Void,
         onImportKey: @escaping (String) -> Void,
         onApplyPassphrase: @escaping (String) -> Void,
@@ -29,8 +33,10 @@ struct IOSSyncSettingsSheet: View {
     ) {
         _draft = State(initialValue: initialPreferences)
         self.runtimeStatus = runtimeStatus
+        self.iCloudDiagnostics = iCloudDiagnostics
         self.roomFingerprint = roomFingerprint
         self.onCopyFingerprint = onCopyFingerprint
+        self.onCopyDiagnostics = onCopyDiagnostics
         self.onCopyKey = onCopyKey
         self.onImportKey = onImportKey
         self.onApplyPassphrase = onApplyPassphrase
@@ -87,6 +93,40 @@ struct IOSSyncSettingsSheet: View {
                     Toggle("局域网直连 (LAN)", isOn: $draft.lanEnabled)
                     Toggle("加密中继 (Relay)", isOn: $draft.relayEnabled)
                     Toggle("iCloud 云端归档 (CloudKit)", isOn: $draft.cloudKitEnabled)
+                }
+
+                if draft.cloudKitEnabled {
+                    Section("iCloud 实时诊断") {
+                        LabeledContent("账户与通道") {
+                            Text(iCloudDiagnostics.accountStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        LabeledContent("KVS 缓存条数") {
+                            Text("\(iCloudDiagnostics.kvsKeyCount) 条")
+                                .font(.callout.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        LabeledContent("最近上传") {
+                            Text(iCloudDiagnostics.lastUploadResult)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        LabeledContent("最近拉取") {
+                            Text(iCloudDiagnostics.lastPullResult)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.trailing)
+                        }
+                        Button {
+                            onCopyDiagnostics()
+                            showInlineFeedback("已复制 iCloud 诊断信息")
+                        } label: {
+                            Label("复制 iCloud 诊断信息", systemImage: "doc.on.doc")
+                        }
+                    }
                 }
 
                 Section {

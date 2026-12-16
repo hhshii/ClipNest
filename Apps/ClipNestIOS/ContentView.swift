@@ -190,8 +190,10 @@ struct ContentView: View {
                 IOSSyncSettingsSheet(
                     initialPreferences: viewModel.syncPreferences,
                     runtimeStatus: viewModel.runtimeStatus,
+                    iCloudDiagnostics: viewModel.iCloudDiagnostics,
                     roomFingerprint: viewModel.roomFingerprint,
                     onCopyFingerprint: { viewModel.copyRoomFingerprint() },
+                    onCopyDiagnostics: { viewModel.copyICloudDiagnostics() },
                     onCopyKey: { viewModel.copySyncKeyToPasteboard() },
                     onImportKey: { text in viewModel.importSyncKey(from: text) },
                     onApplyPassphrase: { phrase in viewModel.applyPassphrase(phrase) },

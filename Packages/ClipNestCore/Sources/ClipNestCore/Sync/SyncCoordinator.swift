@@ -23,12 +23,14 @@ public struct SyncDeliveryReport: Equatable, Sendable {
     public let realtimeChannelUsed: SyncChannelKind?
     public let realtimeChannelsUsed: Set<SyncChannelKind>
     public let archivedToCloudKit: Bool
+    public let cloudError: String?
 
     public init(
         item: ClipItem,
         realtimeChannelUsed: SyncChannelKind?,
         realtimeChannelsUsed: Set<SyncChannelKind>? = nil,
-        archivedToCloudKit: Bool
+        archivedToCloudKit: Bool,
+        cloudError: String? = nil
     ) {
         self.item = item
         self.realtimeChannelUsed = realtimeChannelUsed
@@ -40,6 +42,7 @@ public struct SyncDeliveryReport: Equatable, Sendable {
             self.realtimeChannelsUsed = []
         }
         self.archivedToCloudKit = archivedToCloudKit
+        self.cloudError = cloudError
     }
 }
 
@@ -326,25 +329,31 @@ public actor SyncCoordinator {
             }
         }()
 
-        async let cloudSucceeded: Bool = {
-            guard let cloud, await cloud.isAvailable(), storedItem.canUseContent() else { return false }
+        async let cloudResult: (Bool, String?) = {
+            guard let cloud else { return (false, nil) }
+            guard await cloud.isAvailable(), storedItem.canUseContent() else {
+                return (false, "iCloud 未就绪")
+            }
             // Inline images <= 280 KiB directly for iCloud-only mode so small screenshots sync cleanly.
-            guard kind == .image, data.count <= 280 * 1024 else { return false }
+            guard kind == .image else { return (false, "视频暂不走 iCloud") }
+            guard data.count <= 280 * 1024 else {
+                return (false, "图片超 280KB 暂不走 iCloud")
+            }
             var cloudItem = storedItem
             cloudItem.payloadData = data
             cloudItem.localMediaFileName = nil
             guard let cloudEnvelope = try? activeCrypto.seal(item: cloudItem, senderDeviceID: senderID) else {
-                return false
+                return (false, "加密失败")
             }
             do {
                 try await cloud.send(cloudEnvelope)
-                return true
+                return (true, nil)
             } catch {
-                return false
+                return (false, error.localizedDescription)
             }
         }()
 
-        let (didLAN, (didRelay, relayErrorReason), didCloud) = await (lanSucceeded, relayResult, cloudSucceeded)
+        let (didLAN, (didRelay, relayErrorReason), (didCloud, cloudErrorReason)) = await (lanSucceeded, relayResult, cloudResult)
         var channelsUsed: Set<SyncChannelKind> = []
         if didLAN { channelsUsed.insert(.lan) }
         if didRelay { channelsUsed.insert(.relay) }
@@ -362,7 +371,8 @@ public actor SyncCoordinator {
             item: storedItem,
             realtimeChannelUsed: primaryRealtime,
             realtimeChannelsUsed: channelsUsed,
-            archivedToCloudKit: didCloud
+            archivedToCloudKit: didCloud,
+            cloudError: cloudErrorReason
         )
     }
 
@@ -416,17 +426,20 @@ public actor SyncCoordinator {
             return false
         }()
 
-        async let didCloud: Bool = {
-            guard let cloud, await cloud.isAvailable(), item.canUseContent() else { return false }
+        async let didCloudResult: (Bool, String?) = {
+            guard let cloud else { return (false, nil) }
+            guard await cloud.isAvailable(), item.canUseContent() else {
+                return (false, "iCloud 未就绪")
+            }
             do {
                 try await cloud.send(envelope)
-                return true
+                return (true, nil)
             } catch {
-                return false
+                return (false, error.localizedDescription)
             }
         }()
 
-        let (lanOK, relayOK, archived) = await (didLAN, didRelay, didCloud)
+        let (lanOK, relayOK, (archived, cloudErr)) = await (didLAN, didRelay, didCloudResult)
         var channelsUsed: Set<SyncChannelKind> = []
         if lanOK { channelsUsed.insert(.lan) }
         if relayOK { channelsUsed.insert(.relay) }
@@ -439,7 +452,8 @@ public actor SyncCoordinator {
             item: item,
             realtimeChannelUsed: primaryRealtime,
             realtimeChannelsUsed: channelsUsed,
-            archivedToCloudKit: archived
+            archivedToCloudKit: archived,
+            cloudError: cloudErr
         )
     }
 
