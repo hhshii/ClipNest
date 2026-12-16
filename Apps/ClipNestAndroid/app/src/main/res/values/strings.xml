@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">剪存 ClipNest</string>
+    <string name="tile_label">剪存同步</string>
+    <string name="share_action_label">加密同步到剪存</string>
+</resources>
