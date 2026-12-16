@@ -116,11 +116,13 @@ struct SaveClipboardIntent: AppIntent {
         let (pasteText, pasteImage, changeCount): (String?, UIImage?, Int) = await MainActor.run {
             let pasteboard = UIPasteboard.general
             let count = pasteboard.changeCount
-            if pasteboard.hasStrings || pasteboard.hasURLs {
-                return (pasteboard.string, nil, count)
+            if pasteboard.hasStrings || pasteboard.hasURLs,
+               let str = pasteboard.string,
+               !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return (str, nil, count)
             }
-            if pasteboard.hasImages {
-                return (nil, pasteboard.image, count)
+            if pasteboard.hasImages, let img = pasteboard.image {
+                return (nil, img, count)
             }
             return (pasteboard.string, nil, count)
         }

@@ -40,9 +40,16 @@ final class IOSClipViewModel {
     private var toastTask: Task<Void, Never>?
     private var statusPollTask: Task<Void, Never>?
     private var lastHandledPasteboardChangeCount: Int
+    private var lastLocalUserCopyAt: Date?
     private var isCapturingPasteboard = false
+    private var isReconnecting = false
     private var hasStartedOnce = false
     private var didEnterBackground = false
+
+    private enum PendingLocalPasteboard {
+        case text(String, Int)
+        case image(Data, Data?, Int)
+    }
 
     var filteredItems: [ClipItem] {
         items.filter { selectedCategory.matches($0) }
@@ -110,10 +117,7 @@ final class IOSClipViewModel {
     func startIfNeeded() async {
         guard !hasStartedOnce else { return }
         hasStartedOnce = true
-        await startCurrentCoordinator()
-        await reload()
-        await refreshRuntimeStatus()
-        await captureSystemPasteboardIfChanged()
+        await runForegroundSyncSequence(shouldReconnect: false, startInitialCoordinator: true)
         startStatusPolling()
     }
 
@@ -130,13 +134,34 @@ final class IOSClipViewModel {
         Task {
             // Only tear down & rebuild transports after a real background suspension (NOT when dismissing
             // PhotosPicker / system paste sheet / Control Center, which only transitions through `.inactive`).
-            if returningFromBackground && !isUploadingMedia {
-                await reconnectTransports()
-            }
-            await captureSystemPasteboardIfChanged()
-            await reload()
-            await refreshRuntimeStatus()
+            await runForegroundSyncSequence(
+                shouldReconnect: returningFromBackground && !isUploadingMedia,
+                startInitialCoordinator: false
+            )
         }
+    }
+
+    /// Snapshots any newly copied local pasteboard content (e.g. iOS Screenshot -> "Copy and Delete")
+    /// BEFORE starting or reconnecting transports so Relay hot-cache replays can never overwrite it,
+    /// then pushes the captured item over the freshly connected transports.
+    private func runForegroundSyncSequence(shouldReconnect: Bool, startInitialCoordinator: Bool) async {
+        isCapturingPasteboard = true
+        defer { isCapturingPasteboard = false }
+
+        let pendingLocal = snapshotLocalPasteboardIfChanged()
+
+        if startInitialCoordinator {
+            await startCurrentCoordinator()
+        } else if shouldReconnect {
+            await reconnectTransports()
+        }
+
+        if let pendingLocal {
+            await publishPendingLocalPasteboard(pendingLocal)
+        }
+
+        await reload()
+        await refreshRuntimeStatus()
     }
 
     func selectCategory(_ category: ClipFilterCategory) {
@@ -289,53 +314,106 @@ final class IOSClipViewModel {
         }
     }
 
+    private func syncPersistedPasteboardChangeCount() {
+        if let persisted = ClipNestIntentHelper.lastHandledPasteboardChangeCount(),
+           persisted > lastHandledPasteboardChangeCount {
+            lastHandledPasteboardChangeCount = persisted
+        }
+    }
+
+    /// Returns `true` when the user manually copied something on this device since ClipNest last
+    /// read or wrote `UIPasteboard.general`. Checking `changeCount` never triggers the iOS paste banner.
+    private func hasUnhandledLocalPasteboardChange() -> Bool {
+        syncPersistedPasteboardChangeCount()
+        let currentCount = UIPasteboard.general.changeCount
+        guard currentCount > 0 else { return false }
+        return currentCount != lastHandledPasteboardChangeCount
+    }
+
     private func markPasteboardHandled(_ count: Int = UIPasteboard.general.changeCount) {
         lastHandledPasteboardChangeCount = count
         ClipNestIntentHelper.markPasteboardChangeCountHandled(count)
     }
 
-    func captureSystemPasteboardIfChanged() async {
-        guard syncPreferences.autoCaptureOnForeground else { return }
-        guard !isCapturingPasteboard else { return }
-        isCapturingPasteboard = true
-        defer { isCapturingPasteboard = false }
-
-        if let persisted = ClipNestIntentHelper.lastHandledPasteboardChangeCount(),
-           persisted > lastHandledPasteboardChangeCount {
-            lastHandledPasteboardChangeCount = persisted
+    /// Guardrail ensuring incoming remote items or Relay/CloudKit replays NEVER clobber a manual local copy
+    /// (such as Screenshot -> "Copy and Delete") or silently overwrite the pasteboard while inactive/backgrounded.
+    private func shouldAutoWriteRemoteItemToPasteboard(_ item: ClipItem) -> Bool {
+        guard syncPreferences.autoWriteRemoteToPasteboard else { return false }
+        guard UIApplication.shared.applicationState == .active else { return false }
+        guard !isCapturingPasteboard, !isUploadingMedia, !isReconnecting else { return false }
+        guard !hasUnhandledLocalPasteboardChange() else { return false }
+        if let localCopyAt = lastLocalUserCopyAt, item.createdAt < localCopyAt {
+            return false
         }
+        if let newestExisting = items.max(by: { $0.createdAt < $1.createdAt }),
+           newestExisting.id != item.id,
+           item.createdAt < newestExisting.createdAt {
+            return false
+        }
+        return true
+    }
+
+    private func snapshotLocalPasteboardIfChanged() -> PendingLocalPasteboard? {
+        guard syncPreferences.autoCaptureOnForeground else { return nil }
+        guard hasUnhandledLocalPasteboardChange() else { return nil }
 
         let pasteboard = UIPasteboard.general
         let currentCount = pasteboard.changeCount
-        guard currentCount != lastHandledPasteboardChangeCount else { return }
 
         if pasteboard.hasStrings || pasteboard.hasURLs {
-            markPasteboardHandled(currentCount)
             if let text = pasteboard.string {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !trimmed.isEmpty, !ClipItem.isExcludedSecretText(text) else { return }
-                let report = try? await coordinator.captureLocalText(text)
-                if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
-                    let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
-                    successFeedbackCount += 1
-                    showToast("已收录并经 \(label) 同步", systemImage: "arrow.up", tone: .success)
+                if !trimmed.isEmpty {
+                    markPasteboardHandled(currentCount)
+                    lastLocalUserCopyAt = Date()
+                    guard !ClipItem.isExcludedSecretText(text) else { return nil }
+                    return .text(text, currentCount)
                 }
-                await reload()
             }
-        } else if pasteboard.hasImages {
-            markPasteboardHandled(currentCount)
+            // Fall through to images if pasteboard had an empty/unreadable string alongside an image.
+        }
+
+        if pasteboard.hasImages {
             if let image = pasteboard.image,
                let data = Self.compressedJPEGData(from: image, maxBytes: Self.maxImageBytes) {
+                markPasteboardHandled(currentCount)
+                lastLocalUserCopyAt = Date()
                 let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
-                let report = try? await coordinator.captureLocalImage(data, thumbnailData: thumb, fileName: "clipboard.jpg")
-                if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
-                    let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
-                    successFeedbackCount += 1
-                    showToast("图片已经 \(label) 同步", systemImage: "arrow.up", tone: .success)
-                }
-                await reload()
+                return .image(data, thumb, currentCount)
             }
         }
+
+        // Do NOT mark `currentCount` as handled if reading returned nil (e.g. user dismissed/denied
+        // the iOS paste prompt), so `hasUnhandledLocalPasteboardChange()` keeps protecting it.
+        return nil
+    }
+
+    private func publishPendingLocalPasteboard(_ pending: PendingLocalPasteboard) async {
+        switch pending {
+        case .text(let text, _):
+            let report = try? await coordinator.captureLocalText(text)
+            if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
+                let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                successFeedbackCount += 1
+                showToast("已收录并经 \(label) 同步", systemImage: "arrow.up", tone: .success)
+            }
+        case .image(let data, let thumb, _):
+            let report = try? await coordinator.captureLocalImage(data, thumbnailData: thumb, fileName: "clipboard.jpg")
+            if let channels = report?.realtimeChannelsUsed, !channels.isEmpty {
+                let label = channels.map { $0.rawValue.uppercased() }.sorted().joined(separator: "+")
+                successFeedbackCount += 1
+                showToast("图片已经 \(label) 同步", systemImage: "arrow.up", tone: .success)
+            }
+        }
+    }
+
+    func captureSystemPasteboardIfChanged() async {
+        guard !isCapturingPasteboard else { return }
+        isCapturingPasteboard = true
+        defer { isCapturingPasteboard = false }
+        guard let pending = snapshotLocalPasteboardIfChanged() else { return }
+        await publishPendingLocalPasteboard(pending)
+        await reload()
     }
 
     func applySyncPreferences(_ updated: IOSSyncPreferences) {
@@ -462,7 +540,14 @@ final class IOSClipViewModel {
     }
 
     func refresh() async {
+        isCapturingPasteboard = true
+        defer { isCapturingPasteboard = false }
+
+        let pendingLocal = snapshotLocalPasteboardIfChanged()
         await reconnectTransports()
+        if let pendingLocal {
+            await publishPendingLocalPasteboard(pendingLocal)
+        }
         if syncPreferences.relayEnabled,
            let relayURL = syncPreferences.normalizedRelayURL,
            let roomAuth = try? crypto.deriveRoomAuthToken(),
@@ -480,7 +565,6 @@ final class IOSClipViewModel {
         if let activeCloudKit = cloudKitTransport {
             _ = try? await activeCloudKit.pullRecent(limit: 20)
         }
-        await captureSystemPasteboardIfChanged()
         await reload()
         await refreshRuntimeStatus()
     }
@@ -509,6 +593,7 @@ final class IOSClipViewModel {
                 }
             }
             markPasteboardHandled()
+            lastLocalUserCopyAt = Date()
             await reload()
             await refreshRuntimeStatus()
         }
@@ -533,6 +618,7 @@ final class IOSClipViewModel {
                     UIPasteboard.general.image = image
                     markPasteboardHandled()
                     if !silent {
+                        lastLocalUserCopyAt = Date()
                         successFeedbackCount += 1
                         showToast("已复制图片", systemImage: "doc.on.doc", tone: .success)
                     }
@@ -558,6 +644,7 @@ final class IOSClipViewModel {
         }
         markPasteboardHandled()
         if !silent {
+            lastLocalUserCopyAt = Date()
             successFeedbackCount += 1
             showToast(cleanURL ? "已复制净化链接" : "已复制到剪贴板", systemImage: "doc.on.doc", tone: .success)
         }
@@ -589,6 +676,8 @@ final class IOSClipViewModel {
     // MARK: - Private Coordinator & Helpers
 
     private func reconnectTransports() async {
+        isReconnecting = true
+        defer { isReconnecting = false }
         let previous = coordinator
         let (next, nextCloudKit) = Self.makeCoordinator(
             preferences: syncPreferences,
@@ -668,13 +757,14 @@ final class IOSClipViewModel {
             await reload()
             guard let item = items.first(where: { $0.id == itemID }), item.canUseContent(),
                   item.localMediaFileName == localFileName else { return }
-            // Only overwrite the system pasteboard if this downloaded media is still the latest item.
-            if syncPreferences.autoWriteRemoteToPasteboard,
+            // Only overwrite the system pasteboard if this downloaded media is still the latest item
+            // and the user does not have a newer manual local copy on the pasteboard.
+            if shouldAutoWriteRemoteItemToPasteboard(item),
                items.first?.id == itemID,
                let data = mediaStore.loadData(fileName: localFileName),
                let image = UIImage(data: data),
                item.canUseContent() {
-                UIPasteboard.general.image = image
+                UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: image]], options: [.localOnly: true])
                 markPasteboardHandled()
             }
             guard item.canUseContent() else { return }
@@ -690,28 +780,39 @@ final class IOSClipViewModel {
         guard item.canUseContent() else { return }
         keyMismatchWarning = false
         let ch = channel.rawValue.uppercased()
+        let canAutoWrite = shouldAutoWriteRemoteItemToPasteboard(item)
+
         if item.kind == .video {
             successFeedbackCount += 1
             showToast("收到 \(item.originDeviceName) 的视频（\(ch)）", systemImage: "video", tone: .success)
         } else if item.kind == .image {
-            if syncPreferences.autoWriteRemoteToPasteboard,
-               let localName = item.localMediaFileName,
+            if let localName = item.localMediaFileName,
                let data = mediaStore.loadData(fileName: localName),
                let image = UIImage(data: data),
                item.canUseContent() {
-                UIPasteboard.general.image = image
-                markPasteboardHandled()
-                successFeedbackCount += 1
-                showToast("已接收图片并写入剪贴板（\(ch)）", systemImage: "photo", tone: .success)
+                if canAutoWrite {
+                    UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: image]], options: [.localOnly: true])
+                    markPasteboardHandled()
+                    successFeedbackCount += 1
+                    showToast("已接收图片并写入剪贴板（\(ch)）", systemImage: "photo", tone: .success)
+                } else {
+                    showToast("收到 \(item.originDeviceName) 的图片（已保留本机剪贴板）", systemImage: "photo", tone: .info)
+                }
             } else {
                 guard item.canUseContent() else { return }
                 showToast("收到 \(item.originDeviceName) 的图片，加载中…", systemImage: "photo", tone: .info)
             }
-        } else if syncPreferences.autoWriteRemoteToPasteboard, let text = item.text {
-            UIPasteboard.general.string = text
-            markPasteboardHandled()
-            successFeedbackCount += 1
-            showToast("已同步来自 \(item.originDeviceName)（\(ch)）", systemImage: "arrow.down", tone: .success)
+        } else if let text = item.text {
+            if canAutoWrite {
+                UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]], options: [.localOnly: true])
+                markPasteboardHandled()
+                successFeedbackCount += 1
+                showToast("已同步来自 \(item.originDeviceName)（\(ch)）", systemImage: "arrow.down", tone: .success)
+            } else if syncPreferences.autoWriteRemoteToPasteboard {
+                showToast("收到来自 \(item.originDeviceName)（已保留本机剪贴板）", systemImage: "arrow.down", tone: .info)
+            } else {
+                showToast("收到来自 \(item.originDeviceName)（\(ch)）", systemImage: "arrow.down", tone: .info)
+            }
         } else {
             showToast("收到来自 \(item.originDeviceName)（\(ch)）", systemImage: "arrow.down", tone: .info)
         }
