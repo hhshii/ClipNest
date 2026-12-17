@@ -12,6 +12,8 @@ public enum ClipContentKind: String, Codable, Hashable, Sendable, CaseIterable {
 
 public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     public static let syncKeyPrefix = "clipnest-key:"
+    public static let pairingURIPrefix = "clipnest-pair://"
+    public static let kdf2SaltPrefix = "clipnest-kdf2:"
     public static let syncKeyPasteboardLifetime: TimeInterval = 120
 
     public let id: UUID
@@ -75,7 +77,10 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
 
     public static func isExcludedSecretText(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.prefix(syncKeyPrefix.count).lowercased() == syncKeyPrefix
+        let prefixes = [syncKeyPrefix, pairingURIPrefix, kdf2SaltPrefix]
+        return prefixes.contains { prefix in
+            trimmed.count >= prefix.count && trimmed.prefix(prefix.count).lowercased() == prefix
+        }
     }
 
     public func canUseContent(at now: Date = Date()) -> Bool {
