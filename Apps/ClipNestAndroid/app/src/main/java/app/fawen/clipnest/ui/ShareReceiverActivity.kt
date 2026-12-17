@@ -51,7 +51,7 @@ class ShareReceiverActivity : Activity() {
                 val report = app.syncCoordinator.captureLocalText(sharedText)
                 return when {
                     report.skippedReason != null -> report.skippedReason
-                    report.sentViaRelay -> "已通过分享加密同步到剪存"
+                    report.delivered -> "已通过分享加密同步到剪存"
                     else -> "已保存到剪存"
                 }
             }
@@ -69,7 +69,7 @@ class ShareReceiverActivity : Activity() {
                 mimeType = media.mimeType
             )
             return when {
-                report.sentViaRelay -> "媒体已加密同步到剪存"
+                report.delivered -> "媒体已加密同步到剪存"
                 report.skippedReason != null -> report.skippedReason
                 else -> "媒体已保存到剪存"
             }

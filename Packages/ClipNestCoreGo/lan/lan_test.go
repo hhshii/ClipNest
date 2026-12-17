@@ -264,3 +264,100 @@ func TestLANTransportWithPluggableSecureConnector(t *testing.T) {
 		t.Fatal("timed out waiting for LAN frame on peerB")
 	}
 }
+
+func TestCNL2ProviderLoopbackAndAuthRejection(t *testing.T) {
+	keyA := make([]byte, 32)
+	keyB := make([]byte, 32)
+	for i := range keyA {
+		keyA[i] = byte(i + 1)
+		keyB[i] = byte(i + 99)
+	}
+	provA, err := crypto.NewInMemoryKeyProvider(keyA)
+	if err != nil {
+		t.Fatalf("NewInMemoryKeyProvider good: %v", err)
+	}
+	provB, err := crypto.NewInMemoryKeyProvider(keyB)
+	if err != nil {
+		t.Fatalf("NewInMemoryKeyProvider bad: %v", err)
+	}
+	cryptoGood := crypto.New(provA)
+	cryptoBad := crypto.New(provB)
+	credsGood, err := cryptoGood.TransportCredentials()
+	if err != nil {
+		t.Fatalf("TransportCredentials good: %v", err)
+	}
+	credsBad, err := cryptoBad.TransportCredentials()
+	if err != nil {
+		t.Fatalf("TransportCredentials bad: %v", err)
+	}
+
+	provider := NewCNL2Provider()
+	peerA := NewTransport(TransportConfig{
+		DeviceID:       "win-a",
+		Credentials:    credsGood.LAN,
+		EnableMDNS:     false,
+		SecureDialer:   provider,
+		SecureListener: provider,
+	})
+	peerB := NewTransport(TransportConfig{
+		DeviceID:       "win-b",
+		Credentials:    credsGood.LAN,
+		EnableMDNS:     false,
+		SecureDialer:   provider,
+		SecureListener: provider,
+	})
+	peerBad := NewTransport(TransportConfig{
+		DeviceID:       "win-bad",
+		Credentials:    credsBad.LAN,
+		EnableMDNS:     false,
+		SecureDialer:   provider,
+		SecureListener: provider,
+	})
+
+	ctx := context.Background()
+	if err := peerA.Start(ctx); err != nil {
+		t.Fatalf("peerA.Start: %v", err)
+	}
+	defer peerA.Stop()
+	if err := peerB.Start(ctx); err != nil {
+		t.Fatalf("peerB.Start: %v", err)
+	}
+	defer peerB.Stop()
+	if err := peerBad.Start(ctx); err != nil {
+		t.Fatalf("peerBad.Start: %v", err)
+	}
+	defer peerBad.Stop()
+
+	// Wrong PSK must fail authentication immediately
+	if err := peerBad.Connect(ctx, peerB.ListeningAddr().String()); err == nil {
+		t.Fatal("expected CNL2 handshake with wrong PSK to fail")
+	}
+
+	// Matching PSK succeeds and transfers encrypted SyncEnvelopes bidirectionally
+	if err := peerA.Connect(ctx, peerB.ListeningAddr().String()); err != nil {
+		t.Fatalf("peerA.Connect CNL2: %v", err)
+	}
+
+	text := "Hello CNL2 from Go Windows/Desktop!"
+	item := model.NewClipItem(model.KindText, &text, nil, "win-a", "Windows")
+	env, err := cryptoGood.Seal(item, "win-a")
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	if err := peerA.Send(ctx, env); err != nil {
+		t.Fatalf("peerA.Send CNL2: %v", err)
+	}
+
+	select {
+	case got := <-peerB.Incoming():
+		opened, err := cryptoGood.Open(got)
+		if err != nil {
+			t.Fatalf("Open: %v", err)
+		}
+		if opened.ID != item.ID || opened.Text == nil || *opened.Text != text {
+			t.Fatalf("CNL2 received mismatch: %+v", opened)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for CNL2 frame on peerB")
+	}
+}

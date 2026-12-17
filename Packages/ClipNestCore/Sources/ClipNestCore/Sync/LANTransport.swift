@@ -1,14 +1,24 @@
+import CryptoKit
 import Foundation
 import Network
 
 public actor LANTransport: SyncTransport {
     public nonisolated let channel: SyncChannelKind = .lan
 
+    private enum PeerTransportMode: Sendable {
+        case tlsPSK
+        case cnl2Server
+        case cnl2Client
+    }
+
     private struct PeerConnectionEntry {
         let connection: NWConnection
         let peerIdentity: String
+        let mode: PeerTransportMode
         let handshakeDeadline: ContinuousClock.Instant
         let handshakeTimer: Task<Void, Never>
+        var v2HandshakeStarted: Bool = false
+        var v2Session: LANv2Session?
         var isReady: Bool = false
         var isAuthenticated: Bool = false
         var linkKind: LANLinkKind?
@@ -26,12 +36,20 @@ public actor LANTransport: SyncTransport {
     private let enableBonjour: Bool
     private let preferPeerToPeer: Bool
     private let queue = DispatchQueue(label: "com.clipnest.lan-transport")
+    private let jsonEncoder: JSONEncoder = {
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        return enc
+    }()
 
     private var listener: NWListener?
+    private var v2Listener: NWListener?
     private var browser: NWBrowser?
     private var boundPort: UInt16?
+    private var boundV2Port: UInt16?
     private var prohibitedNonP2PInterfaces: [NWInterface] = []
     private var startWaiters: [CheckedContinuation<Void, any Error>] = []
+    private var v2StartWaiters: [CheckedContinuation<UInt16, any Error>] = []
 
     private var connections: [UUID: PeerConnectionEntry] = [:]
     private var peerKeyToConnectionID: [String: UUID] = [:]
@@ -68,9 +86,14 @@ public actor LANTransport: SyncTransport {
         startBrowsing()
     }
 
-    /// Bound TCP listener port once `start()` completes.
+    /// Bound TCP listener port (TLS-PSK v1) once `start()` completes.
     public var listeningPort: UInt16? {
         boundPort
+    }
+
+    /// Bound cross-platform `CNL2` authenticated encrypted TCP listener port once `start()` completes.
+    public var listeningV2Port: UInt16? {
+        boundV2Port
     }
 
     /// Number of peer connections currently in the `.ready` state.
@@ -130,6 +153,9 @@ public actor LANTransport: SyncTransport {
             prohibitedNonP2PInterfaces = []
         }
 
+        // Start cross-platform CNL2 listener first so its bound port can be advertised in Bonjour TXT (`x=<port>`).
+        let v2Port = try? await startV2Listener()
+
         let parameters = try connectionParameters()
         if !enableBonjour {
             parameters.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
@@ -137,10 +163,14 @@ public actor LANTransport: SyncTransport {
 
         let newListener = try NWListener(using: parameters)
         if enableBonjour {
+            var txtDict: [String: String] = ["r": credentials.roomTag]
+            if let v2Port, v2Port > 0 {
+                txtDict["x"] = String(v2Port)
+            }
             newListener.service = NWListener.Service(
                 name: localServiceName,
                 type: serviceType,
-                txtRecord: NWTXTRecord(["r": credentials.roomTag])
+                txtRecord: NWTXTRecord(txtDict)
             )
         }
         newListener.newConnectionHandler = { [weak self, weak newListener] connection in
@@ -148,7 +178,7 @@ public actor LANTransport: SyncTransport {
                 connection.forceCancel()
                 return
             }
-            Task { await self.acceptIncomingConnection(connection, listener: newListener) }
+            Task { await self.acceptIncomingConnection(connection, listener: newListener, mode: .tlsPSK) }
         }
         newListener.stateUpdateHandler = { [weak self, weak newListener] state in
             guard let newListener else { return }
@@ -158,6 +188,71 @@ public actor LANTransport: SyncTransport {
         listener = newListener
         newListener.start(queue: queue)
         try await waitForListener()
+    }
+
+    private func startV2Listener() async throws -> UInt16 {
+        if let existing = boundV2Port, v2Listener != nil {
+            return existing
+        }
+        let params = v2ConnectionParameters()
+        if !enableBonjour {
+            params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        }
+        let newV2Listener = try NWListener(using: params)
+        newV2Listener.newConnectionHandler = { [weak self, weak newV2Listener] connection in
+            guard let self, let newV2Listener else {
+                connection.forceCancel()
+                return
+            }
+            Task { await self.acceptIncomingConnection(connection, listener: newV2Listener, mode: .cnl2Server) }
+        }
+        newV2Listener.stateUpdateHandler = { [weak self, weak newV2Listener] state in
+            guard let newV2Listener else { return }
+            Task { await self?.handleV2ListenerState(state, listener: newV2Listener) }
+        }
+        v2Listener = newV2Listener
+        newV2Listener.start(queue: queue)
+        return try await withCheckedThrowingContinuation { continuation in
+            if let port = boundV2Port {
+                continuation.resume(returning: port)
+            } else {
+                v2StartWaiters.append(continuation)
+            }
+        }
+    }
+
+    private func handleV2ListenerState(_ state: NWListener.State, listener: NWListener) {
+        guard self.v2Listener === listener else { return }
+        switch state {
+        case .ready:
+            if let port = listener.port?.rawValue, port > 0 {
+                boundV2Port = port
+                resumeV2StartWaiters(with: .success(port))
+            } else {
+                boundV2Port = nil
+                resumeV2StartWaiters(with: .failure(SyncTransportError.invalidEndpoint))
+            }
+        case .failed(let error):
+            boundV2Port = nil
+            self.v2Listener = nil
+            resumeV2StartWaiters(with: .failure(SyncTransportError.sendFailed(error.localizedDescription)))
+        case .cancelled:
+            boundV2Port = nil
+            self.v2Listener = nil
+            resumeV2StartWaiters(with: .failure(SyncTransportError.notConnected))
+        case .setup, .waiting:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    private func resumeV2StartWaiters(with result: Result<UInt16, any Error>) {
+        let waiters = v2StartWaiters
+        v2StartWaiters.removeAll()
+        for waiter in waiters {
+            waiter.resume(with: result)
+        }
     }
 
     private func waitForListener() async throws {
@@ -173,6 +268,12 @@ public actor LANTransport: SyncTransport {
         boundPort = nil
         resumeStartWaiters(with: .failure(SyncTransportError.notConnected))
 
+        v2Listener?.stateUpdateHandler = nil
+        v2Listener?.cancel()
+        v2Listener = nil
+        boundV2Port = nil
+        resumeV2StartWaiters(with: .failure(SyncTransportError.notConnected))
+
         browser?.browseResultsChangedHandler = nil
         browser?.cancel()
         browser = nil
@@ -187,6 +288,15 @@ public actor LANTransport: SyncTransport {
     }
 
     public func connect(host: String, port: UInt16) async throws {
+        try await connectInternal(host: host, port: port, mode: .tlsPSK)
+    }
+
+    /// Connects directly to a cross-platform `CNL2` peer (Android, Windows, HarmonyOS, or Apple v2 port).
+    public func connectV2(host: String, port: UInt16) async throws {
+        try await connectInternal(host: host, port: port, mode: .cnl2Client)
+    }
+
+    private func connectInternal(host: String, port: UInt16, mode: PeerTransportMode) async throws {
         let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedHost.isEmpty, enableBonjour || trimmedHost == "127.0.0.1",
               port > 0, let nwPort = NWEndpoint.Port(rawValue: port) else {
@@ -196,7 +306,8 @@ public actor LANTransport: SyncTransport {
         ensureStream()
 
         let endpoint = NWEndpoint.hostPort(host: NWEndpoint.Host(trimmedHost), port: nwPort)
-        let peerID = Self.peerIdentity(for: endpoint)
+        let modeTag = mode == .tlsPSK ? "v1" : "v2"
+        let peerID = "\(modeTag):\(Self.peerIdentity(for: endpoint))"
 
         let key: UUID
         if let existingKey = peerKeyToConnectionID[peerID], let existing = connections[existingKey] {
@@ -205,8 +316,12 @@ public actor LANTransport: SyncTransport {
             }
             key = existingKey
         } else {
-            let connection = NWConnection(to: endpoint, using: try connectionParameters())
-            guard let registeredKey = registerConnection(connection, peerIdentity: peerID) else {
+            let params: NWParameters = switch mode {
+            case .tlsPSK: try connectionParameters()
+            case .cnl2Client, .cnl2Server: v2ConnectionParameters()
+            }
+            let connection = NWConnection(to: endpoint, using: params)
+            guard let registeredKey = registerConnection(connection, peerIdentity: peerID, mode: mode) else {
                 throw SyncTransportError.notConnected
             }
             key = registeredKey
@@ -224,14 +339,18 @@ public actor LANTransport: SyncTransport {
     }
 
     public func send(_ envelope: SyncEnvelope) async throws {
-        let readyConnections = connections.values.filter(\.isReady).map(\.connection)
-        guard !readyConnections.isEmpty, envelope.roomID.lowercased() == credentials.roomID else {
+        let readyTargets: [(connection: NWConnection, v2Session: LANv2Session?)] = connections.values
+            .filter(\.isReady)
+            .map { ($0.connection, $0.v2Session) }
+        guard !readyTargets.isEmpty, envelope.roomID.lowercased() == credentials.roomID else {
             throw SyncTransportError.notConnected
         }
 
-        let framed: Data
+        let jsonPayload: Data
+        let v1Framed: Data
         do {
-            framed = try LANFrameCodec.encode(envelope)
+            jsonPayload = try jsonEncoder.encode(envelope)
+            v1Framed = try LANFrameCodec.encodePayload(jsonPayload)
         } catch {
             throw SyncTransportError.encodingFailed
         }
@@ -240,10 +359,16 @@ public actor LANTransport: SyncTransport {
         var lastErrorDescription: String?
 
         await withTaskGroup(of: Result<Void, Error>.self) { group in
-            for connection in readyConnections {
+            for target in readyTargets {
                 group.addTask {
                     do {
-                        try await Self.sendFramed(framed, over: connection)
+                        let wireBytes: Data
+                        if let session = target.v2Session {
+                            wireBytes = try session.sealFramedRecord(jsonPayload)
+                        } else {
+                            wireBytes = v1Framed
+                        }
+                        try await Self.sendFramed(wireBytes, over: target.connection)
                         return .success(())
                     } catch {
                         return .failure(error)
@@ -275,7 +400,22 @@ public actor LANTransport: SyncTransport {
     }
 
     private func connectionParameters(requiredInterface: NWInterface? = nil) throws -> NWParameters {
-        let parameters = try LANTLS.parameters(preSharedKey: credentials.preSharedKey)
+        applyInterfacePolicy(to: try LANTLS.parameters(preSharedKey: credentials.preSharedKey), requiredInterface: requiredInterface)
+    }
+
+    private func v2ConnectionParameters(requiredInterface: NWInterface? = nil) -> NWParameters {
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 15
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 3
+        let parameters = NWParameters(tls: nil, tcp: tcp)
+        parameters.serviceClass = .responsiveData
+        return applyInterfacePolicy(to: parameters, requiredInterface: requiredInterface)
+    }
+
+    private func applyInterfacePolicy(to parameters: NWParameters, requiredInterface: NWInterface?) -> NWParameters {
         if enableBonjour {
             parameters.includePeerToPeer = true
             if let requiredInterface {
@@ -376,26 +516,42 @@ public actor LANTransport: SyncTransport {
                 : nil
 
             let peerID = Self.peerIdentity(for: result.endpoint)
-            guard peerKeyToConnectionID[peerID] == nil,
-                  let parameters = try? connectionParameters(requiredInterface: p2pInterface) else {
+            guard peerKeyToConnectionID[peerID] == nil else {
                 continue
             }
-            let connection = NWConnection(to: result.endpoint, using: parameters)
-            _ = registerConnection(connection, peerIdentity: peerID)
+
+            // Cross-platform peers (Android / Windows / HarmonyOS) advertise `v=2` on their primary port
+            // and speak CNL2 authenticated forward-secret encryption directly; Apple peers speak TLS-PSK
+            // on their primary port (and advertise `x=<v2Port>` for non-Apple peers to dial).
+            let usesV2Primary = txtRecord["v"] == "2"
+            if usesV2Primary {
+                let params = v2ConnectionParameters(requiredInterface: p2pInterface)
+                let connection = NWConnection(to: result.endpoint, using: params)
+                _ = registerConnection(connection, peerIdentity: peerID, mode: .cnl2Client)
+            } else if let parameters = try? connectionParameters(requiredInterface: p2pInterface) {
+                let connection = NWConnection(to: result.endpoint, using: parameters)
+                _ = registerConnection(connection, peerIdentity: peerID, mode: .tlsPSK)
+            }
         }
     }
 
-    private func acceptIncomingConnection(_ connection: NWConnection, listener: NWListener) {
-        guard self.listener === listener else {
+    private func acceptIncomingConnection(
+        _ connection: NWConnection,
+        listener: NWListener,
+        mode: PeerTransportMode
+    ) {
+        let expectedListener = (mode == .tlsPSK) ? self.listener : self.v2Listener
+        guard expectedListener === listener else {
             connection.forceCancel()
             return
         }
-        let peerID = "inbound:\(Self.peerIdentity(for: connection.endpoint))"
+        let modeTag = (mode == .tlsPSK) ? "v1" : "v2"
+        let peerID = "inbound:\(modeTag):\(Self.peerIdentity(for: connection.endpoint))"
         if let existingKey = peerKeyToConnectionID[peerID], connections[existingKey] != nil {
             connection.cancel()
             return
         }
-        _ = registerConnection(connection, peerIdentity: peerID)
+        _ = registerConnection(connection, peerIdentity: peerID, mode: mode)
     }
 
     private var canRegisterConnection: Bool {
@@ -403,7 +559,11 @@ public actor LANTransport: SyncTransport {
             && connections.values.lazy.filter { !$0.isAuthenticated }.count < Self.maxPendingConnections
     }
 
-    private func registerConnection(_ connection: NWConnection, peerIdentity: String) -> UUID? {
+    private func registerConnection(
+        _ connection: NWConnection,
+        peerIdentity: String,
+        mode: PeerTransportMode
+    ) -> UUID? {
         guard canRegisterConnection else {
             connection.forceCancel()
             return nil
@@ -421,6 +581,7 @@ public actor LANTransport: SyncTransport {
         connections[key] = PeerConnectionEntry(
             connection: connection,
             peerIdentity: peerIdentity,
+            mode: mode,
             handshakeDeadline: deadline,
             handshakeTimer: timer
         )
@@ -476,11 +637,6 @@ public actor LANTransport: SyncTransport {
                 expirePendingConnection(key: key)
                 return
             }
-            guard LANTLS.isAuthenticated(entry.connection) else {
-                removeConnection(key: key, error: SyncTransportError.notConnected)
-                return
-            }
-            let shouldStartReceive = !entry.isAuthenticated
             let inspected = Self.inspectPath(entry.connection.currentPath)
             let resolvedKind = inspected.0 ?? entry.linkKind
             if enableBonjour && preferPeerToPeer, resolvedKind != .peerToPeer {
@@ -493,20 +649,33 @@ public actor LANTransport: SyncTransport {
             if let iface = inspected.1, !iface.isEmpty {
                 entry.interfaceName = iface
             }
-            entry.handshakeTimer.cancel()
-            entry.isAuthenticated = true
-            entry.isReady = true
-            let waiters = entry.readinessWaiters
-            entry.readinessWaiters.removeAll()
-            connections[key] = entry
 
-            for waiter in waiters {
-                waiter.resume()
-            }
-            if shouldStartReceive {
-                receiveNextFrame(from: entry.connection, key: key)
-                if let onPeerReady {
-                    Task { await onPeerReady() }
+            switch entry.mode {
+            case .tlsPSK:
+                guard LANTLS.isAuthenticated(entry.connection) else {
+                    removeConnection(key: key, error: SyncTransportError.notConnected)
+                    return
+                }
+                connections[key] = entry
+                completeAuthentication(key: key, session: nil)
+
+            case .cnl2Server, .cnl2Client:
+                if entry.isAuthenticated {
+                    entry.isReady = true
+                    connections[key] = entry
+                    return
+                }
+                guard !entry.v2HandshakeStarted else {
+                    connections[key] = entry
+                    return
+                }
+                entry.v2HandshakeStarted = true
+                connections[key] = entry
+                let conn = entry.connection
+                let isClient = (entry.mode == .cnl2Client)
+                let psk = credentials.preSharedKey
+                Task { [weak self] in
+                    await self?.runCNL2Handshake(connection: conn, key: key, isClient: isClient, psk: psk)
                 }
             }
 
@@ -598,9 +767,85 @@ public actor LANTransport: SyncTransport {
         continuation?.yield(envelope)
         if isComplete {
             removeConnection(key: key, error: nil)
+        } else if let session = entry.v2Session {
+            let conn = entry.connection
+            Task { [weak self] in
+                await self?.receiveNextV2Frame(from: conn, session: session, key: key)
+            }
         } else {
             receiveNextFrame(from: entry.connection, key: key)
         }
+    }
+
+    private func completeAuthentication(key: UUID, session: LANv2Session?) {
+        guard var entry = connections[key], entry.connection.state == .ready else { return }
+        let shouldStartReceive = !entry.isAuthenticated
+        entry.handshakeTimer.cancel()
+        if let session { entry.v2Session = session }
+        entry.isAuthenticated = true
+        entry.isReady = true
+        let waiters = entry.readinessWaiters
+        entry.readinessWaiters.removeAll()
+        connections[key] = entry
+
+        for waiter in waiters { waiter.resume() }
+        guard shouldStartReceive else { return }
+        if let onPeerReady { Task { await onPeerReady() } }
+        if let session = entry.v2Session {
+            let conn = entry.connection
+            Task { [weak self] in await self?.receiveNextV2Frame(from: conn, session: session, key: key) }
+        } else {
+            receiveNextFrame(from: entry.connection, key: key)
+        }
+    }
+
+    private func runCNL2Handshake(connection: NWConnection, key: UUID, isClient: Bool, psk: SymmetricKey) async {
+        do {
+            let session: LANv2Session
+            if isClient {
+                let state = try LANv2Protocol.makeClientHello(psk: psk)
+                try await Self.sendFramed(state.wireMessage, over: connection)
+                let serverHello = try await Self.receiveExact(LANv2Protocol.helloByteCount, from: connection)
+                session = try LANv2Protocol.finishClientHandshake(clientState: state, serverHelloWire: serverHello, psk: psk)
+            } else {
+                let clientHello = try await Self.receiveExact(LANv2Protocol.helloByteCount, from: connection)
+                let result = try LANv2Protocol.processClientHello(clientHello, psk: psk)
+                try await Self.sendFramed(result.serverHelloWire, over: connection)
+                session = result.session
+            }
+            guard connections[key]?.connection === connection else { return }
+            completeAuthentication(key: key, session: session)
+        } catch {
+            removeConnection(key: key, error: SyncTransportError.sendFailed("CNL2 handshake failed: \(error.localizedDescription)"))
+        }
+    }
+
+    private func receiveNextV2Frame(from connection: NWConnection, session: LANv2Session, key: UUID) async {
+        do {
+            let header = try await Self.receiveExact(LANFrameCodec.headerByteCount, from: connection)
+            let bodyLength = try LANFrameCodec.decodeHeader(header, maxFrameSize: LANv2Protocol.maxCiphertextFrameSize)
+            let plaintext = try session.openRecordBody(try await Self.receiveExact(bodyLength, from: connection))
+            handleReceivedEnvelope(try LANFrameCodec.decodePayload(plaintext), isComplete: false, key: key)
+        } catch {
+            removeConnection(key: key, error: nil)
+        }
+    }
+
+    private static func receiveExact(_ length: Int, from connection: NWConnection) async throws -> Data {
+        guard length > 0 else { return Data() }
+        var collected = Data(capacity: length)
+        while collected.count < length {
+            let remaining = length - collected.count
+            let chunk: Data = try await withCheckedThrowingContinuation { cont in
+                connection.receive(minimumIncompleteLength: 1, maximumLength: remaining) { data, _, _, error in
+                    if let error { cont.resume(throwing: error) }
+                    else if let data, !data.isEmpty { cont.resume(returning: data) }
+                    else { cont.resume(throwing: SyncTransportError.notConnected) }
+                }
+            }
+            collected.append(chunk)
+        }
+        return collected
     }
 
     private static func sendFramed(_ data: Data, over connection: NWConnection) async throws {

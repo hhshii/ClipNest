@@ -253,4 +253,102 @@ class RelayAndCoordinatorTests {
             server.shutdown()
         }
     }
+
+    @Test
+    fun lanV2HandshakeRejectsWrongPskAndTransfersTextAndImageWithoutRelay() = runTest {
+        val sharedKey = ByteArray(32) { (it * 13 + 5).toByte() }
+        val wrongKey = ByteArray(32) { (it * 7 + 1).toByte() }
+        val cryptoA = E2EECrypto(InMemoryKeyProvider(sharedKey))
+        val cryptoB = E2EECrypto(InMemoryKeyProvider(sharedKey))
+        val wrongCrypto = E2EECrypto(InMemoryKeyProvider(wrongKey))
+
+        // 1. Unit-level CNL2 handshake, authentication & tamper checks
+        val psk = cryptoA.transportCredentials().lan.preSharedKey
+        val badPsk = wrongCrypto.transportCredentials().lan.preSharedKey
+        val clientHello = app.fawen.clipnest.sync.LanV2Protocol.makeClientHello(psk)
+        assertEquals(app.fawen.clipnest.sync.LanV2Protocol.HELLO_BYTES, clientHello.wireMessage.size)
+
+        var rejectedBadPsk = false
+        try {
+            app.fawen.clipnest.sync.LanV2Protocol.processClientHello(clientHello.wireMessage, badPsk)
+        } catch (_: app.fawen.clipnest.sync.LanV2Exception) {
+            rejectedBadPsk = true
+        }
+        assertTrue(rejectedBadPsk)
+
+        val serverRes = app.fawen.clipnest.sync.LanV2Protocol.processClientHello(clientHello.wireMessage, psk)
+        val clientSess = app.fawen.clipnest.sync.LanV2Protocol.finishClientHandshake(
+            clientHello,
+            serverRes.serverHelloWire,
+            psk
+        )
+        val payload = "CNL2 Android direct payload".toByteArray(Charsets.UTF_8)
+        val framed = clientSess.sealFramedRecord(payload)
+        val body = framed.copyOfRange(4, framed.size)
+        assertArrayEquals(payload, serverRes.session.openRecordBody(body))
+
+        val tampered = body.copyOf()
+        tampered[0] = (tampered[0].toInt() xor 0xFF).toByte()
+        var rejectedTamper = false
+        try {
+            serverRes.session.openRecordBody(tampered)
+        } catch (_: app.fawen.clipnest.sync.LanV2Exception) {
+            rejectedTamper = true
+        }
+        assertTrue(rejectedTamper)
+
+        // 2. End-to-end LAN-only (Relay OFF) sync between two Android SyncCoordinators over real loopback TCP
+        val storeA = FileClipStore(tempFolder.newFile("lan-a.json"))
+        val storeB = FileClipStore(tempFolder.newFile("lan-b.json"))
+        val mediaA = MediaFileStore(tempFolder.newFolder("lan-media-a"))
+        val mediaB = MediaFileStore(tempFolder.newFolder("lan-media-b"))
+
+        val coordA = SyncCoordinator("android-lan-a", "Pixel A", storeA, mediaA, cryptoA)
+        val coordB = SyncCoordinator("android-lan-b", "Pixel B", storeB, mediaB, cryptoB)
+        try {
+            val lanOnly = SyncSettings(isLanEnabled = true, isRelayEnabled = false)
+            coordA.start(lanOnly)
+            coordB.start(lanOnly)
+
+            assertTrue(coordB.lanListeningPort > 0)
+            coordA.connectLanPeer("127.0.0.1", coordB.lanListeningPort)
+
+            val textReport = coordA.captureLocalText("Direct LAN text with Relay OFF!")
+            assertTrue(textReport.sentViaLan)
+            assertFalse(textReport.sentViaRelay)
+
+            val imageBytes = ByteArray(48 * 1024) { (it % 239).toByte() }
+            val imgReport = coordB.captureLocalMedia(
+                kind = ClipContentKind.IMAGE,
+                data = imageBytes,
+                fileName = "lan-photo.jpg",
+                mimeType = "image/jpeg"
+            )
+            assertTrue(imgReport.sentViaLan)
+            assertFalse(imgReport.sentViaRelay)
+
+            // Wait briefly for loopback IO delivery
+            val deadline = System.currentTimeMillis() + 3_000L
+            while (System.currentTimeMillis() < deadline) {
+                val aItems = storeA.list()
+                val bItems = storeB.list()
+                if (bItems.any { it.id == textReport.item.id } &&
+                    aItems.any { it.id == imgReport.item.id && it.localMediaFileName != null }
+                ) {
+                    break
+                }
+                Thread.sleep(20L)
+            }
+
+            assertTrue(storeB.list().any { it.id == textReport.item.id && it.text == "Direct LAN text with Relay OFF!" })
+            val receivedImg = storeA.list().firstOrNull { it.id == imgReport.item.id }
+            assertNotNull(receivedImg)
+            val savedFile = coordA.ensureLocalMediaFile(receivedImg!!)
+            assertNotNull(savedFile)
+            assertArrayEquals(imageBytes, savedFile!!.readBytes())
+        } finally {
+            coordA.stop()
+            coordB.stop()
+        }
+    }
 }

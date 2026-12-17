@@ -101,7 +101,7 @@ fun SettingsSheet(
             // Section 1: Independent Sync Channels
             SettingsSectionCard(title = "同步通道（即时生效）") {
                 SettingToggleRow(
-                    title = "局域网发现 (LAN)",
+                    title = "局域网直连 (LAN)",
                     subtitle = lanStatus.statusNote,
                     checked = settings.isLanEnabled,
                     onCheckedChange = onToggleLan

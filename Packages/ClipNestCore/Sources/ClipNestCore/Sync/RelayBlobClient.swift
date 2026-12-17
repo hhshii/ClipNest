@@ -13,7 +13,16 @@ public struct RelayBlobClient: Sendable {
     private let roomAuthToken: String?
     private let session: URLSession
 
-    public init?(relayBaseURL: URL, roomAuthToken: String? = nil, session: URLSession = .shared) {
+    public static let fastSession: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.waitsForConnectivity = false
+        config.httpMaximumConnectionsPerHost = 6
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 120
+        return URLSession(configuration: config)
+    }()
+
+    public init?(relayBaseURL: URL, roomAuthToken: String? = nil, session: URLSession = RelayBlobClient.fastSession) {
         guard session.configuration.identifier == nil,
               var components = RelayEndpoint.validatedComponents(for: relayBaseURL) else {
             return nil
@@ -145,7 +154,7 @@ public struct RelayBlobClient: Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         applyAuthHeader(to: &request, overrideToken: overrideToken)
-        request.timeoutInterval = 15
+        request.timeoutInterval = 8
 
         let (data, response) = try await session.data(for: request, delegate: RelayRedirectDelegate.shared)
         guard let http = response as? HTTPURLResponse else {

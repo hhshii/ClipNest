@@ -299,23 +299,31 @@ func (t *Transport) Send(ctx context.Context, env model.SyncEnvelope) error {
 		return ErrNotConnected
 	}
 
-	framed, err := EncodeEnvelope(env, t.maxFrameSize)
-	if err != nil {
-		return err
-	}
-
+	var framed []byte
 	var delivered int
 	var lastErr error
 	for _, pc := range peers {
-		pc.writeMu.Lock()
-		deadline := time.Now().Add(10 * time.Second)
-		if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-			deadline = dl
+		var wErr error
+		if envConn, ok := pc.conn.(EnvelopeConn); ok {
+			wErr = envConn.WriteEnvelope(ctx, env, t.maxFrameSize)
+		} else {
+			if framed == nil {
+				var encErr error
+				framed, encErr = EncodeEnvelope(env, t.maxFrameSize)
+				if encErr != nil {
+					return encErr
+				}
+			}
+			pc.writeMu.Lock()
+			deadline := time.Now().Add(10 * time.Second)
+			if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+				deadline = dl
+			}
+			_ = pc.conn.SetWriteDeadline(deadline)
+			_, wErr = pc.conn.Write(framed)
+			_ = pc.conn.SetWriteDeadline(time.Time{})
+			pc.writeMu.Unlock()
 		}
-		_ = pc.conn.SetWriteDeadline(deadline)
-		_, wErr := pc.conn.Write(framed)
-		_ = pc.conn.SetWriteDeadline(time.Time{})
-		pc.writeMu.Unlock()
 		if wErr != nil {
 			lastErr = wErr
 			t.removeConn(pc.peerKey, pc.conn)
@@ -333,10 +341,20 @@ func (t *Transport) Send(ctx context.Context, env model.SyncEnvelope) error {
 }
 
 func (t *Transport) handleDiscoveredPeer(ctx context.Context, peer Peer) {
-	if t.secureDialer == nil || peer.Port == 0 || len(peer.Addrs) == 0 {
+	if t.secureDialer == nil || len(peer.Addrs) == 0 {
 		return
 	}
-	addr := net.JoinHostPort(peer.Addrs[0].String(), fmt.Sprintf("%d", peer.Port))
+	targetPort := peer.Port
+	if _, isCNL2 := t.secureDialer.(*CNL2Provider); isCNL2 {
+		if peer.V2Port == 0 {
+			return
+		}
+		targetPort = peer.V2Port
+	}
+	if targetPort == 0 {
+		return
+	}
+	addr := net.JoinHostPort(peer.Addrs[0].String(), fmt.Sprintf("%d", targetPort))
 	go func() {
 		_ = t.Connect(ctx, addr)
 	}()
@@ -401,8 +419,15 @@ func (t *Transport) removeConn(peerKey string, conn net.Conn) {
 
 func (t *Transport) readLoop(pc *peerConn) {
 	defer t.removeConn(pc.peerKey, pc.conn)
+	envConn, isEnvelopeConn := pc.conn.(EnvelopeConn)
 	for {
-		env, err := ReadFrame(pc.conn, t.maxFrameSize)
+		var env model.SyncEnvelope
+		var err error
+		if isEnvelopeConn {
+			env, err = envConn.ReadEnvelope(t.maxFrameSize)
+		} else {
+			env, err = ReadFrame(pc.conn, t.maxFrameSize)
+		}
 		if err != nil {
 			return
 		}

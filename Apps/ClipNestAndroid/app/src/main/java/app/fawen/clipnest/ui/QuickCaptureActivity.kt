@@ -35,7 +35,7 @@ class QuickCaptureActivity : Activity() {
                     val report = app.syncCoordinator.captureLocalText(read.text)
                     when {
                         report.skippedReason != null -> report.skippedReason
-                        report.sentViaRelay -> "已加密同步到剪存"
+                        report.delivered -> "已加密同步到剪存"
                         else -> "已保存到剪存（本地）"
                     }
                 }
@@ -51,11 +51,11 @@ class QuickCaptureActivity : Activity() {
                             fileName = media.fileName,
                             mimeType = media.mimeType
                         )
-                        if (report.sentViaRelay) "媒体已加密同步到剪存" else (report.skippedReason ?: "媒体已保存到剪存")
+                        if (report.delivered) "媒体已加密同步到剪存" else (report.skippedReason ?: "媒体已保存到剪存")
                     }
                 }
                 ClipboardReadResult.Empty -> {
-                    val pulled = app.syncCoordinator.pullRecentFromRelay()
+                    val pulled = app.syncCoordinator.pullFromEnabledChannels()
                     if (pulled > 0) "已从其他设备拉取 $pulled 条记录" else "剪贴板为空，暂无新同步内容"
                 }
             }

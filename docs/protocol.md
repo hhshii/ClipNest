@@ -205,12 +205,46 @@ Base URL scheme is normalized `wss -> https`, `ws -> http`, with path/query/frag
 
 - **Service Type**: `_clipnest._tcp` (domain `local.`)
 - **Instance Name**: `clipnest-<first 8 chars of deviceID>`
-- **TXT Record**: `r=<lanRoomTag>` (12-char lowercase hex derived via HKDF; never leaks `roomID`).
+- **TXT Records**:
+  - `r=<lanRoomTag>` (required; 12-char lowercase hex derived via HKDF; never leaks `roomID`).
+  - `v=2` (advertised by cross-platform peers such as Android, Windows/Go, and HarmonyOS whose primary SRV port speaks `CNL2` directly).
+  - `x=<v2Port>` (advertised by Apple peers whose primary SRV port speaks legacy TLS 1.2 PSK for backward compatibility while `<v2Port>` speaks `CNL2` for cross-platform peers).
 - Peers MUST ignore their own instance name and only initiate connections to peers whose TXT key `r` (case-insensitive) equals their own `lanRoomTag`.
 
-### 4.2 Transport Security (TLS 1.2 PSK)
+### 4.2 Cross-Platform Transport Security: `CNL2` (LAN v2)
 
-Apple's `LANTransport` (`Packages/ClipNestCore/Sources/ClipNestCore/Sync/LANTLS.swift`) mandates:
+To enable native, zero-dependency, mutually authenticated, forward-secret LAN transfers across **macOS, iOS, Android (API 26+), Windows/Linux (Go stdlib), and HarmonyOS**, ClipNest defines the **`CNL2`** protocol on top of TCP (`TCP_NODELAY` enabled, 5-second handshake timeout):
+
+1. **Primitives** (natively available on all 5 platforms):
+   - Ephemeral **ECDH P-256** (`secp256r1`), public key encoded as 65-byte uncompressed SEC1 (`0x04 || X(32B) || Y(32B)`).
+   - **HMAC-SHA256** keyed by the 32-byte `lanPSK`.
+   - **HKDF-SHA256** (RFC 5869) and **AES-256-GCM** (12-byte nonce, 16-byte tag).
+2. **1-RTT Mutually Authenticated Handshake** (both messages fixed 134 bytes):
+   - **Client → Server (`ClientHello`)**:
+     - `magic` (`"CNL2"`, 4 B) || `version` (`0x02`, 1 B) || `clientPub` (65 B) || `clientNonce` (32 B) || `clientAuth` (32 B)
+     - `clientAuth = HMAC-SHA256(lanPSK, "clipnest.lan.v2.c2s" || clientPub || clientNonce)`
+     - Server verifies `clientAuth` in constant time before performing ECDH; strangers are dropped immediately.
+   - **Server → Client (`ServerHello`)**:
+     - `transcript = "CNL2" || 0x02 || clientPub || clientNonce || serverPub || serverNonce`
+     - `serverAuth = HMAC-SHA256(lanPSK, "clipnest.lan.v2.s2c" || transcript)`
+     - Wire: `"CNL2"` (4 B) || `0x02` (1 B) || `serverPub` (65 B) || `serverNonce` (32 B) || `serverAuth` (32 B)
+     - Client verifies `serverAuth` in constant time.
+3. **Session Key Schedule (Forward Secret)**:
+   - `sharedSecret = ECDH-P256(localPriv, peerPub)` (32 B big-endian X-coordinate)
+   - `ikm = sharedSecret || lanPSK` (64 B), `salt = SHA-256(transcript)` (32 B)
+   - `c2sKey = HKDF-SHA256(ikm, salt, "clipnest.lan.v2.key.c2s", 32)`
+   - `s2cKey = HKDF-SHA256(ikm, salt, "clipnest.lan.v2.key.s2c", 32)`
+   - `c2sIV  = HKDF-SHA256(ikm, salt, "clipnest.lan.v2.iv.c2s", 4)`
+   - `s2cIV  = HKDF-SHA256(ikm, salt, "clipnest.lan.v2.iv.s2c", 4)`
+4. **Encrypted Record Framing**:
+   - Each direction maintains a strictly monotonic `uint64` sequence number `seq` starting at `0`.
+   - `nonce (12 B) = directionIV (4 B) || bigEndian64(seq) (8 B)`
+   - `aad (12 B)   = bigEndian64(seq) (8 B) || bigEndian32(len(plaintext)) (4 B)`
+   - Wire: `bigEndian32(len(ciphertext) + 16) (4 B) || AES-256-GCM(key, nonce, plaintext, aad)` where `plaintext` is the UTF-8 JSON `SyncEnvelope`.
+
+### 4.3 Legacy Apple Transport Security (TLS 1.2 PSK)
+
+For backward compatibility with existing Apple-only clients, Apple's `LANTransport` (`Packages/ClipNestCore/Sources/ClipNestCore/Sync/LANTLS.swift`) continues to listen on its primary port with:
 
 - **Protocol version**: TLS 1.2 ONLY (`min = TLSv1.2`, `max = TLSv1.2`)
 - **Cipher suite**: `TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256` (`0xCCAC`)
@@ -219,12 +253,9 @@ Apple's `LANTransport` (`Packages/ClipNestCore/Sources/ClipNestCore/Sync/LANTLS.
 - **Options**: tickets disabled, resumption disabled, false start disabled, renegotiation disabled
 - **Limits**: max 16 total connections, max 8 pending unauthenticated connections, 5-second handshake timeout
 
-> **Cross-Platform Interoperability Note (Pure Go & Android)**:
-> - Go's standard library `crypto/tls` does **not** implement TLS 1.2 PSK cipher suites (`TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256`).
-> - Android's standard `SSLSocket` / Conscrypt does not expose `TLS_ECDHE_PSK_WITH_CHACHA20_POLY1305_SHA256` in public APIs without custom native bindings.
-> - **Fail-Closed Rule**: Non-Apple clients MUST **never** fall back to unauthenticated plaintext TCP when speaking to LAN peers. In `Packages/ClipNestCoreGo/lan`, mDNS `_clipnest._tcp` discovery/advertisement and length-prefixed framing are fully implemented, while the default pure-Go transport reports `ErrTLSPSKUnsupported` unless a compatible TLS-PSK `ConnDialer`/`ConnListener` is plugged in. Cross-platform syncing between macOS/iOS, Windows, and Android works end-to-end encrypted out of the box over the **Relay** channel.
+- **Fail-Closed Rule**: Clients MUST **never** fall back to unauthenticated plaintext TCP on LAN.
 
-### 4.3 Length-Prefixed Binary Framing
+### 4.4 Length-Prefixed Binary Framing (TLS 1.2 PSK Streams)
 
 Over an authenticated LAN stream, each `SyncEnvelope` is framed as:
 

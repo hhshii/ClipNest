@@ -1,5 +1,11 @@
 import { describe, expect, test } from 'bun:test';
 import {
+  CNL2_HELLO_BYTES,
+  finishCNL2ClientHandshake,
+  makeCNL2ClientHello,
+  processCNL2ClientHello,
+} from '../entry/src/main/ets/core/LANv2Protocol';
+import {
   allowsRelayRedirect,
   classifyText,
   cleanTrackingParameters,
@@ -182,5 +188,27 @@ describe('ContentClassifier & URL tracking parameter cleaner', () => {
     expect(cleanTrackingParameters('https://example.com/?fbclid=1&gclid=2')).toBe(
       'https://example.com/'
     );
+  });
+
+  test('CNL2 cross-platform handshake authenticates PSK, rejects wrong PSK, and encrypts framed records', async () => {
+    const psk = new Uint8Array(32).fill(0x42);
+    const badPsk = new Uint8Array(32).fill(0x99);
+
+    const clientHello = await makeCNL2ClientHello(psk);
+    expect(clientHello.wireMessage.length).toBe(CNL2_HELLO_BYTES);
+
+    await expect(processCNL2ClientHello(clientHello.wireMessage, badPsk)).rejects.toThrow();
+
+    const serverRes = await processCNL2ClientHello(clientHello.wireMessage, psk);
+    const clientSess = await finishCNL2ClientHandshake(clientHello, serverRes.serverHelloWire, psk);
+
+    const plain = new TextEncoder().encode('Hello CNL2 from HarmonyOS!');
+    const framed = await clientSess.sealFramedRecord(plain);
+    const decrypted = await serverRes.session.openRecordBody(framed.subarray(4));
+    expect(new TextDecoder().decode(decrypted)).toBe('Hello CNL2 from HarmonyOS!');
+
+    const tampered = new Uint8Array(framed.subarray(4));
+    tampered[0] ^= 0xff;
+    await expect(serverRes.session.openRecordBody(tampered)).rejects.toThrow();
   });
 });

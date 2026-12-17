@@ -505,12 +505,19 @@ func (c *SyncCoordinator) startLAN(parentCtx context.Context) error {
 			c.mu.Unlock()
 			return err
 		}
+		dialer := c.lanSecureDialer
+		listener := c.lanSecureListener
+		if dialer == nil && listener == nil {
+			cnl2 := lan.NewCNL2Provider()
+			dialer = cnl2
+			listener = cnl2
+		}
 		lanT = lan.NewTransport(lan.TransportConfig{
 			DeviceID:       c.deviceID,
 			Credentials:    creds.LAN,
 			EnableMDNS:     !c.disableMDNS,
-			SecureDialer:   c.lanSecureDialer,
-			SecureListener: c.lanSecureListener,
+			SecureDialer:   dialer,
+			SecureListener: listener,
 			OnStateChange: func(_ lan.State) {
 				c.notifyStatus()
 			},

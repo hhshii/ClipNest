@@ -277,8 +277,10 @@ enum ClipFormatting {
 }
 
 /// Precomputed display metadata for a `ClipItem` so 120fps grid scrolling never
-/// re-parses `URLComponents`, hex colors, or code heuristics inside `body`.
+/// re-parses `URLComponents`, hex colors, long text snippets, or code heuristics inside `body`.
 struct ClipTileDisplayMeta: Equatable, Sendable {
+    let previewText: String
+    let hasNonWhitespaceText: Bool
     let host: String?
     let hasCleanableURL: Bool
     let parsedColor: ClipParsedColor?
@@ -287,18 +289,26 @@ struct ClipTileDisplayMeta: Equatable, Sendable {
 
 @MainActor
 enum ClipTileMetaCache {
-    private static var cache: [String: ClipTileDisplayMeta] = [:]
+    private struct Key: Hashable {
+        let id: UUID
+        let hash: String
+        let size: Int
+    }
+
+    private static var cache: [Key: ClipTileDisplayMeta] = [:]
 
     static func meta(for item: ClipItem) -> ClipTileDisplayMeta {
-        let key = "\(item.id.uuidString)|\(item.contentHash)"
-        if let hit = cache[key] {
-            return hit
-        }
+        let key = Key(id: item.id, hash: item.contentHash, size: item.mediaByteSize ?? 0)
+        if let hit = cache[key] { return hit }
+        let previewText = item.previewSnippet(maxLength: 240)
+        let hasNonWhitespaceText = item.text?.contains(where: { !$0.isWhitespace }) ?? false
         let host = item.kind == .url ? ClipFormatting.extractedHost(from: item.text) : nil
         let hasCleanableURL = item.kind == .url && ClipFormatting.cleanedURLString(from: item.text) != nil
         let parsedColor: ClipParsedColor? = (item.kind == .color) ? item.text.flatMap(ClipParsedColor.init(hexString:)) : nil
         let isCodeTile = item.kind == .text && ClipFormatting.looksLikeCode(item.text)
         let computed = ClipTileDisplayMeta(
+            previewText: previewText,
+            hasNonWhitespaceText: hasNonWhitespaceText,
             host: host,
             hasCleanableURL: hasCleanableURL,
             parsedColor: parsedColor,
@@ -312,15 +322,34 @@ enum ClipTileMetaCache {
     }
 }
 
-/// Narrow leaf view for relative timestamps so periodic minute ticks NEVER invalidate
-/// the parent grid, cards, or thumbnails.
+/// Single shared minute clock so 20+ visible cards share ONE 60-second timer
+/// instead of spawning 20 independent `TimelineView` schedulers.
+@MainActor
+@Observable
+final class SharedRelativeMinuteClock {
+    static let shared = SharedRelativeMinuteClock()
+    private(set) var now: Date = Date()
+    @ObservationIgnored private var tickTask: Task<Void, Never>?
+
+    private init() {
+        tickTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(60))
+                guard !Task.isCancelled, let self else { return }
+                self.now = Date()
+            }
+        }
+    }
+}
+
+/// Narrow leaf view for relative timestamps driven by `SharedRelativeMinuteClock` so periodic
+/// minute ticks NEVER invalidate the parent grid, cards, or thumbnails.
 struct RelativeTimeLabel: View {
     let date: Date
+    private let clock = SharedRelativeMinuteClock.shared
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 60)) { context in
-            Text(ClipFormatting.relativeTimeText(for: date, relativeTo: context.date))
-        }
+        Text(ClipFormatting.relativeTimeText(for: date, relativeTo: clock.now))
     }
 }
 
@@ -501,7 +530,8 @@ struct LiveStatusDot: View {
 
     var body: some View {
         ZStack {
-            if isOnline && !reduceMotion {
+            // Only pulse when reconnecting/offline; keep stable online state zero-overhead (no continuous PhaseAnimator).
+            if !isOnline && !reduceMotion {
                 PhaseAnimator([false, true]) { expanded in
                     Circle()
                         .fill(dotColor.opacity(expanded ? 0 : 0.42))
@@ -589,21 +619,80 @@ struct FullCardCopyVeil: View {
     var cornerRadius: CGFloat = ClipMetrics.widgetRadius
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isMounted = false
+    @State private var visualCopied = false
     @State private var lastTitle = "已复制"
     @State private var lastSubtitle: String?
     @State private var haloExpanded = false
     @State private var copyGeneration = 0
+    @State private var unmountTask: Task<Void, Never>?
 
     private var veilAnimation: Animation {
         if reduceMotion {
             return .easeInOut(duration: 0.18)
         }
-        return isCopied
+        return visualCopied
             ? .spring(response: 0.30, dampingFraction: 0.90, blendDuration: 0.06)
             : .spring(response: 0.28, dampingFraction: 0.94, blendDuration: 0.06)
     }
 
     var body: some View {
+        // Lazily mount the gradient + offscreen mask subtree ONLY while actively copied or draining out,
+        // eliminating offscreen mask passes and halving layer count across all idle grid cards.
+        Group {
+            if isMounted || isCopied {
+                mountedVeilContent
+            }
+        }
+        .allowsHitTesting(false)
+        .onChange(of: isCopied, initial: true) { _, nowCopied in
+            unmountTask?.cancel()
+            unmountTask = nil
+            if nowCopied {
+                lastTitle = title
+                lastSubtitle = subtitle
+                isMounted = true
+                copyGeneration &+= 1
+                withAnimation(veilAnimation) {
+                    visualCopied = true
+                }
+            } else {
+                haloExpanded = false
+                withAnimation(veilAnimation) {
+                    visualCopied = false
+                }
+                if isMounted {
+                    unmountTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(380))
+                        guard !Task.isCancelled, !isCopied else { return }
+                        isMounted = false
+                    }
+                }
+            }
+        }
+        .onChange(of: title) { _, newTitle in
+            if isCopied {
+                lastTitle = newTitle
+                copyGeneration &+= 1
+            }
+        }
+        .onChange(of: subtitle) { _, newSubtitle in
+            if isCopied {
+                lastSubtitle = newSubtitle
+            }
+        }
+        .task(id: copyGeneration) {
+            guard isCopied, !reduceMotion, copyGeneration > 0 else { return }
+            haloExpanded = false
+            await Task.yield()
+            guard !Task.isCancelled, isCopied else { return }
+            withAnimation(.easeOut(duration: 0.54)) {
+                haloExpanded = true
+            }
+        }
+    }
+
+    private var mountedVeilContent: some View {
         ZStack {
             LinearGradient(
                 colors: [
@@ -630,7 +719,7 @@ struct FullCardCopyVeil: View {
                             .strokeBorder(.white.opacity(haloExpanded ? 0 : 0.55), lineWidth: 2)
                             .frame(width: 38, height: 38)
                             .scaleEffect(haloExpanded ? 1.85 : 0.85)
-                            .opacity(isCopied ? 1 : 0)
+                            .opacity(visualCopied ? 1 : 0)
                     }
 
                     Image(systemName: "checkmark")
@@ -638,11 +727,11 @@ struct FullCardCopyVeil: View {
                         .foregroundStyle(.white)
                         .frame(width: 36, height: 36)
                         .background(.white.opacity(0.24), in: Circle())
-                        .scaleEffect(isCopied || reduceMotion ? 1.0 : 0.62)
-                        .offset(y: isCopied || reduceMotion ? 0 : 8)
+                        .scaleEffect(visualCopied || reduceMotion ? 1.0 : 0.62)
+                        .offset(y: visualCopied || reduceMotion ? 0 : 8)
                         .animation(
                             ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion),
-                            value: isCopied
+                            value: visualCopied
                         )
                 }
                 .frame(width: 40, height: 40)
@@ -663,7 +752,7 @@ struct FullCardCopyVeil: View {
                             .contentTransition(.opacity)
                     }
                 }
-                .offset(y: isCopied || reduceMotion ? 0 : 6)
+                .offset(y: visualCopied || reduceMotion ? 0 : 6)
                 .animation(
                     ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
                     value: lastTitle
@@ -674,55 +763,25 @@ struct FullCardCopyVeil: View {
                 )
                 .animation(
                     ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion),
-                    value: isCopied
+                    value: visualCopied
                 )
             }
             .padding(.horizontal, 8)
-            .opacity(isCopied ? 1 : 0)
+            .opacity(visualCopied ? 1 : 0)
             .animation(
                 ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
-                value: isCopied
+                value: visualCopied
             )
         }
         .mask {
-            BottomFillMaskShape(progress: reduceMotion ? 1 : (isCopied ? 1 : 0))
-                .animation(veilAnimation, value: isCopied)
+            BottomFillMaskShape(progress: reduceMotion ? 1 : (visualCopied ? 1 : 0))
+                .animation(veilAnimation, value: visualCopied)
         }
-        .opacity(reduceMotion ? (isCopied ? 1 : 0) : 1)
+        .opacity(reduceMotion ? (visualCopied ? 1 : 0) : 1)
         .animation(
             reduceMotion ? .easeInOut(duration: 0.18) : nil,
-            value: isCopied
+            value: visualCopied
         )
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius))
-        .allowsHitTesting(false)
-        .onChange(of: isCopied, initial: true) { _, nowCopied in
-            if nowCopied {
-                lastTitle = title
-                lastSubtitle = subtitle
-                copyGeneration &+= 1
-            } else {
-                haloExpanded = false
-            }
-        }
-        .onChange(of: title) { _, newTitle in
-            if isCopied {
-                lastTitle = newTitle
-                copyGeneration &+= 1
-            }
-        }
-        .onChange(of: subtitle) { _, newSubtitle in
-            if isCopied {
-                lastSubtitle = newSubtitle
-            }
-        }
-        .task(id: copyGeneration) {
-            guard isCopied, !reduceMotion, copyGeneration > 0 else { return }
-            haloExpanded = false
-            await Task.yield()
-            guard !Task.isCancelled, isCopied else { return }
-            withAnimation(.easeOut(duration: 0.54)) {
-                haloExpanded = true
-            }
-        }
     }
 }

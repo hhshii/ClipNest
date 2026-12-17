@@ -149,7 +149,7 @@ fun ClipNestScreen(
                         label = "LAN",
                         dotColor = when {
                             !settings.isLanEnabled -> StatusGray
-                            lanStatus.hasPeers -> StatusGreen
+                            lanStatus.isConnected -> StatusGreen
                             else -> StatusAmber
                         },
                         enabled = settings.isLanEnabled,
@@ -395,12 +395,16 @@ private fun RoomStatusStrip(
     onOpenSettings: () -> Unit
 ) {
     val liveSummary = when {
+        relayState == RelayConnectionState.CONNECTED && lanStatus.isConnected ->
+            "局域网直连 ${lanStatus.connectedPeerCount} 台 · 中继在线"
+        lanStatus.isConnected ->
+            "局域网加密直连已就绪（${lanStatus.connectedPeerCount} 台）"
         relayState == RelayConnectionState.CONNECTED && lanStatus.hasPeers ->
-            "中继在线 · 局域网发现 ${lanStatus.peers.size} 台"
+            "中继在线 · 发现 ${lanStatus.peers.size} 台局域网设备"
         relayState == RelayConnectionState.CONNECTED -> "加密中继实时在线"
         relayState == RelayConnectionState.CONNECTING -> "正在连接中继服务器…"
         relayState == RelayConnectionState.RECONNECTING -> "中继重连中…"
-        lanStatus.isEnabled -> "仅局域网发现中（中继已关闭）"
+        lanStatus.isEnabled -> "局域网直连待命中（中继已关闭）"
         else -> "离线本地模式"
     }
 

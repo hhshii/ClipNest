@@ -9,12 +9,24 @@ public enum UpsertOutcome: Equatable, Sendable {
 
 public protocol ClipStore: Sendable {
     func upsert(_ item: ClipItem) async throws -> UpsertOutcome
+    func upsertBatch(_ items: [ClipItem]) async throws -> [UpsertOutcome]
     func updateLocalMedia(id: UUID, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem?
     func attachLocalMedia(matching expected: ClipItem, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem?
     func list(limit: Int?, query: String?, pinnedOnly: Bool) async throws -> [ClipItem]
     func togglePin(id: UUID) async throws -> ClipItem?
     func delete(id: UUID) async throws
     func pruneExpired(now: Date, maxUnpinnedItems: Int) async throws
+}
+
+public extension ClipStore {
+    func upsertBatch(_ items: [ClipItem]) async throws -> [UpsertOutcome] {
+        var outcomes: [UpsertOutcome] = []
+        outcomes.reserveCapacity(items.count)
+        for item in items {
+            outcomes.append(try await upsert(item))
+        }
+        return outcomes
+    }
 }
 
 public actor InMemoryClipStore: ClipStore {
@@ -26,6 +38,11 @@ public actor InMemoryClipStore: ClipStore {
 
     public func upsert(_ item: ClipItem) async throws -> UpsertOutcome {
         history.upsert(item, now: Date())
+    }
+
+    public func upsertBatch(_ items: [ClipItem]) async throws -> [UpsertOutcome] {
+        let now = Date()
+        return items.map { history.upsert($0, now: now) }
     }
 
     public func updateLocalMedia(id: UUID, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem? {
@@ -61,6 +78,8 @@ public actor FileClipStore: ClipStore {
     private let filePath: String
     private let lockURL: URL
     private let maxUnpinnedItems: Int
+    private let encoder: JSONEncoder
+    private let decoder: JSONDecoder
     private var cachedVersion: FileVersion?
     private var history = ClipHistory()
 
@@ -69,6 +88,12 @@ public actor FileClipStore: ClipStore {
         self.filePath = fileURL.path
         self.lockURL = fileURL.appendingPathExtension("lock")
         self.maxUnpinnedItems = maxUnpinnedItems
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        self.encoder = enc
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        self.decoder = dec
     }
 
     public func upsert(_ item: ClipItem) async throws -> UpsertOutcome {
@@ -80,6 +105,31 @@ public actor FileClipStore: ClipStore {
             }
             pending.pruneExpired(now: now, maxUnpinnedItems: maxUnpinnedItems)
             return (outcome, true)
+        }
+    }
+
+    /// Persists multiple items inside a single `flock` + single atomic JSON write,
+    /// avoiding N× full-file serialization during multi-channel pull bursts.
+    public func upsertBatch(_ items: [ClipItem]) async throws -> [UpsertOutcome] {
+        guard !items.isEmpty else { return [] }
+        return try withWriteTransaction { pending in
+            let now = Date()
+            var outcomes: [UpsertOutcome] = []
+            outcomes.reserveCapacity(items.count)
+            var changed = false
+            for item in items {
+                let outcome = pending.upsert(item, now: now)
+                if case .ignoredDuplicate = outcome {
+                    // unchanged
+                } else {
+                    changed = true
+                }
+                outcomes.append(outcome)
+            }
+            if changed {
+                pending.pruneExpired(now: now, maxUnpinnedItems: maxUnpinnedItems)
+            }
+            return (outcomes, changed)
         }
     }
 
@@ -157,8 +207,6 @@ public actor FileClipStore: ClipStore {
         if version != .missing {
             let data = try Data(contentsOf: fileURL)
             if !data.isEmpty {
-                let decoder = JSONDecoder()
-                decoder.dateDecodingStrategy = .iso8601
                 items = try decoder.decode([ClipItem].self, from: data)
             }
         }
@@ -189,8 +237,6 @@ public actor FileClipStore: ClipStore {
             var pending = history
             let (result, changed) = mutate(&pending)
             if changed {
-                let encoder = JSONEncoder()
-                encoder.dateEncodingStrategy = .iso8601
                 let data = try encoder.encode(pending.items)
                 try data.write(to: fileURL, options: .atomic)
                 pending.normalizePersistedDates()

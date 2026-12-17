@@ -555,58 +555,52 @@ final class IOSClipViewModel {
 
             let beforeIDs = Set(items.map(\.id))
             let beforeUpdatedAt = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.updatedAt) })
-            let expectedRoom = (try? crypto.deriveRoomID())?.lowercased()
-            var otherRoomCount = 0
-            var cloudPullError: String?
-            var lanImportedCount = 0
+            let activeCoordinator = coordinator
+            let activeCloudKit = cloudKitTransport
+            let relayURL = syncPreferences.normalizedRelayURL
+            let roomAuth = try? crypto.deriveRoomAuthToken()
+            let roomID = try? crypto.deriveRoomID()
+            let expectedRoom = roomID?.lowercased()
+            let (doLAN, doRelay, myID) = (syncPreferences.lanEnabled, syncPreferences.relayEnabled, deviceID)
 
-            if syncPreferences.lanEnabled {
-                lanImportedCount = await coordinator.pullFromLANPeers()
-            }
-
-            if syncPreferences.relayEnabled,
-               let relayURL = syncPreferences.normalizedRelayURL,
-               let roomAuth = try? crypto.deriveRoomAuthToken(),
-               let blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth),
-               let roomID = try? crypto.deriveRoomID() {
-                if let envelopes = try? await blobClient.fetchRecentEnvelopes(
-                    roomID: roomID,
-                    deviceID: deviceID,
-                    roomAuthToken: roomAuth
-                ) {
-                    for envelope in envelopes where envelope.senderDeviceID != deviceID {
-                        if let expectedRoom, envelope.roomID.lowercased() != expectedRoom {
-                            otherRoomCount += 1
-                            continue
-                        }
-                        await coordinator.handleIncoming(envelope: envelope, via: .relay)
-                    }
-                }
-            }
-
-            if let activeCloudKit = cloudKitTransport {
+            async let lanPullCount: Int = doLAN ? await activeCoordinator.pullFromLANPeers() : 0
+            async let relayPullEnvelopes: [SyncEnvelope] = {
+                guard doRelay, let relayURL, let roomAuth, let roomID,
+                      let client = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth) else { return [] }
+                return (try? await client.fetchRecentEnvelopes(roomID: roomID, deviceID: myID, roomAuthToken: roomAuth)) ?? []
+            }()
+            async let cloudPullOutcome: (envelopes: [SyncEnvelope], error: String?) = {
+                guard let activeCloudKit else { return ([], nil) }
                 do {
-                    let report = try await activeCloudKit.pullRecentWithReport(limit: 20)
-                    cloudPullError = report.cloudKitError
-                    for envelope in report.envelopes where envelope.senderDeviceID != deviceID {
-                        if let expectedRoom, envelope.roomID.lowercased() != expectedRoom {
-                            otherRoomCount += 1
-                            continue
-                        }
-                        await coordinator.handleIncoming(envelope: envelope, via: .cloudKit)
-                    }
+                    let report = try await activeCloudKit.pullRecentWithReport(limit: 20, userInitiated: true)
+                    return (report.envelopes, report.cloudKitError)
                 } catch {
-                    cloudPullError = error.localizedDescription
+                    return ([], error.localizedDescription)
+                }
+            }()
+
+            let (lanImportedCount, relayEnvelopes, cloudOutcome) = await (lanPullCount, relayPullEnvelopes, cloudPullOutcome)
+            let cloudPullError = cloudOutcome.error
+            var otherRoomCount = 0
+            let filterRoom: ([SyncEnvelope]) -> [SyncEnvelope] = { list in
+                list.filter { env in
+                    guard env.senderDeviceID != myID else { return false }
+                    if let expectedRoom, env.roomID.lowercased() != expectedRoom { otherRoomCount += 1; return false }
+                    return true
                 }
             }
+            let relayValid = filterRoom(relayEnvelopes)
+            if !relayValid.isEmpty { await activeCoordinator.handleIncomingBatch(relayValid, via: .relay) }
+            let cloudValid = filterRoom(cloudOutcome.envelopes)
+            if !cloudValid.isEmpty { await activeCoordinator.handleIncomingBatch(cloudValid, via: .cloudKit) }
 
             await reload()
             await refreshRuntimeStatus()
 
-            // Keep the spin animation readable even when LAN/Relay responds in <100ms
+            // Keep the spin animation crisp without adding unnecessary waiting latency
             let elapsed = ContinuousClock.now - startedAt
-            if elapsed < .milliseconds(480) {
-                try? await Task.sleep(for: .milliseconds(480) - elapsed)
+            if elapsed < .milliseconds(260) {
+                try? await Task.sleep(for: .milliseconds(260) - elapsed)
             }
             let importedCount = max(
                 lanImportedCount,
@@ -1044,6 +1038,7 @@ final class IOSClipViewModel {
             : trimmed
         do {
             try crypto.importMasterKeyBase64(payload)
+            CloudKitTransport.clearStoredChangeToken()
             roomFingerprint = crypto.roomFingerprint()
             setKeyMismatchWarning(false)
             successFeedbackCount += 1
@@ -1078,6 +1073,7 @@ final class IOSClipViewModel {
                 try await Task.detached(priority: .userInitiated) {
                     try activeCrypto.applyPassphrase(trimmed)
                 }.value
+                CloudKitTransport.clearStoredChangeToken()
                 roomFingerprint = crypto.roomFingerprint()
                 setKeyMismatchWarning(false)
                 successFeedbackCount += 1

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -47,6 +48,7 @@ type Peer struct {
 	InstanceName string
 	Host         string
 	Port         uint16
+	V2Port       uint16
 	RoomTag      string
 	Addrs        []net.IP
 	SeenAt       time.Time
@@ -103,12 +105,17 @@ func BuildMDNSAnnouncement(instanceName, host string, port uint16, roomTag strin
 	srvData = appendDNSName(srvData, hostFQDN)
 	buf = appendRR(buf, instanceFQDN, dnsTypeSRV, dnsClassIN|0x8000, ttlSeconds, srvData)
 
-	// 3. TXT: <instance>.<service> -> "r=<roomTag>"
-	txtEntry := TXTRoomTagKey + "=" + strings.ToLower(strings.TrimSpace(roomTag))
-	txtData := make([]byte, 0, 1+len(txtEntry))
-	if len(txtEntry) <= 255 {
-		txtData = append(txtData, byte(len(txtEntry)))
-		txtData = append(txtData, []byte(txtEntry)...)
+	// 3. TXT: <instance>.<service> -> "r=<roomTag>", "v=2"
+	txtEntries := []string{
+		TXTRoomTagKey + "=" + strings.ToLower(strings.TrimSpace(roomTag)),
+		"v=2",
+	}
+	txtData := make([]byte, 0, 32)
+	for _, entry := range txtEntries {
+		if len(entry) <= 255 {
+			txtData = append(txtData, byte(len(entry)))
+			txtData = append(txtData, []byte(entry)...)
+		}
 	}
 	buf = appendRR(buf, instanceFQDN, dnsTypeTXT, dnsClassIN|0x8000, ttlSeconds, txtData)
 
@@ -220,10 +227,19 @@ func ParseMDNSPacket(pkt []byte, now time.Time) ([]Peer, error) {
 		instance := orig[:len(orig)-len(suffix)]
 		srv := srvs[lower]
 		txt := txts[lower]
+		var v2Port uint16
+		if strings.TrimSpace(txt["v"]) == "2" && srv.port > 0 {
+			v2Port = srv.port
+		} else if rawX := strings.TrimSpace(txt["x"]); rawX != "" {
+			if parsed, err := strconv.Atoi(rawX); err == nil && parsed > 0 && parsed <= 65535 {
+				v2Port = uint16(parsed)
+			}
+		}
 		peer := Peer{
 			InstanceName: instance,
 			Host:         srv.host,
 			Port:         srv.port,
+			V2Port:       v2Port,
 			RoomTag:      strings.ToLower(txt[TXTRoomTagKey]),
 			SeenAt:       now,
 		}

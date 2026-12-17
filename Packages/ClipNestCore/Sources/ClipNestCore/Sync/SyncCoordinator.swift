@@ -144,6 +144,16 @@ public actor SyncCoordinator {
     private var isStopped = false
     private var lanDeliveryCounter: Int = 0
     private var lastLANDeliveryInstant: ContinuousClock.Instant?
+    private var lanActivityCounter: Int = 0
+    private var lastLANActivityInstant: ContinuousClock.Instant?
+    private var lastLANPullReplyInstant: ContinuousClock.Instant?
+
+    /// Bounded fast-path deduplication cache for multi-channel fan-out (LAN + Relay + iCloud).
+    /// Keyed by `SyncEnvelope.messageID` -> optional `expiresAt` so duplicate echoes arriving on
+    /// slower channels short-circuit in O(1) BEFORE AES-GCM decryption, media file write, or store flock.
+    private static let maxCompletedMessageIDs = 512
+    private var completedMessageIDs: [UUID: Date?] = [:]
+    private var completedMessageOrder: [UUID] = []
 
     public init(
         deviceID: String,
@@ -206,7 +216,6 @@ public actor SyncCoordinator {
         }
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
         for transport in allTransports {
-            try? await transport.start()
             let stream = await transport.incomingStream()
             let channel = transport.channel
             let task = Task { [weak self] in
@@ -215,6 +224,13 @@ public actor SyncCoordinator {
                 }
             }
             listenerTasks.append(task)
+        }
+        await withTaskGroup(of: Void.self) { group in
+            for transport in allTransports {
+                group.addTask {
+                    try? await transport.start()
+                }
+            }
         }
     }
 
@@ -231,6 +247,9 @@ public actor SyncCoordinator {
             download.task.cancel()
         }
         inFlightBlobDownloads.removeAll()
+        completedMessageIDs.removeAll(keepingCapacity: true)
+        completedMessageOrder.removeAll(keepingCapacity: true)
+        lastLANPullReplyInstant = nil
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
         for transport in allTransports {
             await transport.stop()
@@ -553,37 +572,28 @@ public actor SyncCoordinator {
         )
     }
 
-    @discardableResult
-    public func handleIncoming(
-        envelope: SyncEnvelope,
-        via channel: SyncChannelKind,
-        downloadRemoteMedia: Bool = true
-    ) async -> ClipItem? {
-        // Ignore self-originated echoes.
-        guard !isStopped, envelope.senderDeviceID != deviceID else { return nil }
+    private struct PreparedIncoming {
+        let messageID: UUID
+        let item: ClipItem
+        let freshlySavedFileName: String?
+    }
 
-        // Silently ignore envelopes destined for another room (e.g., strangers on shared Wi-Fi).
-        guard let expectedRoomID = try? crypto.deriveRoomID(),
-              envelope.roomID.lowercased() == expectedRoomID.lowercased() else {
-            return nil
-        }
-
-        // Handle LAN peer pull-request control envelopes without attempting AES-GCM decryption.
-        if channel == .lan && envelope.isLANPullRequest {
-            await replyToLANPullRequest()
-            return nil
-        }
-
+    private func prepareIncoming(
+        _ envelope: SyncEnvelope,
+        expectedRoomLower: String,
+        via channel: SyncChannelKind
+    ) async -> PreparedIncoming? {
+        guard !isStopped,
+              envelope.senderDeviceID != deviceID,
+              envelope.roomID.lowercased() == expectedRoomLower,
+              !isCompletedMessageID(envelope.messageID) else { return nil }
         guard var item = try? crypto.open(envelope: envelope) else {
             await onDiagnosticEvent?(.decryptionFailed(senderDeviceID: envelope.senderDeviceID, channel: channel))
             return nil
         }
         guard item.originDeviceID != deviceID, item.canUseContent() else { return nil }
-
-        // Strip local-only filesystem references supplied by remote peers to prevent local path injection.
         item.localMediaFileName = nil
 
-        // Persist inline binary payloads into MediaFileStore so clips-v1.json stays lightweight.
         var freshlySavedFileName: String?
         if item.hasBinaryMedia, let rawData = item.payloadData {
             guard item.matchesMediaHash(rawData), item.canUseContent() else { return nil }
@@ -594,70 +604,179 @@ public actor SyncCoordinator {
                 freshlySavedFileName = savedName
             }
         }
-
-        guard item.canUseContent(), let outcome = try? await store.upsert(item) else {
-            if let savedName = freshlySavedFileName {
-                mediaStore.delete(fileName: savedName)
-            }
+        guard item.canUseContent() else {
+            if let savedName = freshlySavedFileName { mediaStore.delete(fileName: savedName) }
             return nil
         }
+        return PreparedIncoming(messageID: envelope.messageID, item: item, freshlySavedFileName: freshlySavedFileName)
+    }
 
+    private func finalizeIncoming(
+        entry: PreparedIncoming,
+        outcome: UpsertOutcome,
+        via channel: SyncChannelKind,
+        downloadRemoteMedia: Bool,
+        returnDuplicate: Bool
+    ) async -> (item: ClipItem?, shouldNotify: Bool) {
         switch outcome {
         case .ignoredDuplicate(let existing):
-            // If Relay pointer arrived first (without local file) and LAN arrived second with the full payload,
-            // attach the LAN-delivered file immediately instead of discarding it!
-            let sameContent = existing.kind == item.kind && existing.contentHash == item.contentHash
-            if let savedName = freshlySavedFileName {
-                if sameContent, existing.canUseContent(), item.canUseContent(),
-                   existing.localMediaFileName == nil,
-                   let byteSize = item.mediaByteSize,
-                   let updated = try? await store.attachLocalMedia(
-                    matching: existing,
-                    localMediaFileName: savedName,
-                    mediaByteSize: byteSize
-                   ) {
+            let sameContent = existing.kind == entry.item.kind && existing.contentHash == entry.item.contentHash
+            if let savedName = entry.freshlySavedFileName {
+                if sameContent, existing.canUseContent(), entry.item.canUseContent(),
+                   existing.localMediaFileName == nil, let byteSize = entry.item.mediaByteSize,
+                   let updated = try? await store.attachLocalMedia(matching: existing, localMediaFileName: savedName, mediaByteSize: byteSize) {
                     cancelMediaDownload(for: existing.id)
-                    guard updated.canUseContent(), !isStopped else { return nil }
+                    guard updated.canUseContent(), !isStopped else { return (nil, false) }
+                    recordCompletedMessageIfReady(entry.messageID, item: updated)
                     await onDiagnosticEvent?(.mediaReady(itemID: updated.id, localFileName: savedName))
-                    return updated.canUseContent() ? updated : nil
+                    return (updated.canUseContent() ? updated : nil, false)
                 }
                 mediaStore.delete(fileName: savedName)
             }
-            return sameContent && item.canUseContent() && existing.canUseContent() && !isStopped ? existing : nil
-        case .inserted(let saved):
-            guard saved.canUseContent(), !isStopped else { return nil }
+            if sameContent { recordCompletedMessageIfReady(entry.messageID, item: existing) }
+            let result = (returnDuplicate && sameContent && entry.item.canUseContent() && existing.canUseContent() && !isStopped) ? existing : nil
+            return (result, false)
+
+        case .inserted(let saved), .updated(let saved):
+            guard saved.canUseContent(), !isStopped else { return (nil, false) }
+            recordCompletedMessageIfReady(entry.messageID, item: saved)
             if channel == .lan {
                 lanDeliveryCounter += 1
                 lastLANDeliveryInstant = ContinuousClock.now
             }
-            await onRemoteItemReceived?(saved, channel)
-            // If full media lives in remote encrypted blob storage, eagerly download & decrypt in background.
-            if downloadRemoteMedia, saved.canUseContent(), !isStopped, saved.hasBinaryMedia,
-               saved.localMediaFileName == nil, let blobID = saved.remoteBlobID {
+            if downloadRemoteMedia, saved.hasBinaryMedia, saved.localMediaFileName == nil, let blobID = saved.remoteBlobID {
                 startCoalescedBlobDownload(for: saved, blobID: blobID)
             }
-            return saved.canUseContent() && !isStopped ? saved : nil
-        case .updated(let saved):
-            guard saved.canUseContent(), !isStopped else { return nil }
-            if channel == .lan {
-                lanDeliveryCounter += 1
-                lastLANDeliveryInstant = ContinuousClock.now
-            }
-            await onRemoteItemReceived?(saved, channel)
-            if downloadRemoteMedia, saved.canUseContent(), !isStopped, saved.hasBinaryMedia,
-               saved.localMediaFileName == nil, let blobID = saved.remoteBlobID {
-                startCoalescedBlobDownload(for: saved, blobID: blobID)
-            }
-            return saved.canUseContent() && !isStopped ? saved : nil
+            return (saved.canUseContent() && !isStopped ? saved : nil, true)
         }
+    }
+
+    @discardableResult
+    public func handleIncoming(
+        envelope: SyncEnvelope,
+        via channel: SyncChannelKind,
+        downloadRemoteMedia: Bool = true
+    ) async -> ClipItem? {
+        guard !isStopped, envelope.senderDeviceID != deviceID,
+              let expectedRoomID = try? crypto.deriveRoomID() else { return nil }
+        let expectedLower = expectedRoomID.lowercased()
+        guard envelope.roomID.lowercased() == expectedLower else { return nil }
+
+        if channel == .lan && envelope.isLANPullRequest {
+            await replyToLANPullRequest()
+            return nil
+        }
+        if channel == .lan {
+            lanActivityCounter += 1
+            lastLANActivityInstant = ContinuousClock.now
+        }
+
+        guard let entry = await prepareIncoming(envelope, expectedRoomLower: expectedLower, via: channel) else { return nil }
+        guard let outcome = try? await store.upsert(entry.item) else {
+            if let savedName = entry.freshlySavedFileName { mediaStore.delete(fileName: savedName) }
+            return nil
+        }
+        let finalized = await finalizeIncoming(
+            entry: entry,
+            outcome: outcome,
+            via: channel,
+            downloadRemoteMedia: downloadRemoteMedia,
+            returnDuplicate: true
+        )
+        if finalized.shouldNotify, let saved = finalized.item {
+            await onRemoteItemReceived?(saved, channel)
+        }
+        return finalized.item
+    }
+
+    /// Processes a batch of remote envelopes inside a single `store.upsertBatch` transaction.
+    @discardableResult
+    public func handleIncomingBatch(
+        _ envelopes: [SyncEnvelope],
+        via channel: SyncChannelKind,
+        downloadRemoteMedia: Bool = true
+    ) async -> [ClipItem] {
+        guard !isStopped, !envelopes.isEmpty,
+              let expectedRoomLower = (try? crypto.deriveRoomID())?.lowercased() else { return [] }
+
+        var prepared: [PreparedIncoming] = []
+        prepared.reserveCapacity(envelopes.count)
+        var seenInBatch: Set<UUID> = []
+
+        for envelope in envelopes {
+            guard !isStopped else { return [] }
+            guard !(channel == .lan && envelope.isLANPullRequest),
+                  seenInBatch.insert(envelope.messageID).inserted,
+                  let entry = await prepareIncoming(envelope, expectedRoomLower: expectedRoomLower, via: channel) else {
+                continue
+            }
+            prepared.append(entry)
+        }
+
+        guard !prepared.isEmpty, !isStopped else { return [] }
+        guard let outcomes = try? await store.upsertBatch(prepared.map(\.item)),
+              outcomes.count == prepared.count else {
+            for entry in prepared {
+                if let savedName = entry.freshlySavedFileName { mediaStore.delete(fileName: savedName) }
+            }
+            return []
+        }
+
+        var imported: [ClipItem] = []
+        imported.reserveCapacity(prepared.count)
+        var newestNotified: ClipItem?
+
+        for (entry, outcome) in zip(prepared, outcomes) {
+            let finalized = await finalizeIncoming(
+                entry: entry,
+                outcome: outcome,
+                via: channel,
+                downloadRemoteMedia: downloadRemoteMedia,
+                returnDuplicate: false
+            )
+            if let item = finalized.item {
+                imported.append(item)
+                if finalized.shouldNotify && (newestNotified == nil || item.createdAt > newestNotified!.createdAt) {
+                    newestNotified = item
+                }
+            }
+        }
+        if let newestNotified, !isStopped {
+            await onRemoteItemReceived?(newestNotified, channel)
+        }
+        return imported
+    }
+
+    private func isCompletedMessageID(_ id: UUID) -> Bool {
+        guard let expiresAtOpt = completedMessageIDs[id] else { return false }
+        if let expiresAt = expiresAtOpt, expiresAt <= Date() {
+            completedMessageIDs.removeValue(forKey: id)
+            return false
+        }
+        return true
+    }
+
+    private func recordCompletedMessageIfReady(_ id: UUID, item: ClipItem) {
+        // Do not mark media items as fully completed while waiting for a full payload upgrade (Relay pointer -> LAN full).
+        if item.hasBinaryMedia && item.localMediaFileName == nil {
+            return
+        }
+        if completedMessageIDs[id] == nil {
+            completedMessageOrder.append(id)
+            if completedMessageOrder.count > Self.maxCompletedMessageIDs {
+                let oldest = completedMessageOrder.removeFirst()
+                completedMessageIDs.removeValue(forKey: oldest)
+            }
+        }
+        completedMessageIDs[id] = item.expiresAt
     }
 
     /// Actively pulls the latest items from connected LAN peers (and refreshes Bonjour discovery
     /// if no peer is currently ready). Returns the number of items newly inserted or updated over LAN.
     @discardableResult
     public func pullFromLANPeers(
-        discoveryWait: Duration = .milliseconds(700),
-        responseTimeout: Duration = .milliseconds(900)
+        discoveryWait: Duration = .milliseconds(350),
+        responseTimeout: Duration = .milliseconds(400)
     ) async -> Int {
         guard !isStopped, let lan = lanTransport else { return 0 }
 
@@ -667,25 +786,26 @@ public actor SyncCoordinator {
             }
             let discoveryDeadline = ContinuousClock.now + discoveryWait
             while !(await lan.isAvailable()), ContinuousClock.now < discoveryDeadline, !isStopped, !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(30))
+                try? await Task.sleep(for: .milliseconds(20))
             }
         }
 
         guard !isStopped, await lan.isAvailable() else { return 0 }
 
-        let beforeCount = lanDeliveryCounter
+        let beforeDelivered = lanDeliveryCounter
+        let beforeActivity = lanActivityCounter
         await sendLANPullRequestIfReady()
 
         let deadline = ContinuousClock.now + responseTimeout
         while ContinuousClock.now < deadline, !isStopped, !Task.isCancelled {
-            if lanDeliveryCounter > beforeCount,
-               let last = lastLANDeliveryInstant,
-               ContinuousClock.now - last >= .milliseconds(160) {
+            if lanActivityCounter > beforeActivity,
+               let last = lastLANActivityInstant,
+               ContinuousClock.now - last >= .milliseconds(60) {
                 break
             }
-            try? await Task.sleep(for: .milliseconds(25))
+            try? await Task.sleep(for: .milliseconds(15))
         }
-        return max(0, lanDeliveryCounter - beforeCount)
+        return max(0, lanDeliveryCounter - beforeDelivered)
     }
 
     private func sendLANPullRequestIfReady() async {
@@ -705,25 +825,39 @@ public actor SyncCoordinator {
               await lan.isAvailable() else {
             return
         }
+        let nowInstant = ContinuousClock.now
+        if let last = lastLANPullReplyInstant, nowInstant - last < .milliseconds(200) {
+            return
+        }
+        lastLANPullReplyInstant = nowInstant
+
         let now = Date()
         let recent = ((try? await store.list(limit: 12, query: nil, pinnedOnly: false)) ?? [])
             .filter { $0.canUseContent(at: now) }
             .sorted { $0.createdAt > $1.createdAt }
             .prefix(8)
 
+        let activeMediaStore = mediaStore
+        let activeCrypto = crypto
+        let sender = deviceID
+        var envelopes: [SyncEnvelope] = []
+        envelopes.reserveCapacity(recent.count)
         for item in recent {
             guard !isStopped else { return }
             var wireItem = item
             wireItem.localMediaFileName = nil
             if wireItem.hasBinaryMedia, wireItem.payloadData == nil, let localName = item.localMediaFileName {
-                if let rawData = mediaStore.loadData(fileName: localName),
+                if let rawData = activeMediaStore.loadData(fileName: localName),
                    rawData.count <= LANFrameCodec.maxFrameSize - 65_536 {
                     wireItem.payloadData = rawData
                 }
             }
-            guard let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID) else {
-                continue
+            if let envelope = try? activeCrypto.seal(item: wireItem, senderDeviceID: sender) {
+                envelopes.append(envelope)
             }
+        }
+        for envelope in envelopes {
+            guard !isStopped else { return }
             try? await lan.send(envelope)
         }
     }

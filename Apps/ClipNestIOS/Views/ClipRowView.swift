@@ -58,11 +58,10 @@ struct BentoWidgetTile: View {
               !hasCleanableURL,
               item.kind != .image,
               item.kind != .video,
-              item.kind != .color,
-              let text = item.text else {
+              item.kind != .color else {
             return false
         }
-        return text.contains { !$0.isWhitespace }
+        return meta.hasNonWhitespaceText
     }
 
     private var hasTrailingAccessory: Bool {
@@ -200,12 +199,20 @@ struct BentoWidgetTile: View {
                     )
             }
             .contentShape(tileShape)
-            .shadow(
-                color: colorScheme == .dark ? .clear : .black.opacity(isCurrent ? 0.065 : 0.05),
-                radius: isCurrent ? 14 : 12,
-                x: 0,
-                y: 4
-            )
+            .background {
+                // Attach shadow directly to a pure vector shape so CoreAnimation uses a fast
+                // hardware shadowPath instead of rasterizing the entire tile view hierarchy.
+                if colorScheme != .dark {
+                    tileShape
+                        .fill(Color(.secondarySystemGroupedBackground))
+                        .shadow(
+                            color: .black.opacity(isCurrent ? 0.065 : 0.05),
+                            radius: isCurrent ? 14 : 12,
+                            x: 0,
+                            y: 4
+                        )
+                }
+            }
             .animation(
                 ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
                 value: isCurrent
@@ -357,7 +364,7 @@ struct BentoWidgetTile: View {
                         .lineLimit(1)
                 }
             } else {
-                Text(item.displayPreview.uppercased())
+                Text(meta.previewText.uppercased())
                     .font(.headline.monospaced().bold())
                     .foregroundStyle(.primary)
             }
@@ -379,11 +386,11 @@ struct BentoWidgetTile: View {
 
         case .url:
             VStack(alignment: .leading, spacing: 4) {
-                Text(meta.host ?? item.displayPreview)
+                Text(meta.host ?? meta.previewText)
                     .font(.subheadline.weight(.bold))
                     .foregroundStyle(.primary)
                     .lineLimit(1)
-                Text(item.displayPreview)
+                Text(meta.previewText)
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineSpacing(1.5)
@@ -393,14 +400,14 @@ struct BentoWidgetTile: View {
 
         default:
             if isCodeTile {
-                Text(item.displayPreview)
+                Text(meta.previewText)
                     .font(.caption.monospaced())
                     .foregroundStyle(Color(red: 0.49, green: 0.83, blue: 0.99))
                     .lineSpacing(2)
                     .lineLimit(4)
                     .multilineTextAlignment(.leading)
             } else {
-                Text(item.displayPreview)
+                Text(meta.previewText)
                     .font(.footnote)
                     .foregroundStyle(.primary)
                     .lineSpacing(2)
@@ -414,7 +421,7 @@ struct BentoWidgetTile: View {
         var parts: [String] = []
         if isCurrent { parts.append("当前剪贴板") }
         if item.isPinned { parts.append("已收藏") }
-        parts.append(item.displayPreview)
+        parts.append(meta.previewText)
         parts.append("来自 \(item.originDeviceName)")
         if isCopied { parts.append(activeCopyFeedback?.title ?? "已复制") }
         return parts.joined(separator: "，")

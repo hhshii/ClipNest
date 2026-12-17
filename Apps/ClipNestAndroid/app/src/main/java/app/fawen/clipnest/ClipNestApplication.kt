@@ -72,7 +72,7 @@ class ClipNestApplication : Application() {
         appScope.launch {
             syncCoordinator.start(initialSettings)
             if (initialSettings.isRelayEnabled) {
-                syncCoordinator.pullRecentFromRelay()
+                syncCoordinator.pullFromEnabledChannels()
             }
         }
     }

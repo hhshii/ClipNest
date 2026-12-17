@@ -38,7 +38,17 @@ data class SyncEnvelope(
         return result
     }
 
+    val isLanPullRequest: Boolean
+        get() = ciphertext.isEmpty()
+
     companion object {
         const val CURRENT_VERSION = 1
+
+        fun lanPullRequest(roomID: String, senderDeviceID: String): SyncEnvelope = SyncEnvelope(
+            version = CURRENT_VERSION,
+            roomID = roomID,
+            senderDeviceID = senderDeviceID,
+            ciphertext = ByteArray(0)
+        )
     }
 }

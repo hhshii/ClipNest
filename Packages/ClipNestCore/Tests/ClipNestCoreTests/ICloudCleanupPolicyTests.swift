@@ -1,3 +1,4 @@
+import CloudKit
 import Foundation
 import Testing
 @testable import ClipNestCore
@@ -310,5 +311,46 @@ struct ICloudCleanupPolicyTests {
         #expect(synced == false)
         let storedTs = try #require(ICloudRelayURLSync.loadUpdatedAt(from: defaults, fallback: nil))
         #expect(abs(storedTs.timeIntervalSince1970 - t1.timeIntervalSince1970) < 0.0001)
+    }
+
+    @Test("CloudKit circuit breaker respects cooldown and allows manual forceRetry")
+    func cloudKitCircuitBreakerCooldown() {
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        #expect(CloudKitTransport.isCircuitOpen(openedAt: nil, now: t0, cooldown: 300, forceRetry: false) == false)
+        #expect(CloudKitTransport.isCircuitOpen(openedAt: t0, now: t0.addingTimeInterval(120), cooldown: 300, forceRetry: false) == true)
+        #expect(CloudKitTransport.isCircuitOpen(openedAt: t0, now: t0.addingTimeInterval(300), cooldown: 300, forceRetry: false) == false)
+        #expect(CloudKitTransport.isCircuitOpen(openedAt: t0, now: t0.addingTimeInterval(10), cooldown: 300, forceRetry: true) == false)
+    }
+
+    @Test("CloudKit cold-start bootstrap selects only the newest N record IDs")
+    func cloudKitSelectLatestRecordIDs() {
+        let now = Date(timeIntervalSince1970: 1_750_000_000)
+        let zoneID = CKRecordZone.ID(zoneName: "ClipNestSyncZone", ownerName: CKCurrentUserDefaultName)
+        let records: [(id: CKRecord.ID, sentAt: Date)] = [
+            (CKRecord.ID(recordName: "r-old", zoneID: zoneID), now.addingTimeInterval(-300)),
+            (CKRecord.ID(recordName: "r-newest", zoneID: zoneID), now.addingTimeInterval(-1)),
+            (CKRecord.ID(recordName: "r-mid", zoneID: zoneID), now.addingTimeInterval(-60)),
+            (CKRecord.ID(recordName: "r-second", zoneID: zoneID), now.addingTimeInterval(-10)),
+        ]
+
+        let selected = CloudKitTransport.selectLatestRecordIDs(from: records, limit: 2)
+        #expect(selected.map(\.recordName) == ["r-newest", "r-second"])
+        #expect(CloudKitTransport.selectLatestRecordIDs(from: records, limit: 0).isEmpty)
+    }
+
+    @Test("Clearing stored CloudKit change token removes persisted token data")
+    func clearStoredCloudKitChangeToken() throws {
+        let suiteName = "com.clipnest.tests.icloud.token.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let containerID = "iCloud.app.fawen.clipnest.test"
+        let key = "clipnest.cloudkit.zone_token.v1.\(containerID).ClipNestSyncZone"
+        defaults.set(Data([0x01, 0x02, 0x03]), forKey: key)
+        #expect(defaults.data(forKey: key) != nil)
+
+        CloudKitTransport.clearStoredChangeToken(containerIdentifier: containerID, defaults: defaults)
+        #expect(defaults.data(forKey: key) == nil)
     }
 }

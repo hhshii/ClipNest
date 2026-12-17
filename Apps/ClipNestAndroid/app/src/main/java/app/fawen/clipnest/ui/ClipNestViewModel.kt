@@ -124,7 +124,7 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
 
     fun toggleLan(enabled: Boolean) {
         coordinator.toggleLan(enabled)
-        showToast(if (enabled) "局域网发现已开启" else "局域网发现已关闭")
+        showToast(if (enabled) "局域网直连已开启" else "局域网直连已关闭")
     }
 
     fun toggleRelay(enabled: Boolean) {
@@ -227,7 +227,7 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             val report = coordinator.captureLocalText(text)
             if (report.skippedReason == null) {
-                showToast(if (report.sentViaRelay) "已自动捕获并加密同步" else "已自动捕获剪贴板")
+                showToast(if (report.delivered) "已自动捕获并加密同步" else "已自动捕获剪贴板")
             }
         }
     }
@@ -239,6 +239,8 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
                     val report = coordinator.captureLocalText(read.text)
                     val msg = when {
                         report.skippedReason != null -> report.skippedReason
+                        report.sentViaLan && report.sentViaRelay -> "已通过局域网 + 云中继加密同步"
+                        report.sentViaLan -> "已通过局域网直传"
                         report.sentViaRelay -> "已读取并加密同步"
                         else -> "已读取并保存到本地"
                     }
@@ -258,7 +260,7 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
         if (_isPulling.value) return
         viewModelScope.launch {
             _isPulling.value = true
-            val count = coordinator.pullRecentFromRelay()
+            val count = coordinator.pullFromEnabledChannels()
             _isPulling.value = false
             showToast(if (count > 0) "已拉取 $count 条最新同步内容" else "已是最新")
         }
@@ -286,7 +288,7 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
                         mimeType = media.mimeType,
                         tags = listOf(media.kind.rawValue)
                     )
-                    if (report.sentViaRelay) {
+                    if (report.delivered) {
                         synced++
                     } else if (report.skippedReason == null) {
                         saved++

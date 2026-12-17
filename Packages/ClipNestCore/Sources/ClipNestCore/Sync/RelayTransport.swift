@@ -25,6 +25,7 @@ public actor RelayTransport: SyncTransport {
     private let pingInterval: Duration
     private let initialReconnectDelay: Duration
     private let maxReconnectDelay: Duration
+    private let encoder: JSONEncoder
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var connectionTask: Task<Void, Never>?
@@ -58,6 +59,9 @@ public actor RelayTransport: SyncTransport {
         self.pingInterval = pingInterval
         self.initialReconnectDelay = initialReconnectDelay
         self.maxReconnectDelay = maxReconnectDelay
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        self.encoder = enc
     }
 
     /// Number of keepalive `{"type":"pong"}` frames received since `start()`.
@@ -129,8 +133,6 @@ public actor RelayTransport: SyncTransport {
         guard connected, let task = webSocketTask else {
             throw SyncTransportError.notConnected
         }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(envelope)
         do {
             try await task.send(.data(data))
@@ -223,7 +225,9 @@ public actor RelayTransport: SyncTransport {
     }
 
     public static func parseIncomingData(_ data: Data) -> IncomingFrame {
-        if let control = try? JSONDecoder().decode(ControlFrame.self, from: data),
+        // Fast path: keepalive pong frames are tiny (~15 bytes); skip control decoding for normal envelopes.
+        if data.count < 64,
+           let control = try? JSONDecoder().decode(ControlFrame.self, from: data),
            control.type == "pong" {
             return .pong
         }

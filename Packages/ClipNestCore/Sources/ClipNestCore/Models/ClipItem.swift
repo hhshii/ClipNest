@@ -129,9 +129,51 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     public var displayPreview: String {
-        if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let text {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
         }
+        return fallbackMediaOrEmptyPreview
+    }
+
+    /// Fast bounded snippet for list/grid UI rendering so huge clipboard texts (e.g. 50KB+ logs)
+    /// never force CoreText or String trimming to scan megabytes on the main thread.
+    public func previewSnippet(maxLength: Int = 220) -> String {
+        guard maxLength > 0 else { return fallbackMediaOrEmptyPreview }
+        if let text, !text.isEmpty {
+            var start = text.startIndex
+            while start < text.endIndex, text[start].isWhitespace || text[start].isNewline {
+                start = text.index(after: start)
+            }
+            if start < text.endIndex {
+                var end = start
+                var count = 0
+                while end < text.endIndex && count < maxLength {
+                    end = text.index(after: end)
+                    count += 1
+                }
+                let truncated = end < text.endIndex
+                var sliceEnd = end
+                while sliceEnd > start {
+                    let prev = text.index(before: sliceEnd)
+                    if text[prev].isWhitespace || text[prev].isNewline {
+                        sliceEnd = prev
+                    } else {
+                        break
+                    }
+                }
+                if sliceEnd > start {
+                    let prefix = String(text[start..<sliceEnd])
+                    return truncated ? prefix + "…" : prefix
+                }
+            }
+        }
+        return fallbackMediaOrEmptyPreview
+    }
+
+    private var fallbackMediaOrEmptyPreview: String {
         switch kind {
         case .image:
             if let size = formattedMediaSize {

@@ -318,6 +318,67 @@ final class MacThumbnailSlot {
     }
 }
 
+/// Isolated per-row copy highlight state so copying one row ONLY invalidates that single row
+/// instead of forcing `MacClipboardListView` and every visible row to re-evaluate.
+@MainActor
+@Observable
+final class MacRowCopiedSlot {
+    var isCopied: Bool = false
+}
+
+private struct MacClipRowDisplayMeta: Equatable {
+    let previewText: String
+    let subtitleText: String
+    let parsedColor: MacParsedHexColor?
+}
+
+@MainActor
+private enum MacRowDisplayMetaCache {
+    private struct Key: Hashable {
+        let id: UUID
+        let hash: String
+        let sec: Int
+        let size: Int
+    }
+
+    private static var cache: [Key: MacClipRowDisplayMeta] = [:]
+    private static var searchCache: [Key: String] = [:]
+    private static let timeFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .none
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    private static func key(for item: ClipItem) -> Key {
+        Key(id: item.id, hash: item.contentHash, sec: Int(item.createdAt.timeIntervalSince1970), size: item.mediaByteSize ?? 0)
+    }
+
+    static func meta(for item: ClipItem) -> MacClipRowDisplayMeta {
+        let k = key(for: item)
+        if let hit = cache[k] { return hit }
+        let computed = MacClipRowDisplayMeta(
+            previewText: item.previewSnippet(maxLength: 200),
+            subtitleText: "\(item.originDeviceName) · \(timeFormatter.string(from: item.createdAt))",
+            parsedColor: item.kind == .color ? MacParsedHexColor(hexString: item.text) : nil
+        )
+        if cache.count > 512 { cache.removeAll(keepingCapacity: true) }
+        cache[k] = computed
+        return computed
+    }
+
+    /// Computed lazily ONLY while searching so normal scrolling/syncing does zero lowercasing.
+    static func matchesSearch(_ item: ClipItem, query: String) -> Bool {
+        let k = key(for: item)
+        if let haystack = searchCache[k] { return haystack.contains(query) }
+        let preview = meta(for: item).previewText
+        let haystack = [item.text?.lowercased() ?? "", preview.lowercased(), item.originDeviceName.lowercased(), item.tags.joined(separator: " ").lowercased()].joined(separator: "\n")
+        if searchCache.count > 512 { searchCache.removeAll(keepingCapacity: true) }
+        searchCache[k] = haystack
+        return haystack.contains(query)
+    }
+}
+
 private enum MacThumbnailDecoder {
     /// Decodes a memory-efficient downsampled `CGImage` off the main thread.
     static func decodeThumbnailCGImage(from data: Data, maxPixelSize: Int = 132) -> CGImage? {
@@ -571,7 +632,8 @@ final class MacAppViewModel {
     var keyMismatchWarning = false
 
     // Transient micro-interaction states
-    var recentlyCopiedItemID: UUID?
+    @ObservationIgnored private var recentlyCopiedItemID: UUID?
+    @ObservationIgnored private var copiedRowSlots: [UUID: MacRowCopiedSlot] = [:]
     var copiedTarget: MacCopiedTarget?
     var inlineSettingsFeedback: MacInlineFeedback?
     var isApplyingPassphrase = false
@@ -614,6 +676,7 @@ final class MacAppViewModel {
     @ObservationIgnored private var coordinatorGeneration: UInt64 = 0
     @ObservationIgnored private var restartTask: Task<Void, Never>?
     @ObservationIgnored private var statusPollTask: Task<Void, Never>?
+    @ObservationIgnored private var periodicICloudPullTask: Task<Void, Never>?
     @ObservationIgnored private var copiedRowResetTask: Task<Void, Never>?
     @ObservationIgnored private var copiedTargetResetTask: Task<Void, Never>?
     @ObservationIgnored private var deferredPromotionTasks: [UUID: Task<Void, Never>] = [:]
@@ -820,13 +883,7 @@ final class MacAppViewModel {
             }
 
             guard selectedCategory.matches(item) else { continue }
-            if hasQuery {
-                let textHit = item.text?.lowercased().contains(trimmedQuery) ?? false
-                let previewHit = item.displayPreview.lowercased().contains(trimmedQuery)
-                let deviceHit = item.originDeviceName.lowercased().contains(trimmedQuery)
-                let tagHit = item.tags.contains { $0.lowercased().contains(trimmedQuery) }
-                guard textHit || previewHit || deviceHit || tagHit else { continue }
-            }
+            if hasQuery, !MacRowDisplayMetaCache.matchesSearch(item, query: trimmedQuery) { continue }
             nextFiltered.append(item)
         }
 
@@ -913,17 +970,33 @@ final class MacAppViewModel {
         }
     }
 
+    func copiedSlot(for itemID: UUID) -> MacRowCopiedSlot {
+        if let existing = copiedRowSlots[itemID] {
+            return existing
+        }
+        let slot = MacRowCopiedSlot()
+        slot.isCopied = (recentlyCopiedItemID == itemID)
+        copiedRowSlots[itemID] = slot
+        return slot
+    }
+
     private func markRecentlyCopiedItem(_ itemID: UUID) {
         copiedRowResetTask?.cancel()
+        let previousID = recentlyCopiedItemID
+        recentlyCopiedItemID = itemID
         withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.snappy)) {
-            recentlyCopiedItemID = itemID
+            if let previousID, previousID != itemID {
+                copiedRowSlots[previousID]?.isCopied = false
+            }
+            copiedSlot(for: itemID).isCopied = true
         }
         copiedRowResetTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(1050))
             guard !Task.isCancelled, let self else { return }
             if self.recentlyCopiedItemID == itemID {
+                self.recentlyCopiedItemID = nil
                 withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.smooth)) {
-                    self.recentlyCopiedItemID = nil
+                    self.copiedRowSlots[itemID]?.isCopied = false
                 }
             }
         }
@@ -1092,60 +1165,59 @@ final class MacAppViewModel {
             }
 
             setStatus("正在拉取最新内容…", tone: .progress)
+            // Ensure any in-flight channel switch / wake restart has finished starting transports before pulling.
+            await restartTask?.value
+
             let beforeIDs = Set(items.map(\.id))
             let beforeUpdatedAt = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.updatedAt) })
-            let expectedRoom = (try? crypto.deriveRoomID())?.lowercased()
-            var otherRoomCount = 0
+            let activeCoordinator = coordinator
+            let activeCloudKit = cloudKitTransport
+            let relayBaseURL = currentPreferences.normalizedRelayURL
+            let roomAuth = try? crypto.deriveRoomAuthToken()
+            let roomID = try? crypto.deriveRoomID()
+            let expectedRoom = roomID?.lowercased()
+            let (doLAN, doRelay, doCloud, myID) = (lanEnabled, relayEnabled, cloudKitEnabled, deviceID)
+
             var pulledChannels: [String] = []
-            var lanImported = 0
+            if doLAN { pulledChannels.append("局域网") }
+            if doRelay, relayBaseURL != nil, roomAuth != nil, roomID != nil { pulledChannels.append("云中继") }
+            if doCloud, activeCloudKit != nil { pulledChannels.append("iCloud") }
 
-            if lanEnabled {
-                pulledChannels.append("局域网")
-                lanImported = await coordinator.pullFromLANPeers()
-            }
+            async let lanPullCount: Int = doLAN ? await activeCoordinator.pullFromLANPeers() : 0
+            async let relayPullEnvelopes: [SyncEnvelope] = {
+                guard doRelay, let relayBaseURL, let roomAuth, let roomID,
+                      let client = RelayBlobClient(relayBaseURL: relayBaseURL, roomAuthToken: roomAuth) else { return [] }
+                return (try? await client.fetchRecentEnvelopes(roomID: roomID, deviceID: myID, roomAuthToken: roomAuth)) ?? []
+            }()
+            async let cloudPullOutcome: (envelopes: [SyncEnvelope], error: String?) = {
+                guard doCloud, let activeCloudKit else { return ([], nil) }
+                do {
+                    let report = try await activeCloudKit.pullRecentWithReport(limit: 20, userInitiated: true)
+                    return (report.envelopes, report.cloudKitError)
+                } catch {
+                    return ([], error.localizedDescription)
+                }
+            }()
 
-            if relayEnabled,
-               let relayURL = currentPreferences.normalizedRelayURL,
-               let roomAuth = try? crypto.deriveRoomAuthToken(),
-               let blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth),
-               let roomID = try? crypto.deriveRoomID() {
-                pulledChannels.append("云中继")
-                if let envelopes = try? await blobClient.fetchRecentEnvelopes(
-                    roomID: roomID,
-                    deviceID: deviceID,
-                    roomAuthToken: roomAuth
-                ) {
-                    for env in envelopes where env.senderDeviceID != deviceID {
-                        if let expectedRoom, env.roomID.lowercased() != expectedRoom {
-                            otherRoomCount += 1
-                            continue
-                        }
-                        await coordinator.handleIncoming(envelope: env, via: .relay)
-                    }
+            let (lanImported, relayEnvelopes, cloudOutcome) = await (lanPullCount, relayPullEnvelopes, cloudPullOutcome)
+            var otherRoomCount = 0
+            let filterRoom: ([SyncEnvelope]) -> [SyncEnvelope] = { list in
+                list.filter { env in
+                    guard env.senderDeviceID != myID else { return false }
+                    if let expectedRoom, env.roomID.lowercased() != expectedRoom { otherRoomCount += 1; return false }
+                    return true
                 }
             }
-
-            if cloudKitEnabled, let activeCloudKit = cloudKitTransport {
-                pulledChannels.append("iCloud")
-                if let report = try? await activeCloudKit.pullRecentWithReport(limit: 20) {
-                    for env in report.envelopes where env.senderDeviceID != deviceID {
-                        if let expectedRoom, env.roomID.lowercased() != expectedRoom {
-                            otherRoomCount += 1
-                            continue
-                        }
-                        await coordinator.handleIncoming(envelope: env, via: .cloudKit)
-                    }
-                }
-            }
+            let relayValid = filterRoom(relayEnvelopes)
+            if !relayValid.isEmpty { await activeCoordinator.handleIncomingBatch(relayValid, via: .relay) }
+            let cloudValid = filterRoom(cloudOutcome.envelopes)
+            if !cloudValid.isEmpty { await activeCoordinator.handleIncomingBatch(cloudValid, via: .cloudKit) }
 
             await reload()
             await refreshRuntimeStatus()
 
-            // Keep the spinning refresh indicator readable even on instant LAN/Relay responses
             let elapsed = ContinuousClock.now - startedAt
-            if elapsed < .milliseconds(420) {
-                try? await Task.sleep(for: .milliseconds(420) - elapsed)
-            }
+            if elapsed < .milliseconds(260) { try? await Task.sleep(for: .milliseconds(260) - elapsed) }
 
             let imported = max(
                 lanImported,
@@ -1153,11 +1225,12 @@ final class MacAppViewModel {
                     !beforeIDs.contains(item.id) || (beforeUpdatedAt[item.id].map { item.updatedAt > $0 } ?? false)
                 }.count
             )
-
             if imported > 0 {
                 setStatus("已拉取 \(imported) 条新内容", tone: .success, autoResetSuccess: true)
             } else if otherRoomCount > 0 {
                 setStatus("发现其他设备记录，但房间指纹不一致（本机 \(roomFingerprint)）", tone: .warning)
+            } else if let cloudErr = cloudOutcome.error, doCloud, !doRelay || relayBaseURL == nil {
+                setStatus("iCloud 拉取异常：\(cloudErr)", tone: .warning)
             } else if pulledChannels.isEmpty {
                 setStatus("当前仅开启局域网，同网复制将自动秒传", tone: .neutral)
             } else {
@@ -1557,6 +1630,7 @@ final class MacAppViewModel {
         let payload = ClipItem.isExcludedSecretText(raw) ? String(raw.dropFirst(ClipItem.syncKeyPrefix.count)) : raw
         do {
             try crypto.importMasterKeyBase64(payload)
+            CloudKitTransport.clearStoredChangeToken()
             let nextFingerprint = crypto.roomFingerprint()
             withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.snappy)) {
                 roomFingerprint = nextFingerprint
@@ -1595,6 +1669,7 @@ final class MacAppViewModel {
                 try await Task.detached(priority: .userInitiated) {
                     try activeCrypto.applyPassphrase(trimmed)
                 }.value
+                CloudKitTransport.clearStoredChangeToken()
                 let nextFingerprint = crypto.roomFingerprint()
                 withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.snappy)) {
                     passphraseInput = ""
@@ -1757,6 +1832,7 @@ final class MacAppViewModel {
         if recentlyCopiedItemID == item.id {
             recentlyCopiedItemID = nil
         }
+        copiedRowSlots.removeValue(forKey: item.id)
 
         // Optimistic immediate animated removal
         var next = items
@@ -1892,10 +1968,19 @@ final class MacAppViewModel {
                 guard let self else { return }
                 await self.refreshRuntimeStatus()
                 tick += 1
-                // Gentle periodic iCloud sync poll (~12s) when iCloud is enabled so iCloud-only mode
-                // stays fresh even if macOS coalesces external KVS notifications.
-                if tick % 4 == 0, let activeCloudKit = self.cloudKitTransport {
-                    _ = try? await activeCloudKit.pullRecent(limit: 20)
+                // Non-blocking periodic incremental iCloud sync poll (~12s) so UI status updates
+                // are never stalled and in-flight CloudKit pulls never overlap.
+                if tick % 4 == 0,
+                   let activeCloudKit = self.cloudKitTransport,
+                   self.periodicICloudPullTask == nil {
+                    self.periodicICloudPullTask = Task { [weak self] in
+                        defer {
+                            Task { @MainActor [weak self] in
+                                self?.periodicICloudPullTask = nil
+                            }
+                        }
+                        _ = try? await activeCloudKit.pullRecent(limit: 20, userInitiated: false)
+                    }
                 }
             }
         }
@@ -1924,8 +2009,10 @@ final class MacAppViewModel {
         }
         await activeCoordinator.start()
         if let activeCloudKit {
-            Task {
-                _ = try? await activeCloudKit.pullRecent(limit: 20)
+            Task { [weak self] in
+                _ = try? await activeCloudKit.pullRecent(limit: 20, userInitiated: true)
+                await self?.reload()
+                await self?.refreshRuntimeStatus()
             }
         }
     }
@@ -2121,17 +2208,12 @@ private struct MacMenuBarRootView: View {
                 .transition(MacClipTransition.disclosure(reduceMotion: reduceMotion))
             }
 
-            MacStatusBanner(
-                text: viewModel.statusText,
-                tone: viewModel.keyMismatchWarning ? .warning : viewModel.statusTone,
-                showPairingShortcut: viewModel.keyMismatchWarning && !viewModel.showingSettings,
-                onOpenSettings: {
-                    withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
-                        inspectedChannel = nil
-                        viewModel.showingSettings = true
-                    }
+            MacObservedStatusBanner(viewModel: viewModel) {
+                withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
+                    inspectedChannel = nil
+                    viewModel.showingSettings = true
                 }
-            )
+            }
 
             Divider()
                 .opacity(0.6)
@@ -2397,7 +2479,7 @@ private struct MacMenuBarRootView: View {
         return HStack(spacing: 6) {
             MacLiveStatusDot(
                 color: dotColor,
-                isPulsing: viewModel.hasAnySyncChannelEnabled,
+                isPulsing: viewModel.hasAnySyncChannelEnabled && !viewModel.isAnySyncChannelConnected,
                 size: 5.5
             )
 
@@ -2431,6 +2513,22 @@ private struct MacMenuBarRootView: View {
 }
 
 // MARK: - Animated Status Banner
+
+/// Isolated observer for `statusText`/`statusTone` so transient status updates never
+/// invalidate `MacMenuBarRootView` or the clipboard list subtree.
+private struct MacObservedStatusBanner: View {
+    let viewModel: MacAppViewModel
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        MacStatusBanner(
+            text: viewModel.statusText,
+            tone: viewModel.keyMismatchWarning ? .warning : viewModel.statusTone,
+            showPairingShortcut: viewModel.keyMismatchWarning && !viewModel.showingSettings,
+            onOpenSettings: onOpenSettings
+        )
+    }
+}
 
 private struct MacStatusBanner: View {
     let text: String
@@ -2551,12 +2649,12 @@ private struct MacClipboardListView: View {
                         .id(emptyStateKey)
                         .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
                 } else {
-                    ScrollView {
+                    ScrollView(.vertical) {
                         LazyVStack(alignment: .leading, spacing: 6) {
                             ForEach(viewModel.filteredItems) { item in
                                 MacClipItemRow(
                                     item: item,
-                                    isCopied: viewModel.recentlyCopiedItemID == item.id,
+                                    copiedSlot: viewModel.copiedSlot(for: item.id),
                                     thumbnailSlot: (item.kind == .image || item.kind == .video)
                                         ? viewModel.thumbnailSlot(for: item)
                                         : nil,
@@ -2565,16 +2663,20 @@ private struct MacClipboardListView: View {
                                     onTogglePin: { viewModel.togglePin(item) },
                                     onDelete: { viewModel.delete(item) }
                                 )
-                                .transition(MacClipTransition.card(reduceMotion: reduceMotion))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .transition(.opacity)
                             }
                         }
                         .padding(.vertical, 2)
-                        .padding(.trailing, 2)
+                        .containerRelativeFrame(.horizontal, alignment: .leading)
                         .animation(
                             MacClipMotion.adaptive(MacClipMotion.reorder, reduceMotion: reduceMotion),
                             value: viewModel.filteredItemIDs
                         )
                     }
+                    .scrollIndicators(.hidden, axes: .horizontal)
+                    .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+                    .frame(maxWidth: .infinity)
                     .frame(height: targetScrollHeight)
                     .animation(
                         MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion),
@@ -2671,6 +2773,7 @@ private struct MacClipboardListView: View {
                 value: viewModel.selectedCategory
             )
         }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
     }
 
     private var emptyStateView: some View {
@@ -2773,7 +2876,7 @@ private struct MacCategoryChip: View {
 
 private struct MacClipItemRow: View {
     let item: ClipItem
-    let isCopied: Bool
+    let copiedSlot: MacRowCopiedSlot
     let thumbnailSlot: MacThumbnailSlot?
     let onCopy: () -> Void
     let onRevealInFinder: () -> Void
@@ -2782,6 +2885,14 @@ private struct MacClipItemRow: View {
 
     @State private var isHovered = false
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var isCopied: Bool {
+        copiedSlot.isCopied
+    }
+
+    private var meta: MacClipRowDisplayMeta {
+        MacRowDisplayMetaCache.meta(for: item)
+    }
 
     private var isMedia: Bool {
         item.kind == .image || item.kind == .video
@@ -2792,7 +2903,7 @@ private struct MacClipItemRow: View {
     }
 
     private var parsedColor: MacParsedHexColor? {
-        item.kind == .color ? MacParsedHexColor(hexString: item.text) : nil
+        meta.parsedColor
     }
 
     private var surfaceFill: Color {
@@ -2816,64 +2927,71 @@ private struct MacClipItemRow: View {
     }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 8) {
-            Button(action: onCopy) {
-                HStack(spacing: 8) {
-                    if isMedia, let thumbnailSlot {
-                        MacMediaThumbnail(
-                            slot: thumbnailSlot,
-                            isVideo: item.kind == .video,
-                            isPendingDownload: isPendingMediaDownload,
-                            isParentHovered: isHovered
-                        )
-                    } else if let parsedColor {
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(parsedColor.swiftUIColor)
-                            .frame(width: 28, height: 28)
-                            .overlay {
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
-                            }
-                            .scaleEffect(isHovered && !reduceMotion ? 1.05 : 1.0)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2.5) {
-                        Text(item.displayPreview)
-                            .font(.callout)
-                            .foregroundStyle(.primary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-
-                        HStack(spacing: 4) {
-                            if item.kind == .url {
-                                Image(systemName: "link")
-                                    .font(.system(size: 9.5, weight: .semibold))
-                                    .foregroundStyle(.blue.opacity(0.85))
-                            }
-                            Text("\(item.originDeviceName) · \(item.createdAt.formatted(date: .omitted, time: .shortened))")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+        Button(action: onCopy) {
+            HStack(spacing: 8) {
+                if isMedia, let thumbnailSlot {
+                    MacMediaThumbnail(
+                        slot: thumbnailSlot,
+                        isVideo: item.kind == .video,
+                        isPendingDownload: isPendingMediaDownload,
+                        isParentHovered: isHovered
+                    )
+                } else if let parsedColor {
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(parsedColor.swiftUIColor)
+                        .frame(width: 28, height: 28)
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(Color.primary.opacity(0.16), lineWidth: 0.75)
                         }
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                        .scaleEffect(isHovered && !reduceMotion ? 1.05 : 1.0)
                 }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(MacScalePressButtonStyle(pressedScale: 0.985))
 
-            trailingControls
+                VStack(alignment: .leading, spacing: 2.5) {
+                    Text(meta.previewText)
+                        .font(.callout)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+
+                    HStack(spacing: 4) {
+                        if item.isPinned {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 9, weight: .semibold))
+                                .foregroundStyle(.orange)
+                        }
+                        if item.kind == .url {
+                            Image(systemName: "link")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.blue.opacity(0.85))
+                        }
+                        Text(meta.subtitleText)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            }
+            .contentShape(Rectangle())
         }
+        .buttonStyle(MacScalePressButtonStyle(pressedScale: 0.985))
         .padding(.horizontal, 9)
         .padding(.vertical, 8)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .background {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .fill(surfaceFill)
+        }
+        .overlay(alignment: .trailing) {
+            trailingControls
+                .padding(.trailing, 7)
         }
         .overlay {
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(borderStroke, lineWidth: isCopied ? 1.2 : 0.75)
         }
+        .clipped()
         .animation(MacClipMotion.hover(isHovered, reduceMotion: reduceMotion), value: isHovered)
         .animation(MacClipMotion.adaptive(MacClipMotion.snappy, reduceMotion: reduceMotion), value: isCopied)
         .animation(MacClipMotion.adaptive(MacClipMotion.micro, reduceMotion: reduceMotion), value: item.isPinned)
@@ -2913,68 +3031,74 @@ private struct MacClipItemRow: View {
 
     @ViewBuilder
     private var trailingControls: some View {
-        // Constant-footprint trailing actions so hovering or copying NEVER causes preview text to reflow.
-        HStack(spacing: 2) {
-            if isMedia {
-                Button(action: onRevealInFinder) {
-                    Image(systemName: "folder")
+        // All action icons appear together on hover (never permanently floating in the middle);
+        // overlaid with a soft backing capsule so text never reflows when hovering or copying.
+        let showActions = isHovered && !isCopied
+
+        ZStack(alignment: .trailing) {
+            HStack(spacing: 2) {
+                if isMedia {
+                    Button(action: onRevealInFinder) {
+                        Image(systemName: "folder")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 22, height: 22)
+                    }
+                    .buttonStyle(
+                        MacScalePressButtonStyle(
+                            pressedScale: 0.88,
+                            hoverFillOpacity: 0.12,
+                            cornerRadius: 5.5
+                        )
+                    )
+                    .help("在访达中显示")
+                }
+
+                Button(action: onTogglePin) {
+                    Image(systemName: item.isPinned ? "pin.fill" : "pin")
                         .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(item.isPinned ? .orange : .secondary)
+                        .macSymbolReplace(reduceMotion: reduceMotion)
+                        .rotationEffect(.degrees(item.isPinned || reduceMotion ? 0 : 12))
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(
+                    MacScalePressButtonStyle(
+                        pressedScale: 0.86,
+                        hoverFillOpacity: 0.12,
+                        hoverTint: item.isPinned ? .orange : .primary,
+                        cornerRadius: 5.5
+                    )
+                )
+                .help(item.isPinned ? "取消置顶" : "置顶")
+
+                Button(action: onDelete) {
+                    Image(systemName: "trash")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                         .frame(width: 22, height: 22)
                 }
                 .buttonStyle(
                     MacScalePressButtonStyle(
-                        pressedScale: 0.88,
-                        hoverFillOpacity: 0.11,
+                        pressedScale: 0.86,
+                        hoverFillOpacity: 0.14,
+                        hoverTint: .red,
                         cornerRadius: 5.5
                     )
                 )
-                .opacity(isHovered ? 1.0 : 0.72)
-                .help("在访达中显示")
+                .help("删除此条记录")
             }
+            .padding(.horizontal, 3)
+            .padding(.vertical, 2)
+            .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.09), lineWidth: 0.6)
+            }
+            .opacity(showActions ? 1 : 0)
+            .scaleEffect(showActions || reduceMotion ? 1.0 : 0.90, anchor: .trailing)
+            .allowsHitTesting(showActions)
 
-            Button(action: onTogglePin) {
-                Image(systemName: item.isPinned ? "pin.fill" : "pin")
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(item.isPinned ? .orange : .secondary)
-                    .macSymbolReplace(reduceMotion: reduceMotion)
-                    .rotationEffect(.degrees(item.isPinned || reduceMotion ? 0 : 12))
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(
-                MacScalePressButtonStyle(
-                    pressedScale: 0.86,
-                    hoverFillOpacity: 0.11,
-                    hoverTint: item.isPinned ? .orange : .primary,
-                    cornerRadius: 5.5
-                )
-            )
-            .opacity(item.isPinned || isHovered ? 1.0 : 0.62)
-            .help(item.isPinned ? "取消置顶" : "置顶")
-
-            Button(action: onDelete) {
-                Image(systemName: "trash")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(
-                MacScalePressButtonStyle(
-                    pressedScale: 0.86,
-                    hoverFillOpacity: 0.14,
-                    hoverTint: .red,
-                    cornerRadius: 5.5
-                )
-            )
-            .opacity(isHovered ? 0.92 : 0)
-            .scaleEffect(isHovered || reduceMotion ? 1.0 : 0.82)
-            .allowsHitTesting(isHovered && !isCopied)
-            .help("删除此条记录")
-        }
-        .opacity(isCopied ? 0 : 1)
-        .scaleEffect(isCopied && !reduceMotion ? 0.84 : 1.0)
-        .allowsHitTesting(!isCopied)
-        .overlay(alignment: .trailing) {
             if isCopied {
                 HStack(spacing: 3.5) {
                     Image(systemName: "checkmark")
@@ -2986,10 +3110,11 @@ private struct MacClipItemRow: View {
                 .foregroundStyle(.green)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
+                .background(.regularMaterial, in: Capsule())
                 .background(Color.green.opacity(0.16), in: Capsule())
                 .overlay(
                     Capsule()
-                        .strokeBorder(Color.green.opacity(0.28), lineWidth: 0.75)
+                        .strokeBorder(Color.green.opacity(0.30), lineWidth: 0.75)
                 )
                 .fixedSize()
                 .allowsHitTesting(false)
@@ -3092,9 +3217,8 @@ private struct MacChannelIconButton: View {
                 ZStack(alignment: .bottomTrailing) {
                     if enabled && connected {
                         Circle()
-                            .fill(Color.green.opacity(isHovered || isSelected ? 0.18 : 0.11))
+                            .fill(Color.green.opacity(isHovered || isSelected ? 0.14 : 0.08))
                             .frame(width: 24, height: 22)
-                            .blur(radius: 3)
                             .transition(.opacity)
                     }
 
@@ -3107,7 +3231,7 @@ private struct MacChannelIconButton: View {
                     if enabled {
                         MacLiveStatusDot(
                             color: statusDotColor,
-                            isPulsing: true,
+                            isPulsing: !connected,
                             size: 4.5
                         )
                         .offset(x: 2, y: 1)
@@ -3717,7 +3841,7 @@ private struct MacSyncSettingsView: View {
     }
 
     var body: some View {
-        ScrollView {
+        ScrollView(.vertical) {
             VStack(alignment: .leading, spacing: 10) {
                 if let feedback = viewModel.inlineSettingsFeedback {
                     HStack(spacing: 6) {
@@ -3978,7 +4102,7 @@ private struct MacSyncSettingsView: View {
 
                 debugSection
             }
-            .padding(.trailing, 2)
+            .containerRelativeFrame(.horizontal, alignment: .leading)
             .animation(
                 MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion),
                 value: viewModel.hasAnySyncChannelEnabled
@@ -3988,6 +4112,9 @@ private struct MacSyncSettingsView: View {
                 value: viewModel.inlineSettingsFeedback?.id
             )
         }
+        .scrollIndicators(.hidden, axes: .horizontal)
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .frame(maxWidth: .infinity)
         .frame(height: 396)
         .onAppear {
             viewModel.refreshLaunchAtLoginStatus()

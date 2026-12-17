@@ -25,7 +25,16 @@ enum LANTLS {
         let identity = Data("clipnest-lan-v1".utf8).withUnsafeBytes { DispatchData(bytes: $0) } as __DispatchData
         let secret = preSharedKey.withUnsafeBytes { DispatchData(bytes: $0) } as __DispatchData
         sec_protocol_options_add_pre_shared_key(options, secret, identity)
-        return NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
+        let tcp = NWProtocolTCP.Options()
+        tcp.noDelay = true
+        tcp.enableKeepalive = true
+        tcp.keepaliveIdle = 15
+        tcp.keepaliveInterval = 5
+        tcp.keepaliveCount = 3
+
+        let parameters = NWParameters(tls: tls, tcp: tcp)
+        parameters.serviceClass = .responsiveData
+        return parameters
     }
 
     static func isAuthenticated(_ connection: NWConnection) -> Bool {

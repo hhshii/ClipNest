@@ -100,22 +100,30 @@ public actor CloudKitTransport: SyncTransport {
     private static let autoCleanupInterval: TimeInterval = 15 * 60
     private static let sendsBeforeAutoCleanup = 10
     private static let maxZoneChangePages = 50
+    private static let accountRecheckInterval: TimeInterval = 30
+    private static let circuitCooldownInterval: TimeInterval = 5 * 60
+    private static let zoneChangeTokenKeyPrefix = "clipnest.cloudkit.zone_token.v1."
     private static let customZoneID = CKRecordZone.ID(zoneName: "ClipNestSyncZone", ownerName: CKCurrentUserDefaultName)
 
     private let containerIdentifier: String
     private let recordType = "ClipEnvelope"
     private let kvs: NSUbiquitousKeyValueStore
+    private let changeTokenDefaults: UserDefaults
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
     private var isStarted = false
     private var cloudKitAvailable = false
-    private var cloudKitCircuitOpen = false
+    private var lastAccountCheckTime: Date?
+    private var cloudKitCircuitOpenedAt: Date?
     private var customZoneEnsured = false
     private var seenMessageIDs: Set<UUID> = []
     private var kvsObserver: NSObjectProtocol?
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
+    private var inFlightPullTask: Task<ICloudPullReport, Error>?
+    private var kvsMetadataIndex: [String: (sentAt: Date, size: Int)] = [:]
+    private var pendingBackgroundSaveTasks: [UUID: Task<Void, Never>] = [:]
 
     private var cleanupPolicy: ICloudCleanupPolicy
     private var lastCleanupTime: Date?
@@ -136,10 +144,12 @@ public actor CloudKitTransport: SyncTransport {
     public init(
         containerIdentifier: String = AppGroupConfig.iCloudContainerID,
         keyValueStore: NSUbiquitousKeyValueStore = .default,
-        cleanupPolicy: ICloudCleanupPolicy = .disabled
+        cleanupPolicy: ICloudCleanupPolicy = .disabled,
+        changeTokenDefaults: UserDefaults = .standard
     ) {
         self.containerIdentifier = containerIdentifier
         self.kvs = keyValueStore
+        self.changeTokenDefaults = changeTokenDefaults
         self.cleanupPolicy = cleanupPolicy
         self.lastCleanupResult = cleanupPolicy.isEnabled ? "等待执行" : "已关闭"
         let enc = JSONEncoder()
@@ -148,6 +158,18 @@ public actor CloudKitTransport: SyncTransport {
         let dec = JSONDecoder()
         dec.dateDecodingStrategy = .iso8601
         self.decoder = dec
+    }
+
+    public static func clearStoredChangeToken(
+        containerIdentifier: String = AppGroupConfig.iCloudContainerID,
+        defaults: UserDefaults = .standard
+    ) {
+        defaults.removeObject(forKey: Self.zoneChangeTokenKey(for: containerIdentifier))
+    }
+
+    public func resetChangeToken() {
+        clearChangeToken()
+        seenMessageIDs.removeAll()
     }
 
     public func isAvailable() async -> Bool {
@@ -253,34 +275,9 @@ public actor CloudKitTransport: SyncTransport {
         let kvsSynced = kvs.synchronize()
         let hasUbiquityToken = FileManager.default.ubiquityIdentityToken != nil
 
-        var ckOK = false
-        var ckStatusLabel = ""
-        do {
-            let container = CKContainer(identifier: containerIdentifier)
-            let status = try await container.accountStatus()
-            switch status {
-            case .available:
-                ckOK = true
-                ckStatusLabel = "CloudKit 可用"
-            case .noAccount:
-                ckStatusLabel = "未登录 iCloud"
-            case .restricted:
-                ckStatusLabel = "iCloud 受限"
-            case .temporarilyUnavailable:
-                ckStatusLabel = "iCloud 暂时不可用"
-            case .couldNotDetermine:
-                ckStatusLabel = "iCloud 状态未知"
-            @unknown default:
-                ckStatusLabel = "iCloud 状态(\(status.rawValue))"
-            }
-        } catch {
-            ckStatusLabel = "CloudKit 检测失败(\(Self.shortError(error)))"
-            iCloudLogger.warning("CloudKit accountStatus check failed: \(error.localizedDescription, privacy: .public)")
-        }
-        cloudKitAvailable = ckOK
-        accountStatusText = "\(ckStatusLabel) · KVS \(kvsSynced ? "就绪" : "未同步") · Token \(hasUbiquityToken ? "有" : "无")"
+        await refreshAccountStatusIfNeeded(force: true, kvsSynced: kvsSynced, hasUbiquityToken: hasUbiquityToken)
 
-        guard ckOK || hasUbiquityToken || kvsSynced else {
+        guard cloudKitAvailable || hasUbiquityToken || kvsSynced else {
             isStarted = false
             throw SyncTransportError.notConnected
         }
@@ -297,7 +294,16 @@ public actor CloudKitTransport: SyncTransport {
     public func stop() async {
         isStarted = false
         cloudKitAvailable = false
+        lastAccountCheckTime = nil
+        cloudKitCircuitOpenedAt = nil
         accountStatusText = "已关闭"
+        inFlightPullTask?.cancel()
+        inFlightPullTask = nil
+        for saveTask in pendingBackgroundSaveTasks.values {
+            saveTask.cancel()
+        }
+        pendingBackgroundSaveTasks.removeAll()
+        kvsMetadataIndex.removeAll()
         autoCleanupTask?.cancel()
         autoCleanupTask = nil
         if let observer = kvsObserver {
@@ -424,6 +430,7 @@ public actor CloudKitTransport: SyncTransport {
             seenMessageIDs.insert(envelope.messageID)
             let key = Self.kvsKeyPrefix + envelope.messageID.uuidString.lowercased()
             kvs.set(encoded, forKey: key)
+            kvsMetadataIndex[key] = (sentAt: envelope.sentAt, size: encoded.count)
             _ = pruneKVSKeys(now: Date(), policy: cleanupPolicy)
             let synced = kvs.synchronize()
             kvsDelivered = synced
@@ -432,44 +439,105 @@ public actor CloudKitTransport: SyncTransport {
             kvsPart = "KVS 跳过(超 \(Self.maxSingleEnvelopeBytes / 1024)KB)"
         }
 
-        var ckPart: String?
-        var ckDelivered = false
-        if cloudKitAvailable && !cloudKitCircuitOpen {
-            do {
-                try await saveToCloudKitCustomZone(envelope)
-                ckDelivered = true
-                ckPart = "CK 成功"
-            } catch {
-                if Self.isServerRejected(error) {
-                    cloudKitCircuitOpen = true
-                    ckPart = "仅 KVS（CK 容器未初始化）"
-                } else {
-                    ckPart = "CK 失败(\(Self.shortError(error)))"
-                }
-                iCloudLogger.warning("CloudKit custom-zone save failed: \(error.localizedDescription, privacy: .public)")
+        // Fast path: once KVS accepts the envelope (<1ms), archive to CloudKit in the background.
+        if kvsDelivered {
+            lastUploadTime = Date()
+            lastUploadResult = "\(kvsPart) · CK 后台归档中"
+            let msgID = envelope.messageID
+            let kvsSummary = kvsPart
+            pendingBackgroundSaveTasks[msgID]?.cancel()
+            pendingBackgroundSaveTasks[msgID] = Task { [weak self] in
+                guard let self else { return }
+                await self.archiveEnvelopeToCloudKitInBackground(envelope, kvsPart: kvsSummary)
+                await self.clearBackgroundSaveTask(id: msgID)
             }
+            return
         }
 
+        let (ckDelivered, ckPart) = await saveEnvelopeToCloudKitWithRecovery(envelope)
+        recordUploadOutcome(kvsPart: kvsPart, kvsDelivered: kvsDelivered, ckDelivered: ckDelivered, ckPart: ckPart)
+        guard kvsDelivered || ckDelivered else { throw SyncTransportError.sendFailed(lastUploadResult) }
+    }
+
+    private func clearBackgroundSaveTask(id: UUID) {
+        pendingBackgroundSaveTasks.removeValue(forKey: id)
+    }
+
+    private func archiveEnvelopeToCloudKitInBackground(_ envelope: SyncEnvelope, kvsPart: String) async {
+        guard isStarted, !Task.isCancelled else { return }
+        let (ckDelivered, ckPart) = await saveEnvelopeToCloudKitWithRecovery(envelope)
+        guard isStarted else { return }
+        recordUploadOutcome(kvsPart: kvsPart, kvsDelivered: true, ckDelivered: ckDelivered, ckPart: ckPart)
+    }
+
+    private func recordUploadOutcome(kvsPart: String, kvsDelivered: Bool, ckDelivered: Bool, ckPart: String?) {
         lastUploadTime = Date()
-        if let ckPart, !kvsDelivered || !cloudKitCircuitOpen {
+        if let ckPart, !kvsDelivered || !isCloudKitCircuitCurrentlyOpen(forceRetry: false) {
             lastUploadResult = "\(kvsPart) · \(ckPart)"
         } else {
             lastUploadResult = kvsPart
         }
         iCloudLogger.info("iCloud send result: \(self.lastUploadResult, privacy: .public)")
-
-        guard kvsDelivered || ckDelivered else {
-            throw SyncTransportError.sendFailed(lastUploadResult)
-        }
-
         if ckDelivered {
             sendsSinceLastCleanup += 1
+            scheduleAutoCleanupIfNeeded(force: false)
         }
-        scheduleAutoCleanupIfNeeded(force: false)
+    }
+
+    private func saveEnvelopeToCloudKitWithRecovery(_ envelope: SyncEnvelope) async -> (delivered: Bool, statusPart: String?) {
+        if !cloudKitAvailable {
+            await refreshAccountStatusIfNeeded(force: false)
+        }
+        guard cloudKitAvailable else { return (false, "CK 未就绪") }
+        guard !isCloudKitCircuitCurrentlyOpen(forceRetry: false) else { return (false, nil) }
+        do {
+            try await saveToCloudKitCustomZone(envelope, userInitiated: true)
+            cloudKitCircuitOpenedAt = nil
+            return (true, "CK 成功")
+        } catch where Self.isZoneNotFound(error) {
+            customZoneEnsured = false
+            clearChangeToken()
+            do {
+                try await saveToCloudKitCustomZone(envelope, userInitiated: true)
+                cloudKitCircuitOpenedAt = nil
+                return (true, "CK 成功")
+            } catch {
+                iCloudLogger.warning("CloudKit retry save failed: \(error.localizedDescription, privacy: .public)")
+                return (false, "CK 失败(\(Self.shortError(error)))")
+            }
+        } catch where Self.isServerRejected(error) {
+            cloudKitCircuitOpenedAt = Date()
+            iCloudLogger.warning("CloudKit save rejected: \(error.localizedDescription, privacy: .public)")
+            return (false, "仅 KVS（CK 容器暂不可用）")
+        } catch {
+            iCloudLogger.warning("CloudKit save failed: \(error.localizedDescription, privacy: .public)")
+            return (false, "CK 失败(\(Self.shortError(error)))")
+        }
     }
 
     /// Actively pulls recent envelopes from iCloud KVS and CloudKit Custom Zone, returning full diagnostics.
-    public func pullRecentWithReport(limit: Int = 20) async throws -> ICloudPullReport {
+    /// Concurrent pull requests are coalesced so periodic polling and user-triggered pulls never stampede CloudKit.
+    public func pullRecentWithReport(limit: Int = 20, userInitiated: Bool = false) async throws -> ICloudPullReport {
+        guard isStarted else {
+            lastPullTime = Date()
+            lastPullResult = "失败：iCloud 通道未启动（\(accountStatusText)）"
+            throw SyncTransportError.notConnected
+        }
+
+        if let existing = inFlightPullTask {
+            return try await existing.value
+        }
+
+        let task = Task<ICloudPullReport, Error> { [weak self] in
+            guard let self else { throw SyncTransportError.notConnected }
+            return try await self.performPullRecentWithReport(limit: limit, userInitiated: userInitiated)
+        }
+        inFlightPullTask = task
+        defer { inFlightPullTask = nil }
+        return try await task.value
+    }
+
+    private func performPullRecentWithReport(limit: Int, userInitiated: Bool) async throws -> ICloudPullReport {
         guard isStarted else {
             lastPullTime = Date()
             lastPullResult = "失败：iCloud 通道未启动（\(accountStatusText)）"
@@ -484,23 +552,34 @@ public actor CloudKitTransport: SyncTransport {
             byID[env.messageID] = env
         }
 
+        if !cloudKitAvailable {
+            await refreshAccountStatusIfNeeded(force: userInitiated, kvsSynced: kvsSyncOK)
+        }
+
         var ckCount = 0
+        var ckUsedIncremental = false
         var ckErrorText: String?
-        if cloudKitAvailable && !cloudKitCircuitOpen {
+        let circuitOpen = isCloudKitCircuitCurrentlyOpen(forceRetry: userInitiated)
+        if cloudKitAvailable && !circuitOpen {
             do {
-                let ckEnvelopes = try await fetchFromCloudKitCustomZone(limit: limit)
-                ckCount = ckEnvelopes.count
-                for env in ckEnvelopes {
+                let outcome = try await fetchFromCloudKitCustomZone(limit: limit, userInitiated: userInitiated)
+                cloudKitCircuitOpenedAt = nil
+                ckCount = outcome.envelopes.count
+                ckUsedIncremental = outcome.wasIncremental
+                for env in outcome.envelopes {
                     byID[env.messageID] = env
                 }
             } catch {
                 if Self.isServerRejected(error) {
-                    cloudKitCircuitOpen = true
+                    cloudKitCircuitOpenedAt = Date()
+                    ckErrorText = Self.shortError(error)
                 } else {
                     ckErrorText = Self.shortError(error)
                 }
                 iCloudLogger.warning("CloudKit custom-zone fetch failed: \(error.localizedDescription, privacy: .public)")
             }
+        } else if !cloudKitAvailable {
+            ckErrorText = accountStatusText
         }
 
         let sorted = byID.values
@@ -518,7 +597,9 @@ public actor CloudKitTransport: SyncTransport {
         if let ckErrorText {
             ckDesc = " · CK 失败(\(ckErrorText))"
         } else if ckCount > 0 {
-            ckDesc = " · CK \(ckCount) 条"
+            ckDesc = ckUsedIncremental ? " · CK 增量 \(ckCount) 条" : " · CK \(ckCount) 条"
+        } else if cloudKitAvailable && !isCloudKitCircuitCurrentlyOpen(forceRetry: false) {
+            ckDesc = ckUsedIncremental ? " · CK 增量已最新" : " · CK 0 条"
         } else {
             ckDesc = ""
         }
@@ -565,19 +646,19 @@ public actor CloudKitTransport: SyncTransport {
 
         var deletedCK = 0
         var ckErrorText: String?
-        if isStarted && cloudKitAvailable && !cloudKitCircuitOpen {
+        if isStarted && cloudKitAvailable && !isCloudKitCircuitCurrentlyOpen(forceRetry: false) {
             do {
                 let container = CKContainer(identifier: containerIdentifier)
                 let database = container.privateCloudDatabase
-                try await ensureCustomZone(in: database)
-                let records = try await fetchCloudKitRecordTimestamps(in: database)
+                try await ensureCustomZone(in: database, userInitiated: false)
+                let records = try await fetchCloudKitRecordTimestamps(in: database, userInitiated: false)
                 let toDelete = activePolicy.recordIDsToDelete(from: records, now: now)
                 if !toDelete.isEmpty {
                     deletedCK = try await deleteCloudKitRecords(toDelete, in: database)
                 }
             } catch {
                 if Self.isServerRejected(error) {
-                    cloudKitCircuitOpen = true
+                    cloudKitCircuitOpenedAt = Date()
                 } else {
                     ckErrorText = Self.shortError(error)
                 }
@@ -613,8 +694,8 @@ public actor CloudKitTransport: SyncTransport {
 
     /// Convenience wrapper returning only envelopes.
     @discardableResult
-    public func pullRecent(limit: Int = 20) async throws -> [SyncEnvelope] {
-        try await pullRecentWithReport(limit: limit).envelopes
+    public func pullRecent(limit: Int = 20, userInitiated: Bool = false) async throws -> [SyncEnvelope] {
+        try await pullRecentWithReport(limit: limit, userInitiated: userInitiated).envelopes
     }
 
     public func incomingStream() async -> AsyncStream<SyncEnvelope> {
@@ -640,6 +721,7 @@ public actor CloudKitTransport: SyncTransport {
         }
         lastPullTime = Date()
         lastPullResult = "KVS \(reasonLabel)（\(changedKeyCount) 键）"
+        kvsMetadataIndex.removeAll(keepingCapacity: true)
         _ = await syncCleanupPolicyFromICloud()
         _ = await syncRelayURLFromICloud()
         await ingestKVSEnvelopes(emitAll: false)
@@ -647,7 +729,7 @@ public actor CloudKitTransport: SyncTransport {
 
     private func ingestKVSEnvelopes(emitAll: Bool) async {
         guard isStarted else { return }
-        let envelopes = readAllKVSEnvelopes().sorted { $0.sentAt < $1.sentAt }
+        let envelopes = readAllKVSEnvelopes(skipSeen: !emitAll).sorted { $0.sentAt < $1.sentAt }
         for env in envelopes {
             if emitAll || seenMessageIDs.insert(env.messageID).inserted {
                 continuation?.yield(env)
@@ -655,14 +737,17 @@ public actor CloudKitTransport: SyncTransport {
         }
     }
 
-    private func readAllKVSEnvelopes() -> [SyncEnvelope] {
-        let dict = kvs.dictionaryRepresentation
+    private func readAllKVSEnvelopes(skipSeen: Bool = false) -> [SyncEnvelope] {
         var envelopes: [SyncEnvelope] = []
-        for (key, value) in dict where key.hasPrefix(Self.kvsKeyPrefix) {
-            guard let data = value as? Data,
-                  let env = try? decoder.decode(SyncEnvelope.self, from: data) else {
+        for (key, value) in kvs.dictionaryRepresentation where key.hasPrefix(Self.kvsKeyPrefix) {
+            if skipSeen,
+               let id = UUID(uuidString: String(key.dropFirst(Self.kvsKeyPrefix.count))),
+               seenMessageIDs.contains(id) {
                 continue
             }
+            guard let data = value as? Data,
+                  let env = try? decoder.decode(SyncEnvelope.self, from: data) else { continue }
+            kvsMetadataIndex[key] = (sentAt: env.sentAt, size: data.count)
             envelopes.append(env)
         }
         return envelopes
@@ -672,19 +757,32 @@ public actor CloudKitTransport: SyncTransport {
     private func pruneKVSKeys(now: Date = Date(), policy: ICloudCleanupPolicy) -> Int {
         let dict = kvs.dictionaryRepresentation
         var entries: [(key: String, sentAt: Date, size: Int)] = []
+        entries.reserveCapacity(dict.count)
+        var presentKeys: Set<String> = []
         var removedCount = 0
         for (key, value) in dict where key.hasPrefix(Self.kvsKeyPrefix) {
             guard let data = value as? Data else {
                 kvs.removeObject(forKey: key)
+                kvsMetadataIndex.removeValue(forKey: key)
                 removedCount += 1
                 continue
             }
-            let sentAt = (try? decoder.decode(SyncEnvelope.self, from: data))?.sentAt ?? .distantPast
-            entries.append((key: key, sentAt: sentAt, size: data.count))
+            presentKeys.insert(key)
+            if let cached = kvsMetadataIndex[key], cached.size == data.count {
+                entries.append((key: key, sentAt: cached.sentAt, size: cached.size))
+            } else {
+                let sentAt = (try? decoder.decode(SyncEnvelope.self, from: data))?.sentAt ?? .distantPast
+                kvsMetadataIndex[key] = (sentAt: sentAt, size: data.count)
+                entries.append((key: key, sentAt: sentAt, size: data.count))
+            }
+        }
+        for staleKey in kvsMetadataIndex.keys where !presentKeys.contains(staleKey) {
+            kvsMetadataIndex.removeValue(forKey: staleKey)
         }
         let keysToDelete = Self.keysToPruneFromKVS(entries: entries, policy: policy, now: now)
         for key in keysToDelete {
             kvs.removeObject(forKey: key)
+            kvsMetadataIndex.removeValue(forKey: key)
             removedCount += 1
         }
         return removedCount
@@ -707,19 +805,148 @@ public actor CloudKitTransport: SyncTransport {
         }
     }
 
-    // MARK: - Private CloudKit Custom Zone Helpers (Zero Query Index Required)
+    // MARK: - Account Status, Circuit Breaker & Change Token Persistence
 
-    private func ensureCustomZone(in database: CKDatabase) async throws {
+    private func refreshAccountStatusIfNeeded(
+        force: Bool,
+        kvsSynced: Bool? = nil,
+        hasUbiquityToken: Bool? = nil
+    ) async {
+        let now = Date()
+        if !force {
+            if cloudKitAvailable { return }
+            if let lastCheck = lastAccountCheckTime,
+               now.timeIntervalSince(lastCheck) < Self.accountRecheckInterval {
+                return
+            }
+        }
+        lastAccountCheckTime = now
+
+        let effectiveKVSSynced = kvsSynced ?? kvs.synchronize()
+        let effectiveToken = hasUbiquityToken ?? (FileManager.default.ubiquityIdentityToken != nil)
+
+        var ckOK = false
+        var ckStatusLabel = ""
+        do {
+            let container = CKContainer(identifier: containerIdentifier)
+            let status = try await container.accountStatus()
+            switch status {
+            case .available:
+                ckOK = true
+                ckStatusLabel = "CloudKit 可用"
+            case .noAccount:
+                ckStatusLabel = "未登录 iCloud"
+            case .restricted:
+                ckStatusLabel = "iCloud 受限"
+            case .temporarilyUnavailable:
+                ckStatusLabel = "iCloud 暂时不可用"
+            case .couldNotDetermine:
+                ckStatusLabel = "iCloud 状态未知"
+            @unknown default:
+                ckStatusLabel = "iCloud 状态(\(status.rawValue))"
+            }
+        } catch {
+            ckStatusLabel = "CloudKit 检测失败(\(Self.shortError(error)))"
+            iCloudLogger.warning("CloudKit accountStatus check failed: \(error.localizedDescription, privacy: .public)")
+        }
+        cloudKitAvailable = ckOK
+        accountStatusText = "\(ckStatusLabel) · KVS \(effectiveKVSSynced ? "就绪" : "未同步") · Token \(effectiveToken ? "有" : "无")"
+    }
+
+    private func isCloudKitCircuitCurrentlyOpen(forceRetry: Bool, now: Date = Date()) -> Bool {
+        if forceRetry {
+            cloudKitCircuitOpenedAt = nil
+            return false
+        }
+        let open = Self.isCircuitOpen(
+            openedAt: cloudKitCircuitOpenedAt,
+            now: now,
+            cooldown: Self.circuitCooldownInterval,
+            forceRetry: false
+        )
+        if !open && cloudKitCircuitOpenedAt != nil {
+            cloudKitCircuitOpenedAt = nil
+        }
+        return open
+    }
+
+    internal static func isCircuitOpen(
+        openedAt: Date?,
+        now: Date = Date(),
+        cooldown: TimeInterval = CloudKitTransport.circuitCooldownInterval,
+        forceRetry: Bool = false
+    ) -> Bool {
+        guard !forceRetry, let openedAt else { return false }
+        return now.timeIntervalSince(openedAt) < cooldown
+    }
+
+    internal static func selectLatestRecordIDs(
+        from timestamps: [(id: CKRecord.ID, sentAt: Date)],
+        limit: Int
+    ) -> [CKRecord.ID] {
+        guard limit > 0 else { return [] }
+        return timestamps
+            .sorted { $0.sentAt > $1.sentAt }
+            .prefix(limit)
+            .map(\.id)
+    }
+
+    private static func zoneChangeTokenKey(for containerIdentifier: String) -> String {
+        "\(zoneChangeTokenKeyPrefix)\(containerIdentifier).\(customZoneID.zoneName)"
+    }
+
+    private func loadChangeToken() -> CKServerChangeToken? {
+        let key = Self.zoneChangeTokenKey(for: containerIdentifier)
+        guard let data = changeTokenDefaults.data(forKey: key) else { return nil }
+        return try? NSKeyedUnarchiver.unarchivedObject(ofClass: CKServerChangeToken.self, from: data)
+    }
+
+    private func saveChangeToken(_ token: CKServerChangeToken?) {
+        let key = Self.zoneChangeTokenKey(for: containerIdentifier)
+        guard let token else {
+            changeTokenDefaults.removeObject(forKey: key)
+            return
+        }
+        if let data = try? NSKeyedArchiver.archivedData(withRootObject: token, requiringSecureCoding: true) {
+            changeTokenDefaults.set(data, forKey: key)
+        }
+    }
+
+    private func clearChangeToken() {
+        changeTokenDefaults.removeObject(forKey: Self.zoneChangeTokenKey(for: containerIdentifier))
+    }
+
+    // MARK: - Private CloudKit Custom Zone Helpers (High-Priority Operations + Incremental Sync)
+
+    private struct ZoneFetchResult {
+        let envelopes: [SyncEnvelope]
+        let wasIncremental: Bool
+    }
+
+    private static func makeOperationConfig(userInitiated: Bool) -> CKOperation.Configuration {
+        let config = CKOperation.Configuration()
+        config.qualityOfService = userInitiated ? .userInitiated : .utility
+        config.allowsCellularAccess = true
+        config.timeoutIntervalForRequest = userInitiated ? 15 : 25
+        config.timeoutIntervalForResource = userInitiated ? 30 : 45
+        return config
+    }
+
+    private func ensureCustomZone(in database: CKDatabase, userInitiated: Bool) async throws {
         guard !customZoneEnsured else { return }
         let zone = CKRecordZone(zoneID: Self.customZoneID)
-        _ = try await database.modifyRecordZones(saving: [zone], deleting: [])
+        let result = try await database.configuredWith(configuration: Self.makeOperationConfig(userInitiated: userInitiated)) { db in
+            try await db.modifyRecordZones(saving: [zone], deleting: [])
+        }
+        if case .failure(let error) = result.saveResults[Self.customZoneID] {
+            throw error
+        }
         customZoneEnsured = true
     }
 
-    private func saveToCloudKitCustomZone(_ envelope: SyncEnvelope) async throws {
-        let container = CKContainer(identifier: containerIdentifier)
-        let database = container.privateCloudDatabase
-        try await ensureCustomZone(in: database)
+    private func saveToCloudKitCustomZone(_ envelope: SyncEnvelope, userInitiated: Bool) async throws {
+        let database = CKContainer(identifier: containerIdentifier).privateCloudDatabase
+        try await ensureCustomZone(in: database, userInitiated: userInitiated)
 
         let recordID = CKRecord.ID(recordName: envelope.messageID.uuidString, zoneID: Self.customZoneID)
         let record = CKRecord(recordType: recordType, recordID: recordID)
@@ -728,84 +955,127 @@ public actor CloudKitTransport: SyncTransport {
         record["senderDeviceID"] = envelope.senderDeviceID as CKRecordValue
         record["sentAt"] = envelope.sentAt as CKRecordValue
         record["ciphertext"] = envelope.ciphertext as CKRecordValue
-        _ = try await database.save(record)
+
+        let result = try await database.configuredWith(configuration: Self.makeOperationConfig(userInitiated: userInitiated)) { db in
+            try await db.modifyRecords(saving: [record], deleting: [], savePolicy: .changedKeys, atomically: false)
+        }
+        if case .failure(let error) = result.saveResults[recordID] {
+            throw error
+        }
     }
 
-    private func fetchFromCloudKitCustomZone(limit: Int) async throws -> [SyncEnvelope] {
-        let container = CKContainer(identifier: containerIdentifier)
-        let database = container.privateCloudDatabase
-        try await ensureCustomZone(in: database)
-
-        var envelopesByID: [CKRecord.ID: SyncEnvelope] = [:]
-        var changeToken: CKServerChangeToken?
-        var pages = 0
-
-        while pages < Self.maxZoneChangePages {
-            pages += 1
-            let changes = try await database.recordZoneChanges(
-                inZoneWith: Self.customZoneID,
-                since: changeToken
-            )
-            for deletion in changes.deletions {
-                envelopesByID.removeValue(forKey: deletion.recordID)
-            }
-            for modification in changes.modificationResultsByID.values {
-                guard case .success(let mod) = modification else { continue }
-                let record = mod.record
-                guard record.recordType == recordType,
-                      let version = record["version"] as? Int,
-                      let roomID = record["roomID"] as? String,
-                      let senderDeviceID = record["senderDeviceID"] as? String,
-                      let sentAt = record["sentAt"] as? Date,
-                      let ciphertext = record["ciphertext"] as? Data,
-                      let messageID = UUID(uuidString: record.recordID.recordName) else {
-                    continue
-                }
-                envelopesByID[record.recordID] = SyncEnvelope(
-                    version: version,
-                    messageID: messageID,
-                    roomID: roomID,
-                    senderDeviceID: senderDeviceID,
-                    sentAt: sentAt,
-                    ciphertext: ciphertext
+    private func fetchZoneChanges(
+        in database: CKDatabase,
+        since previousToken: CKServerChangeToken?,
+        desiredKeys: [CKRecord.FieldKey]?,
+        userInitiated: Bool
+    ) async throws -> (records: [CKRecord], deletedIDs: [CKRecord.ID], token: CKServerChangeToken?) {
+        try await database.configuredWith(configuration: Self.makeOperationConfig(userInitiated: userInitiated)) { db in
+            var records: [CKRecord] = []
+            var deletedIDs: [CKRecord.ID] = []
+            var cursor = previousToken
+            var pages = 0
+            while pages < Self.maxZoneChangePages {
+                pages += 1
+                let page = try await db.recordZoneChanges(
+                    inZoneWith: Self.customZoneID,
+                    since: cursor,
+                    desiredKeys: desiredKeys,
+                    resultsLimit: 200
                 )
+                for outcome in page.modificationResultsByID.values {
+                    if case .success(let mod) = outcome { records.append(mod.record) }
+                }
+                deletedIDs.append(contentsOf: page.deletions.map(\.recordID))
+                cursor = page.changeToken
+                if !page.moreComing { break }
             }
-            changeToken = changes.changeToken
-            if !changes.moreComing {
-                break
-            }
+            return (records, deletedIDs, cursor)
         }
-        return Array(envelopesByID.values.sorted { $0.sentAt > $1.sentAt }.prefix(limit))
     }
 
-    private func fetchCloudKitRecordTimestamps(in database: CKDatabase) async throws -> [(id: CKRecord.ID, sentAt: Date)] {
-        var timestampsByID: [CKRecord.ID: Date] = [:]
-        var changeToken: CKServerChangeToken?
-        var pages = 0
+    private func fetchFromCloudKitCustomZone(limit: Int, userInitiated: Bool) async throws -> ZoneFetchResult {
+        let database = CKContainer(identifier: containerIdentifier).privateCloudDatabase
+        try await ensureCustomZone(in: database, userInitiated: userInitiated)
 
-        while pages < Self.maxZoneChangePages {
-            pages += 1
-            let changes = try await database.recordZoneChanges(
-                inZoneWith: Self.customZoneID,
-                since: changeToken,
-                desiredKeys: ["sentAt"]
-            )
-            for deletion in changes.deletions {
-                timestampsByID.removeValue(forKey: deletion.recordID)
-            }
-            for modification in changes.modificationResultsByID.values {
-                guard case .success(let mod) = modification else { continue }
-                let record = mod.record
-                guard record.recordType == recordType else { continue }
-                let sentAt = (record["sentAt"] as? Date) ?? record.creationDate ?? .distantPast
-                timestampsByID[record.recordID] = sentAt
-            }
-            changeToken = changes.changeToken
-            if !changes.moreComing {
-                break
+        if let savedToken = loadChangeToken() {
+            do {
+                let delta = try await fetchZoneChanges(in: database, since: savedToken, desiredKeys: nil, userInitiated: userInitiated)
+                if let nextToken = delta.token { saveChangeToken(nextToken) }
+                let envelopes = decodeEnvelopes(from: delta.records, deleting: delta.deletedIDs)
+                return ZoneFetchResult(envelopes: Array(envelopes.sorted { $0.sentAt > $1.sentAt }.prefix(limit)), wasIncremental: true)
+            } catch where Self.isChangeTokenExpired(error) {
+                iCloudLogger.info("CloudKit change token expired; falling back to lightweight bootstrap fetch")
+                clearChangeToken()
+            } catch where Self.isZoneNotFound(error) {
+                customZoneEnsured = false
+                clearChangeToken()
+                try await ensureCustomZone(in: database, userInitiated: userInitiated)
+                return ZoneFetchResult(envelopes: [], wasIncremental: false)
             }
         }
-        return timestampsByID.map { (id: $0.key, sentAt: $0.value) }
+
+        // Cold-start 2-stage bootstrap: fetch lightweight `sentAt` metadata first, then full records for newest `limit`.
+        do {
+            let (timestamps, nextToken) = try await fetchCloudKitRecordTimestampsWithToken(in: database, userInitiated: userInitiated)
+            let targetIDs = Self.selectLatestRecordIDs(from: timestamps, limit: limit)
+            let fullRecords: [CKRecord] = targetIDs.isEmpty ? [] : try await database.configuredWith(
+                configuration: Self.makeOperationConfig(userInitiated: userInitiated)
+            ) { db in
+                let results = try await db.records(for: targetIDs)
+                return results.values.compactMap { if case .success(let r) = $0 { return r } else { return nil } }
+            }
+            if let nextToken { saveChangeToken(nextToken) }
+            let envelopes = decodeEnvelopes(from: fullRecords, deleting: [])
+            return ZoneFetchResult(envelopes: Array(envelopes.sorted { $0.sentAt > $1.sentAt }.prefix(limit)), wasIncremental: false)
+        } catch where Self.isZoneNotFound(error) {
+            customZoneEnsured = false
+            clearChangeToken()
+            try await ensureCustomZone(in: database, userInitiated: userInitiated)
+            return ZoneFetchResult(envelopes: [], wasIncremental: false)
+        }
+    }
+
+    private func decodeEnvelopes(from records: [CKRecord], deleting deletedIDs: [CKRecord.ID]) -> [SyncEnvelope] {
+        var byID: [CKRecord.ID: SyncEnvelope] = [:]
+        for record in records where record.recordType == recordType {
+            guard let version = record["version"] as? Int,
+                  let roomID = record["roomID"] as? String,
+                  let senderDeviceID = record["senderDeviceID"] as? String,
+                  let sentAt = record["sentAt"] as? Date,
+                  let ciphertext = record["ciphertext"] as? Data,
+                  let messageID = UUID(uuidString: record.recordID.recordName) else { continue }
+            byID[record.recordID] = SyncEnvelope(
+                version: version,
+                messageID: messageID,
+                roomID: roomID,
+                senderDeviceID: senderDeviceID,
+                sentAt: sentAt,
+                ciphertext: ciphertext
+            )
+        }
+        for deletedID in deletedIDs { byID.removeValue(forKey: deletedID) }
+        return Array(byID.values)
+    }
+
+    private func fetchCloudKitRecordTimestamps(
+        in database: CKDatabase,
+        userInitiated: Bool
+    ) async throws -> [(id: CKRecord.ID, sentAt: Date)] {
+        try await fetchCloudKitRecordTimestampsWithToken(in: database, userInitiated: userInitiated).timestamps
+    }
+
+    private func fetchCloudKitRecordTimestampsWithToken(
+        in database: CKDatabase,
+        userInitiated: Bool
+    ) async throws -> (timestamps: [(id: CKRecord.ID, sentAt: Date)], token: CKServerChangeToken?) {
+        let changes = try await fetchZoneChanges(in: database, since: nil, desiredKeys: ["sentAt"], userInitiated: userInitiated)
+        var byID: [CKRecord.ID: Date] = [:]
+        for record in changes.records where record.recordType == recordType {
+            byID[record.recordID] = (record["sentAt"] as? Date) ?? record.creationDate ?? .distantPast
+        }
+        for deletedID in changes.deletedIDs { byID.removeValue(forKey: deletedID) }
+        return (byID.map { (id: $0.key, sentAt: $0.value) }, changes.token)
     }
 
     private func deleteCloudKitRecords(_ recordIDs: [CKRecord.ID], in database: CKDatabase) async throws -> Int {
@@ -815,21 +1085,14 @@ public actor CloudKitTransport: SyncTransport {
         while offset < recordIDs.count {
             let end = min(offset + Self.cloudKitDeleteBatchSize, recordIDs.count)
             let batch = Array(recordIDs[offset..<end])
-            let result = try await database.modifyRecords(
-                saving: [],
-                deleting: batch,
-                savePolicy: .ifServerRecordUnchanged,
-                atomically: false
-            )
-            for deleteOutcome in result.deleteResults.values {
-                switch deleteOutcome {
-                case .success:
-                    deletedTotal += 1
+            let result = try await database.modifyRecords(saving: [], deleting: batch, savePolicy: .ifServerRecordUnchanged, atomically: false)
+            for outcome in result.deleteResults.values {
+                switch outcome {
+                case .success: deletedTotal += 1
                 case .failure(let error):
-                    if let ckError = error as? CKError, ckError.code == .unknownItem {
-                        continue
+                    if (error as? CKError)?.code != .unknownItem {
+                        iCloudLogger.warning("CloudKit delete failed: \(error.localizedDescription, privacy: .public)")
                     }
-                    iCloudLogger.warning("CloudKit single-record delete failed: \(error.localizedDescription, privacy: .public)")
                 }
             }
             offset = end
@@ -846,10 +1109,16 @@ public actor CloudKitTransport: SyncTransport {
     }
 
     private static func isServerRejected(_ error: Error) -> Bool {
-        if let ck = error as? CKError, ck.code == .serverRejectedRequest {
-            return true
-        }
-        return false
+        (error as? CKError)?.code == .serverRejectedRequest
+    }
+
+    private static func isChangeTokenExpired(_ error: Error) -> Bool {
+        (error as? CKError)?.code == .changeTokenExpired
+    }
+
+    private static func isZoneNotFound(_ error: Error) -> Bool {
+        guard let code = (error as? CKError)?.code else { return false }
+        return code == .zoneNotFound || code == .userDeletedZone
     }
 
     private static func shortError(_ error: Error) -> String {

@@ -437,4 +437,211 @@ struct MultiDeviceChannelMatrixTests {
         await ipadC.stop()
         await macC.stop()
     }
+
+    @Test("Batch incoming import persists 20 envelopes cleanly and short-circuits duplicate replays")
+    func batchIncomingPersistsInSingleTransactionAndDeduplicates() async throws {
+        let sharedKey = SymmetricKey(size: .bits256)
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
+        let tempURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipnest-batch-\(UUID().uuidString).json")
+        defer {
+            try? FileManager.default.removeItem(at: tempURL)
+            try? FileManager.default.removeItem(at: tempURL.appendingPathExtension("lock"))
+        }
+
+        let store = FileClipStore(fileURL: tempURL)
+        let coordinator = SyncCoordinator(
+            deviceID: "mac-batch",
+            deviceName: "Mac",
+            store: store,
+            crypto: crypto
+        )
+        await coordinator.start()
+        defer { Task { await coordinator.stop() } }
+
+        let now = Date()
+        let envelopes: [SyncEnvelope] = try (0..<20).map { idx in
+            let item = ClipItem(
+                kind: .text,
+                text: "Batch item #\(idx) - \(UUID().uuidString)",
+                originDeviceID: "iphone-sender",
+                originDeviceName: "iPhone",
+                createdAt: now.addingTimeInterval(Double(idx)),
+                updatedAt: now.addingTimeInterval(Double(idx))
+            )
+            return try crypto.seal(item: item, senderDeviceID: "iphone-sender")
+        }
+
+        let importedFirst = await coordinator.handleIncomingBatch(envelopes, via: .relay)
+        #expect(importedFirst.count == 20)
+
+        // Replaying the exact same batch from another channel (e.g. CloudKit) must short-circuit with zero duplicates
+        let importedSecond = await coordinator.handleIncomingBatch(envelopes, via: .cloudKit)
+        #expect(importedSecond.isEmpty)
+
+        let stored = try await coordinator.recentItems(limit: 50)
+        #expect(stored.count == 20)
+    }
+
+    @Test("Randomized 3-channel combinations across 4 devices converge rapidly with zero duplicates")
+    func randomizedMultiDeviceThreeChannelBurstIsFastAndConsistent() async throws {
+        let sharedKey = SymmetricKey(size: .bits256)
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
+        let lanBus = SimulatedChannelBus(channel: .lan)
+        let relayBus = SimulatedChannelBus(channel: .relay)
+        let cloudBus = SimulatedChannelBus(channel: .cloudKit)
+
+        // 4 devices covering distinct mixed combinations of (LAN, Relay, iCloud)
+        let specs: [(id: String, name: String, combo: ChannelSwitchCombo)] = [
+            ("mac-all", "Mac", ChannelSwitchCombo(lan: true, relay: true, cloudKit: true)),
+            ("iphone-lan-cloud", "iPhone", ChannelSwitchCombo(lan: true, relay: false, cloudKit: true)),
+            ("ipad-relay-cloud", "iPad", ChannelSwitchCombo(lan: false, relay: true, cloudKit: true)),
+            ("mini-lan-relay", "Mac mini", ChannelSwitchCombo(lan: true, relay: true, cloudKit: false)),
+        ]
+
+        let devices: [(spec: (id: String, name: String, combo: ChannelSwitchCombo), coord: SyncCoordinator)] = specs.map { spec in
+            let coord = SyncCoordinator(
+                deviceID: spec.id,
+                deviceName: spec.name,
+                store: InMemoryClipStore(),
+                crypto: crypto,
+                lanTransport: spec.combo.lan ? BusBackedTransport(channel: .lan, deviceID: spec.id, bus: lanBus) : nil,
+                relayTransport: spec.combo.relay ? BusBackedTransport(channel: .relay, deviceID: spec.id, bus: relayBus) : nil,
+                cloudKitTransport: spec.combo.cloudKit ? BusBackedTransport(channel: .cloudKit, deviceID: spec.id, bus: cloudBus) : nil
+            )
+            return (spec, coord)
+        }
+
+        for device in devices {
+            await device.coord.start()
+        }
+        defer {
+            Task {
+                for device in devices {
+                    await device.coord.stop()
+                }
+            }
+        }
+
+        let startedAt = ContinuousClock.now
+        var sentByDevice: [String: Set<UUID>] = [:]
+        for round in 0..<10 {
+            for device in devices {
+                let report = try await device.coord.captureLocalText("Burst r\(round) from \(device.spec.id)")
+                sentByDevice[device.spec.id, default: []].insert(report.item.id)
+            }
+        }
+
+        // Every pair of devices shares at least one enabled channel, so all 40 unique items must reach all 4 devices.
+        let converged = try await waitUntil(timeout: .seconds(3)) {
+            for device in devices {
+                let count = ((try? await device.coord.recentItems(limit: 100)) ?? []).count
+                if count != 40 { return false }
+            }
+            return true
+        }
+        let elapsed = ContinuousClock.now - startedAt
+        #expect(converged)
+        #expect(elapsed < .seconds(2))
+
+        for device in devices {
+            let items = try await device.coord.recentItems(limit: 100)
+            #expect(items.count == 40)
+            #expect(Set(items.map(\.id)).count == 40)
+        }
+    }
+
+    @Test("ClipItem.previewSnippet caps massive text payloads without full-string allocation")
+    func previewSnippetCapsMassiveText() {
+        let huge = "   " + String(repeating: "ClipNestFastRender ", count: 10_000) + "   "
+        let item = ClipItem(kind: .text, text: huge, originDeviceID: "mac", originDeviceName: "Mac")
+        let snippet = item.previewSnippet(maxLength: 200)
+        #expect(snippet.count <= 201)
+        #expect(snippet.hasPrefix("ClipNestFastRender"))
+        #expect(snippet.hasSuffix("…"))
+    }
+
+    @Test("Cross-platform CNL2 handshake authenticates PSK, rejects wrong PSK, and syncs text + image over LAN v2 loopback")
+    func cnl2HandshakeAndLoopbackTransfer() async throws {
+        let sharedKey = SymmetricKey(size: .bits256)
+        let wrongKey = SymmetricKey(size: .bits256)
+        let cryptoA = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
+        let cryptoB = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
+        let wrongCrypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: wrongKey))
+
+        // 1. Unit-level CNL2 handshake & tamper rejection
+        let psk = try cryptoA.transportCredentials().lan.preSharedKey
+        let badPSK = try wrongCrypto.transportCredentials().lan.preSharedKey
+        let clientHello = try LANv2Protocol.makeClientHello(psk: psk)
+        #expect(clientHello.wireMessage.count == LANv2Protocol.helloByteCount)
+        #expect(throws: LANv2Error.authenticationFailed) {
+            _ = try LANv2Protocol.processClientHello(clientHello.wireMessage, psk: badPSK)
+        }
+        let serverRes = try LANv2Protocol.processClientHello(clientHello.wireMessage, psk: psk)
+        let clientSess = try LANv2Protocol.finishClientHandshake(
+            clientState: clientHello,
+            serverHelloWire: serverRes.serverHelloWire,
+            psk: psk
+        )
+        let msg = Data("CNL2 cross-platform hello".utf8)
+        let framed = try clientSess.sealFramedRecord(msg)
+        let opened = try serverRes.session.openRecordBody(framed.dropFirst(4))
+        #expect(opened == msg)
+
+        var tampered = Data(framed.dropFirst(4))
+        tampered[0] ^= 0xFF
+        #expect(throws: LANv2Error.decryptionFailed) {
+            _ = try serverRes.session.openRecordBody(tampered)
+        }
+
+        // 2. Real TCP loopback via LANTransport.connectV2 + SyncCoordinator (text + image)
+        let mediaRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipnest-cnl2-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: mediaRoot) }
+
+        let lanA = try LANTransport(deviceID: "mac-cnl2", credentials: cryptoA.transportCredentials().lan, enableBonjour: false)
+        let lanB = try LANTransport(deviceID: "android-sim-cnl2", credentials: cryptoB.transportCredentials().lan, enableBonjour: false)
+
+        let coordA = SyncCoordinator(
+            deviceID: "mac-cnl2",
+            deviceName: "Mac",
+            store: InMemoryClipStore(),
+            mediaStore: MediaFileStore(baseDirectory: mediaRoot.appendingPathComponent("a", isDirectory: true)),
+            crypto: cryptoA,
+            lanTransport: lanA
+        )
+        let coordB = SyncCoordinator(
+            deviceID: "android-sim-cnl2",
+            deviceName: "Android",
+            store: InMemoryClipStore(),
+            mediaStore: MediaFileStore(baseDirectory: mediaRoot.appendingPathComponent("b", isDirectory: true)),
+            crypto: cryptoB,
+            lanTransport: lanB
+        )
+        await coordA.start()
+        await coordB.start()
+        defer {
+            Task {
+                await coordA.stop()
+                await coordB.stop()
+            }
+        }
+
+        let v2PortB = try #require(await lanB.listeningV2Port)
+        try await lanA.connectV2(host: "127.0.0.1", port: v2PortB)
+
+        let textReport = try await coordA.captureLocalText("Hello over CNL2!")
+        #expect(textReport.realtimeChannelsUsed.contains(.lan))
+        let imgData = Data(repeating: 0x5A, count: 64 * 1024)
+        let imgReport = try await coordB.captureLocalImage(imgData, fileName: "shot.jpg", mimeType: "image/jpeg")
+        #expect(imgReport.realtimeChannelsUsed.contains(.lan))
+
+        let syncedBothWays = try await waitUntil {
+            let itemsB = (try? await coordB.recentItems()) ?? []
+            let itemsA = (try? await coordA.recentItems()) ?? []
+            return itemsB.contains(where: { $0.id == textReport.item.id })
+                && itemsA.contains(where: { $0.id == imgReport.item.id && $0.localMediaFileName != nil })
+        }
+        #expect(syncedBothWays)
+    }
 }

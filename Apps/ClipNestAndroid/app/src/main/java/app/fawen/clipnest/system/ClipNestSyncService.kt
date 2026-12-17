@@ -49,7 +49,7 @@ class ClipNestSyncService : Service() {
             ACTION_PULL_RECENT -> {
                 val app = application as ClipNestApplication
                 serviceScope.launch(Dispatchers.IO) {
-                    app.syncCoordinator.pullRecentFromRelay()
+                    app.syncCoordinator.pullFromEnabledChannels()
                 }
             }
         }
