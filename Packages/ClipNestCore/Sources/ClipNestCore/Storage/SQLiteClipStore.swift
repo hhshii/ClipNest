@@ -19,7 +19,81 @@ public actor SQLiteClipStore: ClipStore {
     private let tombstoneRetention: TimeInterval
 
     private nonisolated(unsafe) var db: OpaquePointer?
+    private nonisolated(unsafe) var stmtCache: [StatementKey: OpaquePointer] = [:]
     private var clock = HybridLogicalClock(deviceID: "sqlite-store")
+    private let tagsEncoder = JSONEncoder()
+    private let tagsDecoder = JSONDecoder()
+
+    // Warm snapshot cache invalidated by SQLite PRAGMA data_version (external writes)
+    // and localWriteGeneration (same-connection writes).
+    private struct WarmSnapshot {
+        let dataVersion: Int64
+        let localGeneration: UInt64
+        let fetchedLimit: Int?
+        let items: [ClipItem]
+        let pinnedItems: [ClipItem]?
+        let earliestExpiresAt: Double?
+        var cachedPrefixLimit: Int?
+        var cachedPrefixPinnedOnly: Bool
+        var cachedPrefixItems: [ClipItem]?
+    }
+
+    private enum TrackedMinTimestamp {
+        case unknown
+        case none
+        case at(Double)
+    }
+
+    private struct FileStamp: Equatable, Sendable {
+        let exists: Bool
+        let device: UInt64
+        let inode: UInt64
+        let size: Int64
+        let mtimeSec: Int
+        let mtimeNsec: Int
+
+        static let missing = FileStamp(exists: false, device: 0, inode: 0, size: 0, mtimeSec: 0, mtimeNsec: 0)
+
+        static func current(forPath path: String) -> FileStamp {
+            var st = stat()
+            guard stat(path, &st) == 0 else { return .missing }
+            return FileStamp(
+                exists: true,
+                device: UInt64(st.st_dev),
+                inode: UInt64(st.st_ino),
+                size: Int64(st.st_size),
+                mtimeSec: st.st_mtimespec.tv_sec,
+                mtimeNsec: st.st_mtimespec.tv_nsec
+            )
+        }
+    }
+
+    private struct DBFileVersion: Equatable, Sendable {
+        let dbStamp: FileStamp
+        let walStamp: FileStamp
+        let processEpoch: UInt64
+    }
+
+    private struct SharedSnapshotEntry: Sendable {
+        let version: DBFileVersion
+        let fetchedLimit: Int?
+        let items: [ClipItem]
+        let pinnedItems: [ClipItem]?
+        let earliestExpiresAt: Double?
+    }
+
+    private static let sharedSnapshotLock = NSLock()
+    private nonisolated(unsafe) static var sharedSnapshots: [String: SharedSnapshotEntry] = [:]
+    private nonisolated(unsafe) static var sharedEpochs: [String: UInt64] = [:]
+
+    private var localWriteGeneration: UInt64 = 0
+    private var warmSnapshot: WarmSnapshot?
+
+    // Lazy prune tracking synchronized with PRAGMA data_version.
+    private var pruneTrackDataVersion: Int64?
+    private var trackedUnpinnedCount: Int?
+    private var trackedEarliestExpiresAt: TrackedMinTimestamp = .unknown
+    private var trackedOldestTombstoneAt: TrackedMinTimestamp = .unknown
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
 
@@ -38,20 +112,40 @@ public actor SQLiteClipStore: ClipStore {
     }
 
     deinit {
+        for stmt in stmtCache.values {
+            sqlite3_finalize(stmt)
+        }
+        stmtCache.removeAll()
         if let db {
             sqlite3_close_v2(db)
+        }
+    }
+
+    /// Explicitly finalizes all cached prepared statements and closes the underlying SQLite connection.
+    public func close() {
+        for stmt in stmtCache.values {
+            sqlite3_finalize(stmt)
+        }
+        stmtCache.removeAll()
+        warmSnapshot = nil
+        resetPruneTracking()
+        if let db {
+            sqlite3_close_v2(db)
+            self.db = nil
         }
     }
 
     public func upsert(_ item: ClipItem) async throws -> UpsertOutcome {
         let db = try ensureOpen()
         return try withWriteTransaction(db) {
+            try syncPruneTrackingLocked(db: db)
             let now = Date()
             let outcome = try upsertLocked(item, now: now, db: db)
             if case .ignoredDuplicate = outcome {
                 return outcome
             }
-            try pruneExpiredLocked(now: now, maxUnpinnedItems: maxUnpinnedItems, db: db)
+            try maybePruneExpiredLocked(now: now, maxUnpinnedItems: maxUnpinnedItems, db: db)
+            markLocalWrite()
             return outcome
         }
     }
@@ -60,6 +154,7 @@ public actor SQLiteClipStore: ClipStore {
         guard !items.isEmpty else { return [] }
         let db = try ensureOpen()
         return try withWriteTransaction(db) {
+            try syncPruneTrackingLocked(db: db)
             let now = Date()
             var outcomes: [UpsertOutcome] = []
             outcomes.reserveCapacity(items.count)
@@ -74,7 +169,8 @@ public actor SQLiteClipStore: ClipStore {
                 outcomes.append(outcome)
             }
             if changed {
-                try pruneExpiredLocked(now: now, maxUnpinnedItems: maxUnpinnedItems, db: db)
+                try maybePruneExpiredLocked(now: now, maxUnpinnedItems: maxUnpinnedItems, db: db)
+                markLocalWrite()
             }
             return outcomes
         }
@@ -89,13 +185,15 @@ public actor SQLiteClipStore: ClipStore {
                   !Self.isExpired(existing, at: now) else {
                 return nil
             }
-            return try updateLocalMediaLocked(
+            let updated = try updateLocalMediaLocked(
                 existing: existing,
                 localMediaFileName: localMediaFileName,
                 mediaByteSize: mediaByteSize,
                 now: now,
                 db: db
             )
+            markLocalWrite()
+            return updated
         }
     }
 
@@ -115,24 +213,34 @@ public actor SQLiteClipStore: ClipStore {
                   current.canUseContent(at: now) else {
                 return nil
             }
-            return try updateLocalMediaLocked(
+            let updated = try updateLocalMediaLocked(
                 existing: current,
                 localMediaFileName: localMediaFileName,
                 mediaByteSize: mediaByteSize,
                 now: now,
                 db: db
             )
+            markLocalWrite()
+            return updated
         }
     }
 
     public func list(limit: Int? = nil, query: String? = nil, pinnedOnly: Bool = false) async throws -> [ClipItem] {
-        let db = try ensureOpen()
         let now = Date().timeIntervalSince1970
         let effectiveLimit = limit.flatMap { $0 > 0 ? $0 : nil }
 
+        let isUnfiltered = query.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? true
+        if isUnfiltered && self.db == nil {
+            if let cached = trySharedSnapshotRead(now: now, limit: effectiveLimit, pinnedOnly: pinnedOnly) {
+                return cached
+            }
+        }
+
+        let db = try ensureOpen()
+
         guard let rawQuery = query,
               !rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return try listUnfilteredLocked(now: now, limit: effectiveLimit, pinnedOnly: pinnedOnly, db: db)
+            return try listUnfilteredWithCacheLocked(now: now, limit: effectiveLimit, pinnedOnly: pinnedOnly, db: db)
         }
 
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -164,18 +272,24 @@ public actor SQLiteClipStore: ClipStore {
     public func togglePin(id: UUID) async throws -> ClipItem? {
         let db = try ensureOpen()
         return try withWriteTransaction(db) {
+            try syncPruneTrackingLocked(db: db)
             let now = Date()
             guard var item = try fetchItemLocked(id: id, db: db),
                   !item.isDeleted,
                   !Self.isExpired(item, at: now) else {
                 return nil
             }
+            let wasPinned = item.isPinned
             item.isPinned.toggle()
             item.updatedAt = now
             if item.hlcTimestamp != nil {
                 item.hlcTimestamp = clock.tick(now: now)
             }
             try writeRowLocked(item, db: db)
+            if let count = trackedUnpinnedCount {
+                trackedUnpinnedCount = max(0, count + (wasPinned ? 1 : -1))
+            }
+            markLocalWrite()
             return item
         }
     }
@@ -183,6 +297,7 @@ public actor SQLiteClipStore: ClipStore {
     public func delete(id: UUID) async throws {
         let db = try ensureOpen()
         try withWriteTransaction(db) {
+            try syncPruneTrackingLocked(db: db)
             let now = Date()
             guard let existing = try fetchItemLocked(id: id, db: db),
                   !existing.isDeleted else {
@@ -191,6 +306,13 @@ public actor SQLiteClipStore: ClipStore {
             let tombstone = ClipConflictResolver.makeTombstone(from: existing, now: now, clock: &clock)
             try writeRowLocked(tombstone, db: db)
             try deleteFTSRowLocked(id: id, db: db)
+            if !existing.isPinned, let count = trackedUnpinnedCount {
+                trackedUnpinnedCount = max(0, count - 1)
+            }
+            if let del = tombstone.deletedAt?.timeIntervalSince1970 {
+                recordTombstoneTimestamp(del)
+            }
+            markLocalWrite()
         }
     }
 
@@ -198,6 +320,8 @@ public actor SQLiteClipStore: ClipStore {
         let db = try ensureOpen()
         try withWriteTransaction(db) {
             try pruneExpiredLocked(now: now, maxUnpinnedItems: max(0, maxUnpinnedItems), db: db)
+            resetPruneTracking()
+            markLocalWrite()
         }
     }
 
@@ -219,15 +343,21 @@ public actor SQLiteClipStore: ClipStore {
 
     // MARK: - Open, Schema & Migration
 
+    private static let currentSchemaVersion: Int32 = 2
+
     private func ensureOpen() throws -> OpaquePointer {
         if let db { return db }
 
-        let parentDir = databaseURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
-
         var handle: OpaquePointer?
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        let rc = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
+        var rc = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
+        if rc == SQLITE_CANTOPEN {
+            if let existing = handle { sqlite3_close_v2(existing) }
+            handle = nil
+            let parentDir = databaseURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            rc = sqlite3_open_v2(databaseURL.path, &handle, flags, nil)
+        }
         guard rc == SQLITE_OK, let opened = handle else {
             let msg = handle.map { String(cString: sqlite3_errmsg($0)) } ?? "sqlite3_open_v2 failed"
             if let handle { sqlite3_close_v2(handle) }
@@ -235,13 +365,24 @@ public actor SQLiteClipStore: ClipStore {
         }
 
         do {
-            try execWithRetry(opened, sql: "PRAGMA busy_timeout=5000;")
-            try execWithRetry(opened, sql: "PRAGMA journal_mode=WAL;")
-            try execWithRetry(opened, sql: "PRAGMA synchronous=NORMAL;")
-            try execWithRetry(opened, sql: "PRAGMA foreign_keys=ON;")
+            try execWithRetry(opened, sql: """
+                PRAGMA busy_timeout=5000;
+                PRAGMA synchronous=NORMAL;
+                PRAGMA temp_store=MEMORY;
+                PRAGMA cache_size=-8000;
+                PRAGMA mmap_size=67108864;
+                """)
 
-            try createSchemaAndMigrateIfNeeded(opened)
+            let schemaVersion = try querySingleInt64(opened, sql: "PRAGMA user_version;") ?? 0
+            if schemaVersion < Int64(Self.currentSchemaVersion) {
+                try execWithRetry(opened, sql: "PRAGMA journal_mode=WAL;")
+                try createSchemaAndMigrateIfNeeded(opened)
+            }
         } catch {
+            for stmt in stmtCache.values {
+                sqlite3_finalize(stmt)
+            }
+            stmtCache.removeAll()
             sqlite3_close_v2(opened)
             throw error
         }
@@ -283,6 +424,10 @@ public actor SQLiteClipStore: ClipStore {
                     ON clips (deleted_at, is_pinned DESC, created_at DESC);
                 """)
             try exec(db, sql: """
+                CREATE INDEX IF NOT EXISTS idx_clips_created_at
+                    ON clips (deleted_at, created_at DESC);
+                """)
+            try exec(db, sql: """
                 CREATE INDEX IF NOT EXISTS idx_clips_content_hash
                     ON clips (content_hash, created_at DESC);
                 """)
@@ -314,6 +459,7 @@ public actor SQLiteClipStore: ClipStore {
                 """)
 
             try migrateLegacyJSONIfNeededLocked(db)
+            try exec(db, sql: "PRAGMA user_version = \(Self.currentSchemaVersion);")
         }
     }
 
@@ -385,6 +531,133 @@ public actor SQLiteClipStore: ClipStore {
 
     // MARK: - Core Operations
 
+    private func markLocalWrite() {
+        localWriteGeneration &+= 1
+        warmSnapshot = nil
+        let path = databaseURL.path
+        Self.sharedSnapshotLock.withLock {
+            Self.sharedEpochs[path, default: 0] &+= 1
+            Self.sharedSnapshots.removeValue(forKey: path)
+        }
+    }
+
+    private func currentDBFileVersion() -> DBFileVersion {
+        let path = databaseURL.path
+        let epoch = Self.sharedSnapshotLock.withLock { Self.sharedEpochs[path, default: 0] }
+        return DBFileVersion(
+            dbStamp: FileStamp.current(forPath: path),
+            walStamp: FileStamp.current(forPath: path + "-wal"),
+            processEpoch: epoch
+        )
+    }
+
+    private func trySharedSnapshotRead(now: Double, limit: Int?, pinnedOnly: Bool) -> [ClipItem]? {
+        let path = databaseURL.path
+        guard let entry = Self.sharedSnapshotLock.withLock({ Self.sharedSnapshots[path] }) else {
+            return nil
+        }
+        let current = currentDBFileVersion()
+        guard current.dbStamp.exists,
+              entry.version == current,
+              (entry.earliestExpiresAt == nil || now < entry.earliestExpiresAt!) else {
+            return nil
+        }
+        if !pinnedOnly {
+            let coversRequest: Bool
+            if let fetched = entry.fetchedLimit {
+                coversRequest = (limit != nil && limit! <= fetched) || entry.items.count < fetched
+            } else {
+                coversRequest = true
+            }
+            guard coversRequest else { return nil }
+            guard let limit, limit < entry.items.count else {
+                return entry.items
+            }
+            return Array(entry.items.prefix(limit))
+        } else if let pinned = entry.pinnedItems {
+            guard let limit, limit < pinned.count else {
+                return pinned
+            }
+            return Array(pinned.prefix(limit))
+        }
+        return nil
+    }
+
+    private func resetPruneTracking() {
+        pruneTrackDataVersion = nil
+        trackedUnpinnedCount = nil
+        trackedEarliestExpiresAt = .unknown
+        trackedOldestTombstoneAt = .unknown
+    }
+
+    private func recordExpiryTimestamp(_ ts: Double) {
+        switch trackedEarliestExpiresAt {
+        case .unknown:
+            break
+        case .none:
+            trackedEarliestExpiresAt = .at(ts)
+        case .at(let existing):
+            if ts < existing {
+                trackedEarliestExpiresAt = .at(ts)
+            }
+        }
+    }
+
+    private func recordTombstoneTimestamp(_ ts: Double) {
+        switch trackedOldestTombstoneAt {
+        case .unknown:
+            break
+        case .none:
+            trackedOldestTombstoneAt = .at(ts)
+        case .at(let existing):
+            if ts < existing {
+                trackedOldestTombstoneAt = .at(ts)
+            }
+        }
+    }
+
+    private func syncPruneTrackingLocked(db: OpaquePointer) throws {
+        let ver = try queryDataVersionLocked(db)
+        if pruneTrackDataVersion != ver {
+            trackedUnpinnedCount = nil
+            trackedEarliestExpiresAt = .unknown
+            trackedOldestTombstoneAt = .unknown
+            pruneTrackDataVersion = ver
+        }
+    }
+
+    private func ensurePruneTrackingPopulatedLocked(db: OpaquePointer) throws {
+        let needsStats: Bool
+        if trackedUnpinnedCount == nil {
+            needsStats = true
+        } else if case .unknown = trackedEarliestExpiresAt {
+            needsStats = true
+        } else if case .unknown = trackedOldestTombstoneAt {
+            needsStats = true
+        } else {
+            needsStats = false
+        }
+        guard needsStats else { return }
+
+        try withCachedStatement(.pruneStats, db: db) { stmt in
+            let rc = sqlite3_step(stmt)
+            guard rc == SQLITE_ROW else {
+                throw statementError(db, code: rc)
+            }
+            trackedUnpinnedCount = Int(sqlite3_column_int64(stmt, 0))
+            if sqlite3_column_type(stmt, 1) == SQLITE_NULL {
+                trackedEarliestExpiresAt = .none
+            } else {
+                trackedEarliestExpiresAt = .at(sqlite3_column_double(stmt, 1))
+            }
+            if sqlite3_column_type(stmt, 2) == SQLITE_NULL {
+                trackedOldestTombstoneAt = .none
+            } else {
+                trackedOldestTombstoneAt = .at(sqlite3_column_double(stmt, 2))
+            }
+        }
+    }
+
     private func upsertLocked(_ item: ClipItem, now: Date, db: OpaquePointer) throws -> UpsertOutcome {
         guard item.canUseContent(at: now) else {
             return .ignoredDuplicate(item)
@@ -403,15 +676,41 @@ public actor SQLiteClipStore: ClipStore {
                 if item.isDeleted {
                     try deleteFTSRowLocked(id: item.id, db: db)
                 } else {
-                    try upsertFTSRowLocked(item, db: db)
+                    try upsertFTSRowLocked(item, isUpdate: true, db: db)
+                }
+                if let count = trackedUnpinnedCount {
+                    let wasActiveUnpinned = !existing.isDeleted && !existing.isPinned
+                    let isActiveUnpinned = !item.isDeleted && !item.isPinned
+                    trackedUnpinnedCount = max(0, count + (isActiveUnpinned ? 1 : 0) - (wasActiveUnpinned ? 1 : 0))
+                }
+                if !item.isDeleted, let exp = item.expiresAt?.timeIntervalSince1970 {
+                    recordExpiryTimestamp(exp)
+                } else if item.isDeleted, let del = item.deletedAt?.timeIntervalSince1970 {
+                    recordTombstoneTimestamp(del)
                 }
                 return .updated(item)
             }
+            // Existing row was expired and non-deleted; replacing it cleanly.
+            try writeRowLocked(item, db: db)
+            if item.isDeleted {
+                try deleteFTSRowLocked(id: item.id, db: db)
+            } else {
+                try upsertFTSRowLocked(item, isUpdate: true, db: db)
+            }
+            trackedUnpinnedCount = nil
+            trackedEarliestExpiresAt = .unknown
+            if item.isDeleted, let del = item.deletedAt?.timeIntervalSince1970 {
+                recordTombstoneTimestamp(del)
+            }
+            return .inserted(item)
         }
 
         if item.isDeleted {
             try writeRowLocked(item, db: db)
             try deleteFTSRowLocked(id: item.id, db: db)
+            if let del = item.deletedAt?.timeIntervalSince1970 {
+                recordTombstoneTimestamp(del)
+            }
             return .inserted(item)
         }
 
@@ -433,7 +732,13 @@ public actor SQLiteClipStore: ClipStore {
         }
 
         try writeRowLocked(item, db: db)
-        try upsertFTSRowLocked(item, db: db)
+        try upsertFTSRowLocked(item, isUpdate: false, db: db)
+        if !item.isPinned, let count = trackedUnpinnedCount {
+            trackedUnpinnedCount = count + 1
+        }
+        if let exp = item.expiresAt?.timeIntervalSince1970 {
+            recordExpiryTimestamp(exp)
+        }
         return .inserted(item)
     }
 
@@ -452,73 +757,123 @@ public actor SQLiteClipStore: ClipStore {
         return item
     }
 
-    private func pruneExpiredLocked(now: Date, maxUnpinnedItems: Int, db: OpaquePointer) throws {
+    private func maybePruneExpiredLocked(now: Date, maxUnpinnedItems: Int, db: OpaquePointer) throws {
+        try ensurePruneTrackingPopulatedLocked(db: db)
         let nowSec = now.timeIntervalSince1970
+        let tombstoneCutoff = nowSec - tombstoneRetention
 
-        // 1. Prune expired non-deleted items.
-        try withStatement(db, sql: """
-            DELETE FROM clips_fts
-            WHERE clip_id IN (
-                SELECT id FROM clips
-                WHERE deleted_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?
-            );
-            """) { stmt in
-            sqlite3_bind_double(stmt, 1, nowSec)
-            try stepDone(stmt, db: db)
+        let needExpiry: Bool
+        if case .at(let earliest) = trackedEarliestExpiresAt, earliest <= nowSec {
+            needExpiry = true
+        } else {
+            needExpiry = false
         }
-        try withStatement(db, sql: """
-            DELETE FROM clips
-            WHERE deleted_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?;
-            """) { stmt in
-            sqlite3_bind_double(stmt, 1, nowSec)
-            try stepDone(stmt, db: db)
+
+        let needTombstones: Bool
+        if case .at(let oldest) = trackedOldestTombstoneAt, oldest <= tombstoneCutoff {
+            needTombstones = true
+        } else {
+            needTombstones = false
+        }
+
+        let needOverflow = (trackedUnpinnedCount ?? 0) > maxUnpinnedItems
+
+        guard needExpiry || needTombstones || needOverflow else {
+            return
+        }
+
+        try pruneExpiredSelectiveLocked(
+            nowSec: nowSec,
+            maxUnpinnedItems: maxUnpinnedItems,
+            pruneExpiring: needExpiry,
+            pruneTombstones: needTombstones,
+            pruneOverflow: needOverflow,
+            db: db
+        )
+    }
+
+    private func pruneExpiredLocked(now: Date, maxUnpinnedItems: Int, db: OpaquePointer) throws {
+        try pruneExpiredSelectiveLocked(
+            nowSec: now.timeIntervalSince1970,
+            maxUnpinnedItems: maxUnpinnedItems,
+            pruneExpiring: true,
+            pruneTombstones: true,
+            pruneOverflow: true,
+            db: db
+        )
+    }
+
+    private func pruneExpiredSelectiveLocked(
+        nowSec: Double,
+        maxUnpinnedItems: Int,
+        pruneExpiring: Bool,
+        pruneTombstones: Bool,
+        pruneOverflow: Bool,
+        db: OpaquePointer
+    ) throws {
+        // 1. Prune expired non-deleted items.
+        if pruneExpiring {
+            try withCachedStatement(.pruneExpiredFTS, db: db) { stmt in
+                sqlite3_bind_double(stmt, 1, nowSec)
+                try stepDone(stmt, db: db)
+            }
+            try withCachedStatement(.pruneExpiredClips, db: db) { stmt in
+                sqlite3_bind_double(stmt, 1, nowSec)
+                try stepDone(stmt, db: db)
+            }
+            trackedEarliestExpiresAt = .unknown
+            trackedUnpinnedCount = nil
         }
 
         // 2. Prune tombstones past retention window.
-        let tombstoneCutoff = nowSec - tombstoneRetention
-        try withStatement(db, sql: """
-            DELETE FROM clips
-            WHERE deleted_at IS NOT NULL AND deleted_at <= ?;
-            """) { stmt in
-            sqlite3_bind_double(stmt, 1, tombstoneCutoff)
-            try stepDone(stmt, db: db)
+        if pruneTombstones {
+            let tombstoneCutoff = nowSec - tombstoneRetention
+            try withCachedStatement(.pruneTombstones, db: db) { stmt in
+                sqlite3_bind_double(stmt, 1, tombstoneCutoff)
+                try stepDone(stmt, db: db)
+            }
+            trackedOldestTombstoneAt = .unknown
         }
 
         // 3. Enforce maxUnpinnedItems on active (non-deleted, unpinned) items.
-        var overflowIDs: [String] = []
-        try withStatement(db, sql: """
-            SELECT id FROM clips
-            WHERE deleted_at IS NULL AND is_pinned = 0
-            ORDER BY created_at DESC
-            LIMIT -1 OFFSET ?;
-            """) { stmt in
-            sqlite3_bind_int64(stmt, 1, Int64(max(0, maxUnpinnedItems)))
-            while true {
-                let rc = sqlite3_step(stmt)
-                if rc == SQLITE_ROW {
-                    if let text = columnString(stmt, index: 0) {
-                        overflowIDs.append(text)
+        if pruneOverflow {
+            var overflowIDs: [String] = []
+            try withCachedStatement(.selectOverflowIDs, db: db) { stmt in
+                sqlite3_bind_int64(stmt, 1, Int64(max(0, maxUnpinnedItems)))
+                while true {
+                    let rc = sqlite3_step(stmt)
+                    if rc == SQLITE_ROW {
+                        if let text = columnString(stmt, index: 0) {
+                            overflowIDs.append(text)
+                        }
+                    } else if rc == SQLITE_DONE {
+                        break
+                    } else {
+                        throw statementError(db, code: rc)
                     }
-                } else if rc == SQLITE_DONE {
-                    break
-                } else {
-                    throw statementError(db, code: rc)
                 }
             }
-        }
 
-        if !overflowIDs.isEmpty {
-            try withStatement(db, sql: "DELETE FROM clips_fts WHERE clip_id = ?;") { ftsStmt in
-                try withStatement(db, sql: "DELETE FROM clips WHERE id = ?;") { clipStmt in
-                    for idStr in overflowIDs {
-                        sqlite3_reset(ftsStmt)
-                        bindText(ftsStmt, index: 1, value: idStr)
-                        try stepDone(ftsStmt, db: db)
+            if !overflowIDs.isEmpty {
+                let ftsStmt = try prepareCachedStatement(.deleteFTS, db: db)
+                let clipStmt = try prepareCachedStatement(.deleteClipByID, db: db)
+                defer {
+                    sqlite3_reset(ftsStmt)
+                    sqlite3_clear_bindings(ftsStmt)
+                    sqlite3_reset(clipStmt)
+                    sqlite3_clear_bindings(clipStmt)
+                }
+                for idStr in overflowIDs {
+                    sqlite3_reset(ftsStmt)
+                    bindText(ftsStmt, index: 1, value: idStr)
+                    try stepDone(ftsStmt, db: db)
 
-                        sqlite3_reset(clipStmt)
-                        bindText(clipStmt, index: 1, value: idStr)
-                        try stepDone(clipStmt, db: db)
-                    }
+                    sqlite3_reset(clipStmt)
+                    bindText(clipStmt, index: 1, value: idStr)
+                    try stepDone(clipStmt, db: db)
+                }
+                if let count = trackedUnpinnedCount {
+                    trackedUnpinnedCount = max(0, count - overflowIDs.count)
                 }
             }
         }
@@ -544,8 +899,361 @@ public actor SQLiteClipStore: ClipStore {
         c.deleted_at, c.hlc_timestamp
         """
 
+    private enum StatementKey: Hashable {
+        case dataVersion
+        case beginImmediate
+        case commit
+        case rollback
+        case fetchByID
+        case fetchLatestActive
+        case fetchRecentSame
+        case writeRow
+        case insertFTS
+        case deleteFTS
+        case deleteClipByID
+        case listUnfilteredAll
+        case listUnfilteredAllLimit
+        case listUnfilteredPinned
+        case listUnfilteredPinnedLimit
+        case listFTSAll
+        case listFTSAllLimit
+        case listFTSPinned
+        case listFTSPinnedLimit
+        case listLIKEAll
+        case listLIKEAllLimit
+        case listLIKEPinned
+        case listLIKEPinnedLimit
+        case pruneExpiredFTS
+        case pruneExpiredClips
+        case pruneTombstones
+        case selectOverflowIDs
+        case pruneStats
+
+        var sql: String {
+            switch self {
+            case .dataVersion:
+                return "PRAGMA data_version;"
+            case .beginImmediate:
+                return "BEGIN IMMEDIATE;"
+            case .commit:
+                return "COMMIT;"
+            case .rollback:
+                return "ROLLBACK;"
+            case .fetchByID:
+                return "SELECT \(SQLiteClipStore.selectColumns) FROM clips WHERE id = ? LIMIT 1;"
+            case .fetchLatestActive:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                    ORDER BY created_at DESC
+                    LIMIT 1;
+                    """
+            case .fetchRecentSame:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND origin_device_id = ?
+                      AND content_hash = ?
+                      AND ABS(created_at - ?) < 5.0
+                    LIMIT 1;
+                    """
+            case .writeRow:
+                return """
+                    INSERT OR REPLACE INTO clips (
+                        id, kind, text, payload_data, thumbnail_data,
+                        media_file_name, media_mime_type, media_byte_size,
+                        remote_blob_id, local_media_file_name, content_hash,
+                        origin_device_id, origin_device_name, is_pinned,
+                        tags_json, tags_text, created_at, updated_at,
+                        expires_at, deleted_at, hlc_timestamp
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                    """
+            case .insertFTS:
+                return """
+                    INSERT INTO clips_fts (clip_id, text, tags, origin_device_name, media_file_name)
+                    VALUES (?, ?, ?, ?, ?);
+                    """
+            case .deleteFTS:
+                return "DELETE FROM clips_fts WHERE clip_id = ?;"
+            case .deleteClipByID:
+                return "DELETE FROM clips WHERE id = ?;"
+            case .listUnfilteredAll:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                    ORDER BY is_pinned DESC, created_at DESC;
+                    """
+            case .listUnfilteredAllLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                    ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
+                    """
+            case .listUnfilteredPinned:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_pinned = 1
+                    ORDER BY is_pinned DESC, created_at DESC;
+                    """
+            case .listUnfilteredPinnedLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_pinned = 1
+                    ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
+                    """
+            case .listFTSAll:
+                return """
+                    SELECT \(SQLiteClipStore.selectPrefixedColumns)
+                    FROM clips c
+                    INNER JOIN clips_fts f ON f.clip_id = c.id
+                    WHERE clips_fts MATCH ?
+                      AND c.deleted_at IS NULL
+                      AND (c.expires_at IS NULL OR c.expires_at > ?)
+                    ORDER BY c.is_pinned DESC, c.created_at DESC;
+                    """
+            case .listFTSAllLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectPrefixedColumns)
+                    FROM clips c
+                    INNER JOIN clips_fts f ON f.clip_id = c.id
+                    WHERE clips_fts MATCH ?
+                      AND c.deleted_at IS NULL
+                      AND (c.expires_at IS NULL OR c.expires_at > ?)
+                    ORDER BY c.is_pinned DESC, c.created_at DESC LIMIT ?;
+                    """
+            case .listFTSPinned:
+                return """
+                    SELECT \(SQLiteClipStore.selectPrefixedColumns)
+                    FROM clips c
+                    INNER JOIN clips_fts f ON f.clip_id = c.id
+                    WHERE clips_fts MATCH ?
+                      AND c.deleted_at IS NULL
+                      AND (c.expires_at IS NULL OR c.expires_at > ?)
+                      AND c.is_pinned = 1
+                    ORDER BY c.is_pinned DESC, c.created_at DESC;
+                    """
+            case .listFTSPinnedLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectPrefixedColumns)
+                    FROM clips c
+                    INNER JOIN clips_fts f ON f.clip_id = c.id
+                    WHERE clips_fts MATCH ?
+                      AND c.deleted_at IS NULL
+                      AND (c.expires_at IS NULL OR c.expires_at > ?)
+                      AND c.is_pinned = 1
+                    ORDER BY c.is_pinned DESC, c.created_at DESC LIMIT ?;
+                    """
+            case .listLIKEAll:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND (
+                        LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
+                        OR LOWER(tags_text) LIKE ? ESCAPE '\\'
+                        OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY is_pinned DESC, created_at DESC;
+                    """
+            case .listLIKEAllLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND (
+                        LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
+                        OR LOWER(tags_text) LIKE ? ESCAPE '\\'
+                        OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
+                    """
+            case .listLIKEPinned:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_pinned = 1
+                      AND (
+                        LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
+                        OR LOWER(tags_text) LIKE ? ESCAPE '\\'
+                        OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY is_pinned DESC, created_at DESC;
+                    """
+            case .listLIKEPinnedLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_pinned = 1
+                      AND (
+                        LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
+                        OR LOWER(tags_text) LIKE ? ESCAPE '\\'
+                        OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
+                    """
+            case .pruneExpiredFTS:
+                return """
+                    DELETE FROM clips_fts
+                    WHERE clip_id IN (
+                        SELECT id FROM clips
+                        WHERE deleted_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?
+                    );
+                    """
+            case .pruneExpiredClips:
+                return """
+                    DELETE FROM clips
+                    WHERE deleted_at IS NULL AND expires_at IS NOT NULL AND expires_at <= ?;
+                    """
+            case .pruneTombstones:
+                return """
+                    DELETE FROM clips
+                    WHERE deleted_at IS NOT NULL AND deleted_at <= ?;
+                    """
+            case .selectOverflowIDs:
+                return """
+                    SELECT id FROM clips
+                    WHERE deleted_at IS NULL AND is_pinned = 0
+                    ORDER BY created_at DESC
+                    LIMIT -1 OFFSET ?;
+                    """
+            case .pruneStats:
+                return """
+                    SELECT
+                        (SELECT COUNT(*) FROM clips WHERE deleted_at IS NULL AND is_pinned = 0),
+                        (SELECT MIN(expires_at) FROM clips WHERE deleted_at IS NULL AND expires_at IS NOT NULL),
+                        (SELECT MIN(deleted_at) FROM clips WHERE deleted_at IS NOT NULL);
+                    """
+            }
+        }
+    }
+
+    private func queryDataVersionLocked(_ db: OpaquePointer) throws -> Int64 {
+        let stmt = try prepareCachedStatement(.dataVersion, db: db)
+        defer { sqlite3_reset(stmt) }
+        let rc = sqlite3_step(stmt)
+        if rc == SQLITE_ROW {
+            return sqlite3_column_int64(stmt, 0)
+        } else if rc == SQLITE_DONE {
+            return 0
+        } else {
+            throw statementError(db, code: rc)
+        }
+    }
+
+    private func listUnfilteredWithCacheLocked(
+        now: Double,
+        limit: Int?,
+        pinnedOnly: Bool,
+        db: OpaquePointer
+    ) throws -> [ClipItem] {
+        // Read data_version BEFORE SELECT so an external write concurrent with SELECT
+        // always produces a newer data_version on the next call (never caches stale data).
+        let currentVersion = try queryDataVersionLocked(db)
+
+        if var snapshot = warmSnapshot,
+           snapshot.dataVersion == currentVersion,
+           snapshot.localGeneration == localWriteGeneration,
+           (snapshot.earliestExpiresAt == nil || now < snapshot.earliestExpiresAt!) {
+            if !pinnedOnly {
+                let coversRequest: Bool
+                if let fetched = snapshot.fetchedLimit {
+                    coversRequest = (limit != nil && limit! <= fetched) || snapshot.items.count < fetched
+                } else {
+                    coversRequest = true
+                }
+                if coversRequest {
+                    guard let limit, limit < snapshot.items.count else {
+                        return snapshot.items
+                    }
+                    if snapshot.cachedPrefixLimit == limit,
+                       !snapshot.cachedPrefixPinnedOnly,
+                       let cached = snapshot.cachedPrefixItems {
+                        return cached
+                    }
+                    let slice = Array(snapshot.items.prefix(limit))
+                    snapshot.cachedPrefixLimit = limit
+                    snapshot.cachedPrefixPinnedOnly = false
+                    snapshot.cachedPrefixItems = slice
+                    warmSnapshot = snapshot
+                    return slice
+                }
+            } else if let pinned = snapshot.pinnedItems {
+                guard let limit, limit < pinned.count else {
+                    return pinned
+                }
+                if snapshot.cachedPrefixLimit == limit,
+                   snapshot.cachedPrefixPinnedOnly,
+                   let cached = snapshot.cachedPrefixItems {
+                    return cached
+                }
+                let slice = Array(pinned.prefix(limit))
+                snapshot.cachedPrefixLimit = limit
+                snapshot.cachedPrefixPinnedOnly = true
+                snapshot.cachedPrefixItems = slice
+                warmSnapshot = snapshot
+                return slice
+            }
+        }
+
+        let preQueryFileVersion = currentDBFileVersion()
+        let rows = try listUnfilteredLocked(now: now, limit: limit, pinnedOnly: pinnedOnly, db: db)
+
+        if !pinnedOnly {
+            let isComplete = (limit == nil) || (rows.count < limit!)
+            var earliest: Double?
+            for item in rows {
+                if let exp = item.expiresAt?.timeIntervalSince1970 {
+                    if let cur = earliest {
+                        if exp < cur { earliest = exp }
+                    } else {
+                        earliest = exp
+                    }
+                }
+            }
+            let pinned: [ClipItem]? = isComplete ? rows.filter(\.isPinned) : nil
+            let fetchedLimit = isComplete ? nil : limit
+            warmSnapshot = WarmSnapshot(
+                dataVersion: currentVersion,
+                localGeneration: localWriteGeneration,
+                fetchedLimit: fetchedLimit,
+                items: rows,
+                pinnedItems: pinned,
+                earliestExpiresAt: earliest,
+                cachedPrefixLimit: nil,
+                cachedPrefixPinnedOnly: false,
+                cachedPrefixItems: nil
+            )
+            if preQueryFileVersion.dbStamp.exists {
+                let path = databaseURL.path
+                let entry = SharedSnapshotEntry(
+                    version: preQueryFileVersion,
+                    fetchedLimit: fetchedLimit,
+                    items: rows,
+                    pinnedItems: pinned,
+                    earliestExpiresAt: earliest
+                )
+                Self.sharedSnapshotLock.withLock {
+                    if Self.sharedSnapshots.count > 32 {
+                        Self.sharedSnapshots.removeAll(keepingCapacity: true)
+                    }
+                    Self.sharedSnapshots[path] = entry
+                }
+            }
+        }
+        return rows
+    }
+
     private func fetchItemLocked(id: UUID, db: OpaquePointer) throws -> ClipItem? {
-        try withStatement(db, sql: "SELECT \(Self.selectColumns) FROM clips WHERE id = ? LIMIT 1;") { stmt in
+        try withCachedStatement(.fetchByID, db: db) { stmt in
             bindText(stmt, index: 1, value: id.uuidString)
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
@@ -559,13 +1267,7 @@ public actor SQLiteClipStore: ClipStore {
     }
 
     private func fetchLatestActiveLocked(now: Double, db: OpaquePointer) throws -> ClipItem? {
-        let sql = """
-            SELECT \(Self.selectColumns) FROM clips
-            WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-            ORDER BY created_at DESC
-            LIMIT 1;
-            """
-        return try withStatement(db, sql: sql) { stmt in
+        try withCachedStatement(.fetchLatestActive, db: db) { stmt in
             sqlite3_bind_double(stmt, 1, now)
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
@@ -585,16 +1287,7 @@ public actor SQLiteClipStore: ClipStore {
         now: Double,
         db: OpaquePointer
     ) throws -> ClipItem? {
-        let sql = """
-            SELECT \(Self.selectColumns) FROM clips
-            WHERE deleted_at IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
-              AND origin_device_id = ?
-              AND content_hash = ?
-              AND ABS(created_at - ?) < 5.0
-            LIMIT 1;
-            """
-        return try withStatement(db, sql: sql) { stmt in
+        try withCachedStatement(.fetchRecentSame, db: db) { stmt in
             sqlite3_bind_double(stmt, 1, now)
             bindText(stmt, index: 2, value: originDeviceID)
             bindText(stmt, index: 3, value: contentHash)
@@ -616,25 +1309,19 @@ public actor SQLiteClipStore: ClipStore {
         pinnedOnly: Bool,
         db: OpaquePointer
     ) throws -> [ClipItem] {
-        var sql = """
-            SELECT \(Self.selectColumns) FROM clips
-            WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-            """
-        if pinnedOnly {
-            sql += " AND is_pinned = 1"
+        let key: StatementKey = switch (pinnedOnly, limit != nil) {
+        case (false, false): .listUnfilteredAll
+        case (false, true): .listUnfilteredAllLimit
+        case (true, false): .listUnfilteredPinned
+        case (true, true): .listUnfilteredPinnedLimit
         }
-        sql += " ORDER BY is_pinned DESC, created_at DESC"
-        if limit != nil {
-            sql += " LIMIT ?"
-        }
-        sql += ";"
 
-        return try withStatement(db, sql: sql) { stmt in
+        return try withCachedStatement(key, db: db) { stmt in
             sqlite3_bind_double(stmt, 1, now)
             if let limit {
                 sqlite3_bind_int64(stmt, 2, Int64(limit))
             }
-            return try readAllRows(stmt, db: db)
+            return try readAllRows(stmt, db: db, capacityHint: limit)
         }
     }
 
@@ -645,30 +1332,20 @@ public actor SQLiteClipStore: ClipStore {
         pinnedOnly: Bool,
         db: OpaquePointer
     ) throws -> [ClipItem] {
-        var sql = """
-            SELECT \(Self.selectPrefixedColumns)
-            FROM clips c
-            INNER JOIN clips_fts f ON f.clip_id = c.id
-            WHERE clips_fts MATCH ?
-              AND c.deleted_at IS NULL
-              AND (c.expires_at IS NULL OR c.expires_at > ?)
-            """
-        if pinnedOnly {
-            sql += " AND c.is_pinned = 1"
+        let key: StatementKey = switch (pinnedOnly, limit != nil) {
+        case (false, false): .listFTSAll
+        case (false, true): .listFTSAllLimit
+        case (true, false): .listFTSPinned
+        case (true, true): .listFTSPinnedLimit
         }
-        sql += " ORDER BY c.is_pinned DESC, c.created_at DESC"
-        if limit != nil {
-            sql += " LIMIT ?"
-        }
-        sql += ";"
 
-        return try withStatement(db, sql: sql) { stmt in
+        return try withCachedStatement(key, db: db) { stmt in
             bindText(stmt, index: 1, value: ftsQuery)
             sqlite3_bind_double(stmt, 2, now)
             if let limit {
                 sqlite3_bind_int64(stmt, 3, Int64(limit))
             }
-            return try readAllRows(stmt, db: db)
+            return try readAllRows(stmt, db: db, capacityHint: limit)
         }
     }
 
@@ -682,29 +1359,14 @@ public actor SQLiteClipStore: ClipStore {
         let escaped = Self.escapeLIKEPattern(query.lowercased())
         let pattern = "%\(escaped)%"
 
-        var sql = """
-            SELECT \(Self.selectColumns) FROM clips
-            WHERE deleted_at IS NULL
-              AND (expires_at IS NULL OR expires_at > ?)
-            """
-        if pinnedOnly {
-            sql += " AND is_pinned = 1"
+        let key: StatementKey = switch (pinnedOnly, limit != nil) {
+        case (false, false): .listLIKEAll
+        case (false, true): .listLIKEAllLimit
+        case (true, false): .listLIKEPinned
+        case (true, true): .listLIKEPinnedLimit
         }
-        sql += """
-              AND (
-                LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
-                OR LOWER(tags_text) LIKE ? ESCAPE '\\'
-                OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
-                OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
-              )
-            ORDER BY is_pinned DESC, created_at DESC
-            """
-        if limit != nil {
-            sql += " LIMIT ?"
-        }
-        sql += ";"
 
-        return try withStatement(db, sql: sql) { stmt in
+        return try withCachedStatement(key, db: db) { stmt in
             sqlite3_bind_double(stmt, 1, now)
             bindText(stmt, index: 2, value: pattern)
             bindText(stmt, index: 3, value: pattern)
@@ -713,7 +1375,7 @@ public actor SQLiteClipStore: ClipStore {
             if let limit {
                 sqlite3_bind_int64(stmt, 6, Int64(limit))
             }
-            return try readAllRows(stmt, db: db)
+            return try readAllRows(stmt, db: db, capacityHint: limit)
         }
     }
 
@@ -721,26 +1383,21 @@ public actor SQLiteClipStore: ClipStore {
 
     private func writeRowLocked(_ item: ClipItem, db: OpaquePointer) throws {
         let tagsJSON: String
-        if let data = try? JSONEncoder().encode(item.tags),
-           let str = String(data: data, encoding: .utf8) {
-            tagsJSON = str
-        } else {
+        let tagsText: String
+        if item.tags.isEmpty {
             tagsJSON = "[]"
+            tagsText = ""
+        } else {
+            if let data = try? tagsEncoder.encode(item.tags),
+               let str = String(data: data, encoding: .utf8) {
+                tagsJSON = str
+            } else {
+                tagsJSON = "[]"
+            }
+            tagsText = item.tags.joined(separator: " ")
         }
-        let tagsText = item.tags.joined(separator: " ")
 
-        let sql = """
-            INSERT OR REPLACE INTO clips (
-                id, kind, text, payload_data, thumbnail_data,
-                media_file_name, media_mime_type, media_byte_size,
-                remote_blob_id, local_media_file_name, content_hash,
-                origin_device_id, origin_device_name, is_pinned,
-                tags_json, tags_text, created_at, updated_at,
-                expires_at, deleted_at, hlc_timestamp
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-            """
-
-        try withStatement(db, sql: sql) { stmt in
+        try withCachedStatement(.writeRow, db: db) { stmt in
             bindText(stmt, index: 1, value: item.id.uuidString)
             bindText(stmt, index: 2, value: item.kind.rawValue)
             bindOptionalText(stmt, index: 3, value: item.text)
@@ -778,16 +1435,14 @@ public actor SQLiteClipStore: ClipStore {
         }
     }
 
-    private func upsertFTSRowLocked(_ item: ClipItem, db: OpaquePointer) throws {
-        try deleteFTSRowLocked(id: item.id, db: db)
-        let sql = """
-            INSERT INTO clips_fts (clip_id, text, tags, origin_device_name, media_file_name)
-            VALUES (?, ?, ?, ?, ?);
-            """
-        try withStatement(db, sql: sql) { stmt in
+    private func upsertFTSRowLocked(_ item: ClipItem, isUpdate: Bool = true, db: OpaquePointer) throws {
+        if isUpdate {
+            try deleteFTSRowLocked(id: item.id, db: db)
+        }
+        try withCachedStatement(.insertFTS, db: db) { stmt in
             bindText(stmt, index: 1, value: item.id.uuidString)
             bindText(stmt, index: 2, value: item.text ?? "")
-            bindText(stmt, index: 3, value: item.tags.joined(separator: " "))
+            bindText(stmt, index: 3, value: item.tags.isEmpty ? "" : item.tags.joined(separator: " "))
             bindText(stmt, index: 4, value: item.originDeviceName)
             bindText(stmt, index: 5, value: item.mediaFileName ?? "")
             try stepDone(stmt, db: db)
@@ -795,7 +1450,7 @@ public actor SQLiteClipStore: ClipStore {
     }
 
     private func deleteFTSRowLocked(id: UUID, db: OpaquePointer) throws {
-        try withStatement(db, sql: "DELETE FROM clips_fts WHERE clip_id = ?;") { stmt in
+        try withCachedStatement(.deleteFTS, db: db) { stmt in
             bindText(stmt, index: 1, value: id.uuidString)
             try stepDone(stmt, db: db)
         }
@@ -803,8 +1458,11 @@ public actor SQLiteClipStore: ClipStore {
 
     // MARK: - Decoding Helpers
 
-    private func readAllRows(_ stmt: OpaquePointer, db: OpaquePointer) throws -> [ClipItem] {
+    private func readAllRows(_ stmt: OpaquePointer, db: OpaquePointer, capacityHint: Int? = nil) throws -> [ClipItem] {
         var results: [ClipItem] = []
+        if let hint = capacityHint, hint > 0 {
+            results.reserveCapacity(min(hint, 256))
+        }
         while true {
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
@@ -843,10 +1501,8 @@ public actor SQLiteClipStore: ClipStore {
         let localMediaFileName = columnString(stmt, index: 9)
         let isPinned = sqlite3_column_int(stmt, 13) != 0
         let tags: [String]
-        if let tagsJSON = columnString(stmt, index: 14),
-           let data = tagsJSON.data(using: .utf8),
-           let decoded = try? JSONDecoder().decode([String].self, from: data) {
-            tags = decoded
+        if let tagsJSON = columnString(stmt, index: 14) {
+            tags = decodeTags(tagsJSON)
         } else {
             tags = []
         }
@@ -911,14 +1567,64 @@ public actor SQLiteClipStore: ClipStore {
 
     // MARK: - Low-level SQLite Utilities
 
+    private func prepareCachedStatement(_ key: StatementKey, db: OpaquePointer) throws -> OpaquePointer {
+        if let cached = stmtCache[key] {
+            return cached
+        }
+        var prepared: OpaquePointer?
+        let rc = sqlite3_prepare_v2(db, key.sql, -1, &prepared, nil)
+        guard rc == SQLITE_OK, let valid = prepared else {
+            throw statementError(db, code: rc)
+        }
+        stmtCache[key] = valid
+        return valid
+    }
+
+    private func withCachedStatement<T>(
+        _ key: StatementKey,
+        db: OpaquePointer,
+        _ body: (OpaquePointer) throws -> T
+    ) throws -> T {
+        let stmt = try prepareCachedStatement(key, db: db)
+        defer {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+        }
+        return try body(stmt)
+    }
+
+    private func stepCachedWithRetry(_ key: StatementKey, db: OpaquePointer, maxAttempts: Int = 8) throws {
+        let stmt = try prepareCachedStatement(key, db: db)
+        defer { sqlite3_reset(stmt) }
+        for attempt in 0..<maxAttempts {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { return }
+            sqlite3_reset(stmt)
+            if (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) && attempt + 1 < maxAttempts {
+                usleep(useconds_t(5_000 * (attempt + 1)))
+                continue
+            }
+            throw statementError(db, code: rc)
+        }
+    }
+
     private func withWriteTransaction<T>(_ db: OpaquePointer, _ body: () throws -> T) throws -> T {
-        try execWithRetry(db, sql: "BEGIN IMMEDIATE;")
+        try stepCachedWithRetry(.beginImmediate, db: db)
         do {
             let result = try body()
-            try execWithRetry(db, sql: "COMMIT;")
+            try stepCachedWithRetry(.commit, db: db)
+            let path = databaseURL.path
+            Self.sharedSnapshotLock.withLock {
+                Self.sharedEpochs[path, default: 0] &+= 1
+                Self.sharedSnapshots.removeValue(forKey: path)
+            }
             return result
         } catch {
-            _ = try? exec(db, sql: "ROLLBACK;")
+            _ = try? withCachedStatement(.rollback, db: db) { stmt in
+                _ = sqlite3_step(stmt)
+            }
+            warmSnapshot = nil
+            resetPruneTracking()
             throw error
         }
     }
@@ -1013,12 +1719,61 @@ public actor SQLiteClipStore: ClipStore {
         }
     }
 
+    private func decodeTags(_ json: String) -> [String] {
+        if json.isEmpty || json == "[]" {
+            return []
+        }
+        let utf8 = json.utf8
+        // Fast path for unescaped JSON string arrays (e.g. ["url"], ["email","work"]).
+        if utf8.first == UInt8(ascii: "["),
+           utf8.last == UInt8(ascii: "]"),
+           !utf8.contains(UInt8(ascii: "\\")) {
+            var result: [String] = []
+            var idx = utf8.index(after: utf8.startIndex)
+            let end = utf8.index(before: utf8.endIndex)
+            while idx < end {
+                while idx < end && (utf8[idx] == UInt8(ascii: " ") || utf8[idx] == UInt8(ascii: ",")) {
+                    idx = utf8.index(after: idx)
+                }
+                guard idx < end else { break }
+                guard utf8[idx] == UInt8(ascii: "\"") else {
+                    result.removeAll()
+                    break
+                }
+                let startQuote = utf8.index(after: idx)
+                var closeQuote = startQuote
+                while closeQuote < end && utf8[closeQuote] != UInt8(ascii: "\"") {
+                    closeQuote = utf8.index(after: closeQuote)
+                }
+                guard closeQuote < end else {
+                    result.removeAll()
+                    break
+                }
+                if let tag = String(json[startQuote..<closeQuote]) as String? {
+                    result.append(tag)
+                }
+                idx = utf8.index(after: closeQuote)
+            }
+            if !result.isEmpty {
+                return result
+            }
+        }
+        if let data = json.data(using: .utf8),
+           let decoded = try? tagsDecoder.decode([String].self, from: data) {
+            return decoded
+        }
+        return []
+    }
+
     private func columnString(_ stmt: OpaquePointer, index: Int32) -> String? {
-        guard sqlite3_column_type(stmt, index) != SQLITE_NULL,
-              let cStr = sqlite3_column_text(stmt, index) else {
+        guard let cStr = sqlite3_column_text(stmt, index) else {
             return nil
         }
-        return String(cString: cStr)
+        let byteCount = Int(sqlite3_column_bytes(stmt, index))
+        if byteCount == 0 {
+            return ""
+        }
+        return String(decoding: UnsafeBufferPointer(start: cStr, count: byteCount), as: UTF8.self)
     }
 
     private func columnBlob(_ stmt: OpaquePointer, index: Int32) -> Data? {

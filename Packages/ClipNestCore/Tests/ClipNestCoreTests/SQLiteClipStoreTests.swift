@@ -456,6 +456,61 @@ struct SQLiteClipStoreTests {
         #expect(try await coordB.recentItems().isEmpty)
     }
 
+    @Test("Warm snapshot cache detects external writes via data_version, local writes, expiry, and close/reopen")
+    func warmSnapshotInvalidationAndLazyPrune() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let dbURL = dir.appendingPathComponent("snapshot-cache.sqlite")
+
+        let storeA = SQLiteClipStore(databaseURL: dbURL, maxUnpinnedItems: 3)
+        let storeB = SQLiteClipStore(databaseURL: dbURL, maxUnpinnedItems: 3)
+
+        let base = Date()
+        let item1 = ClipItem(kind: .text, text: "alpha", originDeviceID: "a", originDeviceName: "Mac A", isPinned: true, createdAt: base)
+        let item2 = ClipItem(kind: .text, text: "beta", originDeviceID: "a", originDeviceName: "Mac A", createdAt: base.addingTimeInterval(1))
+        let expiring = ClipItem(
+            kind: .text,
+            text: "ephemeral",
+            originDeviceID: "a",
+            originDeviceName: "Mac A",
+            createdAt: base.addingTimeInterval(2),
+            expiresAt: Date().addingTimeInterval(0.35)
+        )
+        _ = try await storeA.upsertBatch([item1, item2, expiring])
+
+        // Populate warm snapshot on storeA & storeB.
+        let initialA = try await storeA.list(limit: 10)
+        #expect(initialA.map(\.id) == [item1.id, expiring.id, item2.id])
+        #expect(try await storeA.list(limit: 2).map(\.id) == [item1.id, expiring.id])
+        #expect(try await storeA.list(pinnedOnly: true).map(\.id) == [item1.id])
+        #expect(try await storeB.list(limit: 10).map(\.id) == [item1.id, expiring.id, item2.id])
+
+        // External write from storeB must invalidate storeA's warm snapshot via PRAGMA data_version.
+        let item3 = ClipItem(kind: .text, text: "gamma", originDeviceID: "b", originDeviceName: "Mac B", createdAt: base.addingTimeInterval(3))
+        _ = try await storeB.upsert(item3)
+        let afterExternal = try await storeA.list(limit: 10)
+        #expect(afterExternal.map(\.id) == [item1.id, item3.id, expiring.id, item2.id])
+
+        // Waiting past expiring.expiresAt must invalidate warm snapshot without any DB write.
+        try await Task.sleep(nanoseconds: 450_000_000)
+        let afterExpiry = try await storeA.list(limit: 10)
+        #expect(!afterExpiry.contains(where: { $0.id == expiring.id }))
+
+        // Lazy prune must still enforce maxUnpinnedItems (3) once unpinned count exceeds 3.
+        let item4 = ClipItem(kind: .text, text: "delta", originDeviceID: "a", originDeviceName: "Mac A", createdAt: base.addingTimeInterval(4))
+        let item5 = ClipItem(kind: .text, text: "epsilon", originDeviceID: "a", originDeviceName: "Mac A", createdAt: base.addingTimeInterval(5))
+        _ = try await storeA.upsert(item4)
+        _ = try await storeA.upsert(item5)
+        let afterPrune = try await storeA.list(limit: 10)
+        // Pinned item1 + newest 3 unpinned items (item5, item4, item3); oldest unpinned item2 pruned.
+        #expect(afterPrune.map(\.id) == [item1.id, item5.id, item4.id, item3.id])
+
+        // Explicit close() finalizes statements cleanly and subsequent call reopens seamlessly.
+        await storeA.close()
+        let reopened = try await storeA.list(limit: 10)
+        #expect(reopened.map(\.id) == [item1.id, item5.id, item4.id, item3.id])
+    }
+
     private func makeTempDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("clipnest-sqlite-test-\(UUID().uuidString)", isDirectory: true)
