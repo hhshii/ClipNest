@@ -322,6 +322,21 @@ pub unsafe extern "C" fn cn_classify_text(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn cn_classify_fast(text: *const u8, text_len: usize) -> u32 {
+    if text_len == 0 {
+        return 0;
+    }
+    if text.is_null() {
+        return 0;
+    }
+    let bytes = std::slice::from_raw_parts(text, text_len);
+    let Ok(s) = std::str::from_utf8(bytes) else {
+        return 0;
+    };
+    classifier::classify_text_bitmask(s)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn cn_is_excluded_secret(text: *const u8, text_len: usize) -> i32 {
     catch_unwind(|| {
         if text.is_null() || text_len == 0 {

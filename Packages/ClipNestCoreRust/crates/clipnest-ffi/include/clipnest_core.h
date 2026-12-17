@@ -78,6 +78,11 @@ int32_t cn_classify_text(
     CnByteBuf *out_json
 );
 
+uint32_t cn_classify_fast(
+    const uint8_t *text,
+    size_t text_len
+);
+
 int32_t cn_is_excluded_secret(
     const uint8_t *text,
     size_t text_len

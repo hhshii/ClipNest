@@ -14,8 +14,13 @@ let package = Package(
         ),
     ],
     targets: [
+        .binaryTarget(
+            name: "ClipNestCoreFFI",
+            path: "Binaries/ClipNestCoreFFI.xcframework"
+        ),
         .target(
             name: "ClipNestCore",
+            dependencies: ["ClipNestCoreFFI"],
             path: "Sources/ClipNestCore"
         ),
         .testTarget(

@@ -229,6 +229,10 @@ public struct E2EECrypto: Sendable {
         guard !normalized.isEmpty else {
             throw E2EEError.invalidMasterKey
         }
+        if iterations == passphrasePBKDF2Iterations,
+           let rustDerived = RustCoreBridge.pbkdf2V1(passphrase: normalized) {
+            return rustDerived
+        }
         let passwordData = Data(normalized.utf8)
         let saltData = Data("clipnest.passphrase.pbkdf2.salt.v2".utf8)
         let derivedCount = 32
@@ -497,15 +501,31 @@ public struct E2EECrypto: Sendable {
         return (bundle.roomID, bundle.roomAuthToken, lan)
     }
 
-    public func seal(item: ClipItem, senderDeviceID: String) throws -> SyncEnvelope {
-        let bundle = try derivedBundle()
+    private static func makeISOEncoder() -> JSONEncoder {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
-        let plaintext = try encoder.encode(item)
+        return encoder
+    }
 
-        let sealedBox = try AES.GCM.seal(plaintext, using: bundle.encKey)
-        guard let combined = sealedBox.combined else {
-            throw E2EEError.encryptionFailed
+    private static func makeISODecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }
+
+    public func seal(item: ClipItem, senderDeviceID: String) throws -> SyncEnvelope {
+        let bundle = try derivedBundle()
+        let plaintext = try Self.makeISOEncoder().encode(item)
+
+        let combined: Data
+        if let rustSealed = RustCoreBridge.aesGCMSeal(key: bundle.encKey, plaintext: plaintext) {
+            combined = rustSealed
+        } else {
+            let sealedBox = try AES.GCM.seal(plaintext, using: bundle.encKey)
+            guard let swiftCombined = sealedBox.combined else {
+                throw E2EEError.encryptionFailed
+            }
+            combined = swiftCombined
         }
 
         return SyncEnvelope(
@@ -522,11 +542,14 @@ public struct E2EECrypto: Sendable {
         }
         let bundle = try derivedBundle()
         do {
-            let sealedBox = try AES.GCM.SealedBox(combined: envelope.ciphertext)
-            let plaintext = try AES.GCM.open(sealedBox, using: bundle.encKey)
-            let decoder = JSONDecoder()
-            decoder.dateDecodingStrategy = .iso8601
-            return try decoder.decode(ClipItem.self, from: plaintext)
+            let plaintext: Data
+            if let rustOpened = RustCoreBridge.aesGCMOpen(key: bundle.encKey, combined: envelope.ciphertext) {
+                plaintext = rustOpened
+            } else {
+                let sealedBox = try AES.GCM.SealedBox(combined: envelope.ciphertext)
+                plaintext = try AES.GCM.open(sealedBox, using: bundle.encKey)
+            }
+            return try Self.makeISODecoder().decode(ClipItem.self, from: plaintext)
         } catch {
             throw E2EEError.decryptionFailed
         }
@@ -536,6 +559,9 @@ public struct E2EECrypto: Sendable {
     /// and optional AAD context (e.g., `roomID:blobID`) to prevent blob substitution attacks.
     public func sealBlob(_ data: Data, authenticating aad: Data? = nil) throws -> Data {
         let bundle = try derivedBundle()
+        if let rustSealed = RustCoreBridge.aesGCMSeal(key: bundle.blobKey, plaintext: data, aad: aad) {
+            return rustSealed
+        }
         let sealedBox: AES.GCM.SealedBox
         if let aad, !aad.isEmpty {
             sealedBox = try AES.GCM.seal(data, using: bundle.blobKey, authenticating: aad)
@@ -551,6 +577,9 @@ public struct E2EECrypto: Sendable {
     /// Decrypts a domain-separated AES-256-GCM media binary downloaded from Relay blob storage.
     public func openBlob(_ ciphertext: Data, authenticating aad: Data? = nil) throws -> Data {
         let bundle = try derivedBundle()
+        if let rustOpened = RustCoreBridge.aesGCMOpen(key: bundle.blobKey, combined: ciphertext, aad: aad) {
+            return rustOpened
+        }
         do {
             let sealedBox = try AES.GCM.SealedBox(combined: ciphertext)
             if let aad, !aad.isEmpty {

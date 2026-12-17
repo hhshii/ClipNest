@@ -16,6 +16,9 @@ public enum ContentClassifier {
     private nonisolated(unsafe) static let emailRegex = try! Regex(#"[A-Za-z0-9._%+-]@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"#)
 
     public static func classify(text: String) -> ClassificationResult {
+        if text.utf8.allSatisfy({ $0 < 0x80 }), let fast = RustCoreBridge.classifyFast(text) {
+            return fast
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         var tags: [String] = []
         var kind: ClipContentKind = .text

@@ -86,6 +86,9 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     public static func isExcludedSecretText(_ text: String) -> Bool {
+        if let rustResult = RustCoreBridge.isExcludedSecret(text) {
+            return rustResult
+        }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         let prefixes = [syncKeyPrefix, pairingURIPrefix, kdf2SaltPrefix]
         return prefixes.contains { prefix in
@@ -107,6 +110,9 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     public static func computeHash(kind: ClipContentKind, text: String?, payloadData: Data?) -> String {
+        if let rustHash = RustCoreBridge.computeContentHash(kind: kind.rawValue, text: text, payloadData: payloadData) {
+            return rustHash
+        }
         var hasher = SHA256()
         hasher.update(data: Data(kind.rawValue.utf8))
         if let text {

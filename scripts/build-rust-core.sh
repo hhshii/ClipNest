@@ -14,26 +14,38 @@ TARGETS=(
     "aarch64-apple-darwin"
     "aarch64-apple-ios"
     "aarch64-apple-ios-sim"
+    "x86_64-apple-ios"
 )
 
 echo "==> Rust toolchain: $(rustc --version)"
 
 pushd "$RUST_DIR" >/dev/null
 
-# Enable ARMv8 hardware crypto extensions (AES, PMULL/NEON, SHA2) baseline on all Apple Silicon / iOS arm64 devices.
-export RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+aes,+sha2"
+export MACOSX_DEPLOYMENT_TARGET=15.0
+export IPHONEOS_DEPLOYMENT_TARGET=18.0
 
 for target in "${TARGETS[@]}"; do
     echo "==> Building clipnest-ffi (--release) for $target..."
-    cargo build --release -p clipnest-ffi --target "$target"
+    if [[ "$target" == aarch64-* ]]; then
+        RUSTFLAGS="${RUSTFLAGS:-} -C target-feature=+aes,+sha2" \
+            cargo build --release -p clipnest-ffi --target "$target"
+    else
+        cargo build --release -p clipnest-ffi --target "$target"
+    fi
 done
 
 popd >/dev/null
 
 STAGING_HEADERS="$(mktemp -d)"
-trap 'rm -rf "$STAGING_HEADERS"' EXIT
+SIM_FAT_DIR="$(mktemp -d)"
+trap 'rm -rf "$STAGING_HEADERS" "$SIM_FAT_DIR"' EXIT
 cp "$HEADERS_DIR/clipnest_core.h" "$STAGING_HEADERS/"
 cp "$HEADERS_DIR/module.modulemap" "$STAGING_HEADERS/"
+
+lipo -create \
+    "$RUST_DIR/target/aarch64-apple-ios-sim/release/libclipnest_ffi.a" \
+    "$RUST_DIR/target/x86_64-apple-ios/release/libclipnest_ffi.a" \
+    -output "$SIM_FAT_DIR/libclipnest_ffi.a"
 
 mkdir -p "$OUT_DIR"
 rm -rf "$XCFRAMEWORK"
@@ -44,7 +56,7 @@ xcodebuild -create-xcframework \
     -headers "$STAGING_HEADERS" \
     -library "$RUST_DIR/target/aarch64-apple-ios/release/libclipnest_ffi.a" \
     -headers "$STAGING_HEADERS" \
-    -library "$RUST_DIR/target/aarch64-apple-ios-sim/release/libclipnest_ffi.a" \
+    -library "$SIM_FAT_DIR/libclipnest_ffi.a" \
     -headers "$STAGING_HEADERS" \
     -output "$XCFRAMEWORK"
 

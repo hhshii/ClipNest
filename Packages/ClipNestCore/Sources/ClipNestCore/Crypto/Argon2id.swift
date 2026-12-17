@@ -39,6 +39,19 @@ public enum Argon2id {
             throw Argon2Error.invalidParameters("salt must be at least 8 bytes")
         }
 
+        if keyLength == 32,
+           secret.isEmpty,
+           associatedData.isEmpty,
+           let rustDerived = RustCoreBridge.argon2idV2(
+               password: password,
+               salt: salt,
+               memoryKiB: memoryKiB,
+               iterations: iterations,
+               parallelism: parallelism
+           ) {
+            return rustDerived
+        }
+
         let lanes = Int(parallelism)
         let memoryBlocks = Int(4 * parallelism * (memoryKiB / (4 * parallelism)))
         let laneLength = memoryBlocks / lanes

@@ -1,14 +1,12 @@
-use aes_gcm::{
-    aead::{Aead, KeyInit, Payload},
-    Aes256Gcm, Nonce,
-};
 use argon2::{Algorithm, Argon2, AssociatedData, Params, ParamsBuilder, Version};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use hkdf::Hkdf;
-use hmac::Hmac;
-use pbkdf2::pbkdf2;
+use ring::aead::{Aad, LessSafeKey, Nonce as RingNonce, UnboundKey, AES_256_GCM};
+use ring::digest as ring_digest;
+use ring::pbkdf2 as ring_pbkdf2;
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::num::NonZeroU32;
 use zeroize::Zeroize;
 
 pub const MINIMUM_PASSPHRASE_LENGTH: usize = 8;
@@ -156,14 +154,22 @@ fn hex_nibble(b: u8) -> Option<u8> {
     }
 }
 
-/// PBKDF2-HMAC-SHA256 v1 directly on raw password bytes (used by FFI and high-level wrapper).
+/// PBKDF2-HMAC-SHA256 v1 directly on raw password bytes (hardware-accelerated via BoringSSL/`ring`).
 pub fn pbkdf2_v1_bytes(password: &[u8], iterations: u32) -> Result<[u8; 32], CryptoError> {
-    if password.is_empty() || iterations == 0 {
+    let Some(iters) = NonZeroU32::new(iterations) else {
+        return Err(CryptoError::InvalidParameters);
+    };
+    if password.is_empty() {
         return Err(CryptoError::InvalidParameters);
     }
     let mut out = [0u8; 32];
-    pbkdf2::<Hmac<Sha256>>(password, PBKDF2_V1_SALT, iterations, &mut out)
-        .map_err(|_| CryptoError::EncryptionFailed)?;
+    ring_pbkdf2::derive(
+        ring_pbkdf2::PBKDF2_HMAC_SHA256,
+        iters,
+        PBKDF2_V1_SALT,
+        password,
+        &mut out,
+    );
     Ok(out)
 }
 
@@ -358,6 +364,7 @@ pub fn derive_subkeys(master_key: &[u8; 32]) -> DerivedSubkeys {
 }
 
 /// Encrypts `plaintext` with AES-256-GCM in combined format: `12B nonce || ciphertext || 16B tag`.
+/// Uses BoringSSL/`ring` ARMv8 AES-CE + PMULL hardware acceleration with single-allocation in-place seal.
 pub fn aes_gcm_seal(
     key: &[u8; 32],
     nonce: Option<&[u8; 12]>,
@@ -372,24 +379,26 @@ pub fn aes_gcm_seal(
         }
     }
 
-    let cipher = Aes256Gcm::new(key.into());
-    let ct_and_tag = cipher
-        .encrypt(
-            Nonce::from_slice(&nonce_bytes),
-            Payload {
-                msg: plaintext,
-                aad,
-            },
+    let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| CryptoError::EncryptionFailed)?;
+    let less_safe = LessSafeKey::new(unbound);
+
+    let mut combined = Vec::with_capacity(12 + plaintext.len() + 16);
+    combined.extend_from_slice(&nonce_bytes);
+    combined.extend_from_slice(plaintext);
+
+    let tag = less_safe
+        .seal_in_place_separate_tag(
+            RingNonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(aad),
+            &mut combined[12..],
         )
         .map_err(|_| CryptoError::EncryptionFailed)?;
-
-    let mut combined = Vec::with_capacity(12 + ct_and_tag.len());
-    combined.extend_from_slice(&nonce_bytes);
-    combined.extend_from_slice(&ct_and_tag);
+    combined.extend_from_slice(tag.as_ref());
     Ok(combined)
 }
 
 /// Decrypts AES-256-GCM combined format (`12B nonce || ciphertext || 16B tag`).
+/// Uses BoringSSL/`ring` ARMv8 AES-CE + PMULL hardware acceleration.
 pub fn aes_gcm_open(
     key: &[u8; 32],
     combined: &[u8],
@@ -398,17 +407,22 @@ pub fn aes_gcm_open(
     if combined.len() < 28 {
         return Err(CryptoError::DecryptionFailed);
     }
-    let (nonce_bytes, ct_and_tag) = combined.split_at(12);
-    let cipher = Aes256Gcm::new(key.into());
-    cipher
-        .decrypt(
-            Nonce::from_slice(nonce_bytes),
-            Payload {
-                msg: ct_and_tag,
-                aad,
-            },
+    let mut nonce_bytes = [0u8; 12];
+    nonce_bytes.copy_from_slice(&combined[..12]);
+    let unbound = UnboundKey::new(&AES_256_GCM, key).map_err(|_| CryptoError::DecryptionFailed)?;
+    let less_safe = LessSafeKey::new(unbound);
+
+    let mut buf = combined[12..].to_vec();
+    let pt_len = less_safe
+        .open_in_place(
+            RingNonce::assume_unique_for_key(nonce_bytes),
+            Aad::from(aad),
+            &mut buf,
         )
-        .map_err(|_| CryptoError::DecryptionFailed)
+        .map_err(|_| CryptoError::DecryptionFailed)?
+        .len();
+    buf.truncate(pt_len);
+    Ok(buf)
 }
 
 pub fn blob_aad(room_id: &str, blob_id: &str) -> Vec<u8> {
@@ -421,22 +435,23 @@ pub fn blob_aad(room_id: &str, blob_id: &str) -> Vec<u8> {
 }
 
 /// Computes `SHA256(kind || text? || payload?)` into a 64-byte lowercase hex ASCII buffer.
+/// Uses BoringSSL/`ring` ARMv8 SHA2-CE hardware acceleration.
 pub fn compute_content_hash_raw(
     kind: &[u8],
     text: Option<&[u8]>,
     payload: Option<&[u8]>,
 ) -> [u8; 64] {
-    let mut hasher = Sha256::new();
-    hasher.update(kind);
+    let mut ctx = ring_digest::Context::new(&ring_digest::SHA256);
+    ctx.update(kind);
     if let Some(t) = text {
-        hasher.update(t);
+        ctx.update(t);
     }
     if let Some(p) = payload {
-        hasher.update(p);
+        ctx.update(p);
     }
-    let digest = hasher.finalize();
+    let digest = ctx.finish();
     let mut out = [0u8; 64];
-    hex_encode_lower_into(&digest, &mut out);
+    hex_encode_lower_into(digest.as_ref(), &mut out);
     out
 }
 

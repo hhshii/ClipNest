@@ -37,6 +37,37 @@ const TRACKING_PARAM_EXACT: [&[u8]; 10] = [
     b"xsec_source",
 ];
 
+/// Zero-allocation fast classification bitmask:
+/// - bits 0..1: kind (`0 = text`, `1 = url`, `2 = color`)
+/// - bit 2 (`0x04`): tag `"url"`
+/// - bit 3 (`0x08`): tag `"color"`
+/// - bit 4 (`0x10`): tag `"code"`
+/// - bit 5 (`0x20`): tag `"email"`
+#[inline]
+pub fn classify_text_bitmask(text: &str) -> u32 {
+    let trimmed = text.trim();
+    let bytes = trimmed.as_bytes();
+    let mut mask: u32 = 0;
+    let is_url = is_standalone_url(trimmed);
+    if is_url {
+        mask |= 1 | 0x04;
+    } else if is_hex_color(bytes) {
+        mask |= 2 | 0x08;
+    }
+    if is_verification_code(bytes) {
+        mask |= 0x10;
+    }
+    let need_url_scan = !is_url;
+    let (has_email, has_http_url) = scan_email_and_url(bytes, need_url_scan);
+    if has_email {
+        mask |= 0x20;
+    }
+    if need_url_scan && has_http_url {
+        mask |= 0x04;
+    }
+    mask
+}
+
 /// Ultra-fast zero-regex content classifier matching `ContentClassifier.swift`.
 pub fn classify_text(text: &str) -> ClassificationResult {
     let trimmed = text.trim();
