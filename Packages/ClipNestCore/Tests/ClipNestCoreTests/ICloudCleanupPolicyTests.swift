@@ -50,49 +50,21 @@ struct ICloudCleanupPolicyTests {
         #expect(toDelete == Set(["one-second-older", "month-old"]))
     }
 
-    @Test("KVS pruning honors both Apple hard limits and user cleanup policy")
-    func kvsPruningCombinesHardBudgetAndPolicy() {
-        let now = Date(timeIntervalSince1970: 1_750_000_000)
+    @Test("KVS is reserved for lightweight settings and never stores clipboard envelopes")
+    func kvsReservedForSettingsOnly() async throws {
+        let suiteName = "com.clipnest.tests.icloud.kvs.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
 
-        // 1. By-count policy smaller than hard KVS cap (14)
-        let sixEntries = (0..<6).map { idx in
-            (key: "k-\(idx)", sentAt: now.addingTimeInterval(-Double(idx) * 60), size: 1024)
-        }
-        let countPruned = Set(
-            CloudKitTransport.keysToPruneFromKVS(
-                entries: sixEntries,
-                policy: ICloudCleanupPolicy(mode: .byCount, maxCount: 3),
-                now: now
-            )
+        let transport = CloudKitTransport(
+            containerIdentifier: "iCloud.app.fawen.clipnest.test",
+            cleanupPolicy: .disabled,
+            changeTokenDefaults: defaults
         )
-        #expect(countPruned == Set(["k-3", "k-4", "k-5"]))
-
-        // 2. By-count policy larger than hard KVS cap (14) still respects KVS 14-item ceiling
-        let twentyEntries = (0..<20).map { idx in
-            (key: "k-\(idx)", sentAt: now.addingTimeInterval(-Double(idx) * 60), size: 1024)
-        }
-        let hardCapped = CloudKitTransport.keysToPruneFromKVS(
-            entries: twentyEntries,
-            policy: ICloudCleanupPolicy(mode: .byCount, maxCount: 100),
-            now: now
-        )
-        #expect(hardCapped.count == 6)
-        #expect(Set(hardCapped) == Set((14..<20).map { "k-\($0)" }))
-
-        // 3. By-days policy removes expired KVS entries even when below 14 items
-        let mixedAgeEntries: [(key: String, sentAt: Date, size: Int)] = [
-            (key: "today", sentAt: now.addingTimeInterval(-3600), size: 1024),
-            (key: "two-days", sentAt: now.addingTimeInterval(-2 * 86_400), size: 1024),
-            (key: "ten-days", sentAt: now.addingTimeInterval(-10 * 86_400), size: 1024),
-        ]
-        let daysPruned = Set(
-            CloudKitTransport.keysToPruneFromKVS(
-                entries: mixedAgeEntries,
-                policy: ICloudCleanupPolicy(mode: .byDays, maxDays: 3),
-                now: now
-            )
-        )
-        #expect(daysPruned == Set(["ten-days"]))
+        let diag = await transport.diagnostics()
+        #expect(diag.kvsKeyCount == 0)
+        #expect(diag.cloudKitAvailable == false)
+        #expect(await transport.isAvailable() == false)
     }
 
     @Test("Clamps invalid values and round-trips through UserDefaults with fallback")
