@@ -1,0 +1,6 @@
+{
+  "name": "libclipnest_ffi.so",
+  "types": "./index.d.ts",
+  "version": "1.0.0",
+  "description": "ClipNest Rust shared core Node-API bindings for HarmonyOS NEXT"
+}
