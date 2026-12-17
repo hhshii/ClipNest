@@ -30,7 +30,7 @@ final class KeyboardSessionModel {
     var needsInputModeSwitchKey = true
     var banner: BannerState?
 
-    @ObservationIgnored private let store = FileClipStore()
+    @ObservationIgnored private let store = SQLiteClipStore()
     @ObservationIgnored private let mediaStore = MediaFileStore()
     @ObservationIgnored private var bannerDismissTask: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?

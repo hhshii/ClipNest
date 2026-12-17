@@ -11,6 +11,7 @@
 		A10000040000000000000002 /* ClipNestCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000030000000000000003 /* ClipNestCore */; };
 		A10000040000000000000004 /* ClipNestCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000030000000000000005 /* ClipNestCore */; };
 		A10000040000000000000005 /* ClipNestCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000030000000000000006 /* ClipNestCore */; };
+		A10000040000000000000006 /* ClipNestCore in Frameworks */ = {isa = PBXBuildFile; productRef = A10000030000000000000007 /* ClipNestCore */; };
 		A10000060000000000000001 /* ClipNestMacApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000001 /* ClipNestMacApp.swift */; };
 		A10000060000000000000002 /* MacClipboardMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000002 /* MacClipboardMonitor.swift */; };
 		A10000060000000000000003 /* ClipNestIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000004 /* ClipNestIOSApp.swift */; };
@@ -32,8 +33,12 @@
 		A10000060000000000000014 /* IPadSidebarView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001E /* IPadSidebarView.swift */; };
 		A10000060000000000000015 /* ClipDetailPane.swift in Sources */ = {isa = PBXBuildFile; fileRef = A1000005000000000000001F /* ClipDetailPane.swift */; };
 		A10000060000000000000016 /* TextBigBangSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000022 /* TextBigBangSheet.swift */; };
+		A10000060000000000000017 /* QRPairingSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000023 /* QRPairingSheet.swift */; };
+		A10000060000000000000018 /* KeyboardViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000024 /* KeyboardViewController.swift */; };
+		A10000060000000000000019 /* KeyboardClipListView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000025 /* KeyboardClipListView.swift */; };
 		A100000C0000000000000002 /* ClipNestShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000004 /* ClipNestShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A100000C0000000000000003 /* ClipNestWidgets.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000005 /* ClipNestWidgets.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		A100000C0000000000000004 /* ClipNestKeyboard.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A10000070000000000000006 /* ClipNestKeyboard.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		A100000F0000000000000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000010 /* Assets.xcassets */; };
 		A100000F0000000000000002 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000050000000000000010 /* Assets.xcassets */; };
 /* End PBXBuildFile section */
@@ -53,6 +58,13 @@
 			remoteGlobalIDString = A10000080000000000000005;
 			remoteInfo = ClipNestWidgets;
 		};
+		A100000D0000000000000004 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = A10000010000000000000001 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = A10000080000000000000006;
+			remoteInfo = ClipNestKeyboard;
+		};
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
@@ -64,6 +76,7 @@
 			files = (
 				A100000C0000000000000002 /* ClipNestShare.appex in Embed Foundation Extensions */,
 				A100000C0000000000000003 /* ClipNestWidgets.appex in Embed Foundation Extensions */,
+				A100000C0000000000000004 /* ClipNestKeyboard.appex in Embed Foundation Extensions */,
 			);
 			name = "Embed Foundation Extensions";
 			runOnlyForDeploymentPostprocessing = 0;
@@ -102,10 +115,16 @@
 		A10000050000000000000020 /* Debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Debug.xcconfig; sourceTree = "<group>"; };
 		A10000050000000000000021 /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Release.xcconfig; sourceTree = "<group>"; };
 		A10000050000000000000022 /* TextBigBangSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TextBigBangSheet.swift; sourceTree = "<group>"; };
+		A10000050000000000000023 /* QRPairingSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRPairingSheet.swift; sourceTree = "<group>"; };
+		A10000050000000000000024 /* KeyboardViewController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardViewController.swift; sourceTree = "<group>"; };
+		A10000050000000000000025 /* KeyboardClipListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KeyboardClipListView.swift; sourceTree = "<group>"; };
+		A10000050000000000000026 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		A10000050000000000000027 /* ClipNestKeyboard.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = ClipNestKeyboard.entitlements; sourceTree = "<group>"; };
 		A10000070000000000000001 /* ClipNestMac.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestMac.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000002 /* ClipNestIOS.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ClipNestIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000004 /* ClipNestShare.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ClipNestShare.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000070000000000000005 /* ClipNestWidgets.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ClipNestWidgets.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		A10000070000000000000006 /* ClipNestKeyboard.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = ClipNestKeyboard.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -141,6 +160,14 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000090000000000000012 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000040000000000000006 /* ClipNestCore in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -169,6 +196,7 @@
 				A10000070000000000000002 /* ClipNestIOS.app */,
 				A10000070000000000000004 /* ClipNestShare.appex */,
 				A10000070000000000000005 /* ClipNestWidgets.appex */,
+				A10000070000000000000006 /* ClipNestKeyboard.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -247,6 +275,7 @@
 				A10000050000000000000019 /* LiquidGlassDock.swift */,
 				A1000005000000000000001A /* MediaPreviewSheet.swift */,
 				A10000050000000000000022 /* TextBigBangSheet.swift */,
+				A10000050000000000000023 /* QRPairingSheet.swift */,
 				A1000005000000000000001B /* IOSSyncSettingsSheet.swift */,
 			);
 			path = Views;
@@ -257,6 +286,7 @@
 			children = (
 				A10000020000000000000008 /* ShareExtension */,
 				A1000002000000000000000A /* WidgetsExtension */,
+				A1000002000000000000000F /* KeyboardExtension */,
 			);
 			path = Extensions;
 			sourceTree = "<group>";
@@ -279,6 +309,17 @@
 				A10000050000000000000014 /* ClipNestWidgets.entitlements */,
 			);
 			path = WidgetsExtension;
+			sourceTree = "<group>";
+		};
+		A1000002000000000000000F /* KeyboardExtension */ = {
+			isa = PBXGroup;
+			children = (
+				A10000050000000000000024 /* KeyboardViewController.swift */,
+				A10000050000000000000025 /* KeyboardClipListView.swift */,
+				A10000050000000000000026 /* Info.plist */,
+				A10000050000000000000027 /* ClipNestKeyboard.entitlements */,
+			);
+			path = KeyboardExtension;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -318,6 +359,7 @@
 			dependencies = (
 				A100000E0000000000000002 /* PBXTargetDependency */,
 				A100000E0000000000000003 /* PBXTargetDependency */,
+				A100000E0000000000000004 /* PBXTargetDependency */,
 			);
 			name = ClipNestIOS;
 			packageProductDependencies = (
@@ -367,6 +409,26 @@
 			productReference = A10000070000000000000005 /* ClipNestWidgets.appex */;
 			productType = "com.apple.product-type.app-extension";
 		};
+		A10000080000000000000006 /* ClipNestKeyboard */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = A100000A0000000000000007 /* Build configuration list for PBXNativeTarget "ClipNestKeyboard" */;
+			buildPhases = (
+				A10000090000000000000011 /* Sources */,
+				A10000090000000000000012 /* Frameworks */,
+				A10000090000000000000013 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = ClipNestKeyboard;
+			packageProductDependencies = (
+				A10000030000000000000007 /* ClipNestCore */,
+			);
+			productName = ClipNestKeyboard;
+			productReference = A10000070000000000000006 /* ClipNestKeyboard.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 /* End PBXNativeTarget section */
 
 /* Begin PBXProject section */
@@ -398,6 +460,7 @@
 				A10000080000000000000002 /* ClipNestIOS */,
 				A10000080000000000000004 /* ClipNestShare */,
 				A10000080000000000000005 /* ClipNestWidgets */,
+				A10000080000000000000006 /* ClipNestKeyboard */,
 			);
 		};
 /* End PBXProject section */
@@ -427,6 +490,13 @@
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 		A10000090000000000000010 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		A10000090000000000000013 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
@@ -465,6 +535,7 @@
 				A10000060000000000000014 /* IPadSidebarView.swift in Sources */,
 				A10000060000000000000015 /* ClipDetailPane.swift in Sources */,
 				A10000060000000000000016 /* TextBigBangSheet.swift in Sources */,
+				A10000060000000000000017 /* QRPairingSheet.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -485,6 +556,15 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		A10000090000000000000011 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				A10000060000000000000018 /* KeyboardViewController.swift in Sources */,
+				A10000060000000000000019 /* KeyboardClipListView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
 
 /* Begin PBXTargetDependency section */
@@ -497,6 +577,11 @@
 			isa = PBXTargetDependency;
 			target = A10000080000000000000005 /* ClipNestWidgets */;
 			targetProxy = A100000D0000000000000003 /* PBXContainerItemProxy */;
+		};
+		A100000E0000000000000004 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = A10000080000000000000006 /* ClipNestKeyboard */;
+			targetProxy = A100000D0000000000000004 /* PBXContainerItemProxy */;
 		};
 /* End PBXTargetDependency section */
 
@@ -542,7 +627,7 @@
 				CODE_SIGN_ENTITLEMENTS = Apps/ClipNestMac/ClipNestMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEVELOPMENT_TEAM = ZT785TJU38;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/ClipNestMac/Info.plist;
@@ -563,7 +648,7 @@
 				CODE_SIGN_ENTITLEMENTS = Apps/ClipNestMac/ClipNestMac.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEVELOPMENT_TEAM = ZT785TJU38;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/ClipNestMac/Info.plist;
@@ -583,7 +668,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/ClipNestIOS/ClipNestIOS.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEVELOPMENT_TEAM = ZT785TJU38;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/ClipNestIOS/Info.plist;
@@ -605,7 +690,7 @@
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_ENTITLEMENTS = Apps/ClipNestIOS/ClipNestIOS.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEVELOPMENT_TEAM = ZT785TJU38;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/ClipNestIOS/Info.plist;
@@ -627,7 +712,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Apps/Extensions/ShareExtension/ClipNestShare.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEVELOPMENT_TEAM = ZT785TJU38;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/Extensions/ShareExtension/Info.plist;
@@ -650,7 +735,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Apps/Extensions/ShareExtension/ClipNestShare.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEVELOPMENT_TEAM = ZT785TJU38;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/Extensions/ShareExtension/Info.plist;
@@ -673,7 +758,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Apps/Extensions/WidgetsExtension/ClipNestWidgets.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEVELOPMENT_TEAM = ZT785TJU38;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/Extensions/WidgetsExtension/Info.plist;
@@ -696,7 +781,7 @@
 				APPLICATION_EXTENSION_API_ONLY = YES;
 				CODE_SIGN_ENTITLEMENTS = Apps/Extensions/WidgetsExtension/ClipNestWidgets.entitlements;
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 11;
+				CURRENT_PROJECT_VERSION = 12;
 				DEVELOPMENT_TEAM = ZT785TJU38;
 				GENERATE_INFOPLIST_FILE = NO;
 				INFOPLIST_FILE = Apps/Extensions/WidgetsExtension/Info.plist;
@@ -704,6 +789,52 @@
 				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
 				MARKETING_VERSION = 0.1.0;
 				PRODUCT_BUNDLE_IDENTIFIER = app.fawen.clipnest.widgets;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		A100000B000000000000000D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Apps/Extensions/KeyboardExtension/ClipNestKeyboard.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 12;
+				DEVELOPMENT_TEAM = ZT785TJU38;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Apps/Extensions/KeyboardExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.fawen.clipnest.keyboard;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SKIP_INSTALL = YES;
+				SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		A100000B000000000000000E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = Apps/Extensions/KeyboardExtension/ClipNestKeyboard.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 12;
+				DEVELOPMENT_TEAM = ZT785TJU38;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = Apps/Extensions/KeyboardExtension/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = "$(inherited) @executable_path/Frameworks @executable_path/../../Frameworks";
+				MARKETING_VERSION = 0.1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = app.fawen.clipnest.keyboard;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = iphoneos;
 				SKIP_INSTALL = YES;
@@ -761,6 +892,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		A100000A0000000000000007 /* Build configuration list for PBXNativeTarget "ClipNestKeyboard" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A100000B000000000000000D /* Debug */,
+				A100000B000000000000000E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -787,6 +927,11 @@
 			productName = ClipNestCore;
 		};
 		A10000030000000000000006 /* ClipNestCore */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10000030000000000000001 /* XCLocalSwiftPackageReference "Packages/ClipNestCore" */;
+			productName = ClipNestCore;
+		};
+		A10000030000000000000007 /* ClipNestCore */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = A10000030000000000000001 /* XCLocalSwiftPackageReference "Packages/ClipNestCore" */;
 			productName = ClipNestCore;

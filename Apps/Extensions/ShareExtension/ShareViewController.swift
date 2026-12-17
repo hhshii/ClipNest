@@ -13,7 +13,7 @@ final class ShareViewController: UIViewController {
     private static let maxRelayImageBytes = 10 * 1024 * 1024
     private static let maxICloudImageBytes = 260 * 1024
 
-    private let store = FileClipStore()
+    private let store = SQLiteClipStore()
     private let mediaStore = MediaFileStore()
     private let crypto = E2EECrypto(keyProvider: KeychainKeyProvider(synchronizable: true))
     private var hasHandledShare = false

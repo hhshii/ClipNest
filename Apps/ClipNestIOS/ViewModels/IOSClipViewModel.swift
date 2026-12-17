@@ -69,7 +69,7 @@ final class IOSClipViewModel {
 
     @ObservationIgnored private let deviceID: String
     @ObservationIgnored private let deviceName: String
-    @ObservationIgnored private let store = FileClipStore()
+    @ObservationIgnored private let store = SQLiteClipStore()
     @ObservationIgnored private let mediaStore = MediaFileStore()
     @ObservationIgnored private let crypto: E2EECrypto
     @ObservationIgnored private let imageCache: NSCache<NSString, UIImage> = {
@@ -1054,6 +1054,55 @@ final class IOSClipViewModel {
         }
     }
 
+    func makePairingURI() -> String {
+        guard let b64 = try? crypto.exportMasterKeyBase64(),
+              let keyData = Data(base64Encoded: b64) else {
+            return ""
+        }
+        let relayURL = syncPreferences.normalizedRelayURL?.absoluteString
+        let payload = QRPairingPayload(
+            masterKey: keyData,
+            relayURL: relayURL,
+            deviceName: deviceName
+        )
+        return (try? QRPairingCodec.encode(payload)) ?? ""
+    }
+
+    func importPairingURI(_ rawURI: String) {
+        let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        if trimmed.lowercased().hasPrefix("clipnest-key:") {
+            importSyncKey(from: trimmed)
+            return
+        }
+        do {
+            let payload = try QRPairingCodec.decode(trimmed)
+            try crypto.importMasterKeyBase64(payload.masterKey.base64EncodedString())
+            CloudKitTransport.clearStoredChangeToken()
+            roomFingerprint = crypto.roomFingerprint()
+            setKeyMismatchWarning(false)
+
+            var updatedPreferences = syncPreferences
+            if let relayURL = payload.relayURL, !relayURL.isEmpty {
+                updatedPreferences.relayURL = relayURL
+                updatedPreferences.relayEnabled = true
+                updatedPreferences.save()
+                syncPreferences = updatedPreferences
+            }
+
+            successFeedbackCount += 1
+            restartCoordinator(
+                with: updatedPreferences,
+                toast: "扫码配对成功 · 房间 \(roomFingerprint)",
+                systemImage: "qrcode",
+                tone: .success
+            )
+        } catch {
+            warningFeedbackCount += 1
+            showToast("配对二维码无效", systemImage: "exclamationmark.triangle", tone: .warning)
+        }
+    }
+
     func applyPassphrase(_ passphrase: String) {
         let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
@@ -1565,7 +1614,7 @@ final class IOSClipViewModel {
             if let localName = item.localMediaFileName {
                 mediaStore.delete(fileName: localName)
             }
-            try? await store.delete(id: item.id)
+            try? await coordinator.deleteAndSync(id: item.id)
             await reload()
         }
     }
@@ -1817,7 +1866,7 @@ final class IOSClipViewModel {
         preferences: IOSSyncPreferences,
         deviceID: String,
         deviceName: String,
-        store: FileClipStore,
+        store: SQLiteClipStore,
         mediaStore: MediaFileStore,
         crypto: E2EECrypto
     ) -> (SyncCoordinator, CloudKitTransport?) {

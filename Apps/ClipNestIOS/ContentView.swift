@@ -142,10 +142,12 @@ struct ContentView: View {
                 runtimeStatus: viewModel.runtimeStatus,
                 iCloudDiagnostics: viewModel.iCloudDiagnostics,
                 roomFingerprint: viewModel.roomFingerprint,
+                pairingURI: viewModel.makePairingURI(),
                 onCopyFingerprint: { viewModel.copyRoomFingerprint() },
                 onCopyDiagnostics: { viewModel.copyICloudDiagnostics() },
                 onCopyKey: { viewModel.copySyncKeyToPasteboard() },
                 onImportKey: { text in viewModel.importSyncKey(from: text) },
+                onScanPairingURI: { uri in viewModel.importPairingURI(uri) },
                 onApplyPassphrase: { phrase in viewModel.applyPassphrase(phrase) },
                 onOpenAppSettings: { viewModel.openAppSettings() },
                 onRunICloudCleanupNow: { policy in

@@ -18,7 +18,7 @@ private struct ClipWidgetEntry: TimelineEntry {
 }
 
 private struct ClipWidgetProvider: TimelineProvider {
-    private static let store = FileClipStore()
+    private static let store = SQLiteClipStore()
 
     func placeholder(in context: Context) -> ClipWidgetEntry {
         if context.family == .accessoryRectangular {

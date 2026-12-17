@@ -15,6 +15,7 @@ struct IOSSyncSettingsSheet: View {
     @State private var isCleaningICloud = false
     @State private var cleanupFeedback: CleanupFeedback?
     @State private var expandedChannels: Set<SyncChannelKind> = []
+    @State private var showingQRPairing = false
 
     private struct InlineFeedback: Equatable, Identifiable {
         enum Tone: Equatable {
@@ -53,10 +54,12 @@ struct IOSSyncSettingsSheet: View {
     let runtimeStatus: SyncRuntimeStatus
     let iCloudDiagnostics: ICloudDiagnostics
     let roomFingerprint: String
+    let pairingURI: String
     let onCopyFingerprint: () -> Void
     let onCopyDiagnostics: () -> Void
     let onCopyKey: () -> Void
     let onImportKey: (String) -> Void
+    let onScanPairingURI: (String) -> Void
     let onApplyPassphrase: (String) -> Void
     let onOpenAppSettings: () -> Void
     let onRunICloudCleanupNow: (ICloudCleanupPolicy) async -> ICloudCleanupReport?
@@ -67,10 +70,12 @@ struct IOSSyncSettingsSheet: View {
         runtimeStatus: SyncRuntimeStatus,
         iCloudDiagnostics: ICloudDiagnostics,
         roomFingerprint: String,
+        pairingURI: String = "",
         onCopyFingerprint: @escaping () -> Void,
         onCopyDiagnostics: @escaping () -> Void,
         onCopyKey: @escaping () -> Void,
         onImportKey: @escaping (String) -> Void,
+        onScanPairingURI: @escaping (String) -> Void = { _ in },
         onApplyPassphrase: @escaping (String) -> Void,
         onOpenAppSettings: @escaping () -> Void,
         onRunICloudCleanupNow: @escaping (ICloudCleanupPolicy) async -> ICloudCleanupReport? = { _ in nil },
@@ -82,10 +87,12 @@ struct IOSSyncSettingsSheet: View {
         self.runtimeStatus = runtimeStatus
         self.iCloudDiagnostics = iCloudDiagnostics
         self.roomFingerprint = roomFingerprint
+        self.pairingURI = pairingURI
         self.onCopyFingerprint = onCopyFingerprint
         self.onCopyDiagnostics = onCopyDiagnostics
         self.onCopyKey = onCopyKey
         self.onImportKey = onImportKey
+        self.onScanPairingURI = onScanPairingURI
         self.onApplyPassphrase = onApplyPassphrase
         self.onOpenAppSettings = onOpenAppSettings
         self.onRunICloudCleanupNow = onRunICloudCleanupNow
@@ -573,6 +580,34 @@ struct IOSSyncSettingsSheet: View {
                     }
                     .alignmentGuide(.listRowSeparatorLeading) { dimensions in
                         dimensions[.leading]
+                    }
+
+                    Button {
+                        showingQRPairing = true
+                    } label: {
+                        Label {
+                            Text("二维码配对（展示 / 扫码）")
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "qrcode.viewfinder")
+                                .foregroundStyle(Color.accentColor)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(ScalePressButtonStyle(pressedScale: 0.985, pressedOpacity: 0.86))
+                    .alignmentGuide(.listRowSeparatorLeading) { dimensions in
+                        dimensions[.leading]
+                    }
+                    .sheet(isPresented: $showingQRPairing) {
+                        QRPairingSheet(
+                            pairingURI: pairingURI,
+                            roomFingerprint: roomFingerprint,
+                            onScanned: { uri in
+                                onScanPairingURI(uri)
+                                triggerCopied(.importedKey, message: "已扫描并导入配对二维码")
+                            }
+                        )
                     }
 
                     Button {

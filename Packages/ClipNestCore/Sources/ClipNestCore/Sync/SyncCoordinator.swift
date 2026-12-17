@@ -328,12 +328,20 @@ public actor SyncCoordinator {
         expiresAt: Date? = nil
     ) async throws -> SyncDeliveryReport {
         let itemID = UUID()
-        let hash = ClipItem.computeHash(kind: kind, text: nil, payloadData: data)
+        let recognizedText: String?
+        if kind == .image {
+            let rawOCR = await ImageOCRService.recognizeText(from: data)
+            recognizedText = rawOCR.flatMap { ClipItem.isExcludedSecretText($0) ? nil : $0 }
+        } else {
+            recognizedText = nil
+        }
+        let hash = ClipItem.computeHash(kind: kind, text: recognizedText, payloadData: data)
 
         // Store metadata-only item locally (raw binary lives in AppGroup/Media/ for speed & low RAM).
         var item = ClipItem(
             id: itemID,
             kind: kind,
+            text: recognizedText,
             payloadData: nil,
             thumbnailData: thumbnailData,
             mediaFileName: fileName,

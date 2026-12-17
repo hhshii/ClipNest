@@ -138,7 +138,7 @@ struct SaveClipboardIntent: AppIntent {
     static let openAppWhenRun: Bool = true
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let store = FileClipStore()
+        let store = SQLiteClipStore()
         let mediaStore = MediaFileStore()
         let crypto = E2EECrypto(keyProvider: KeychainKeyProvider(synchronizable: true))
         let deviceID = ClipNestIntentHelper.deviceID()
@@ -301,7 +301,7 @@ struct PullLatestClipIntent: AppIntent {
     static var allowedExecutionTargets: IntentExecutionTargets { .main }
 
     func perform() async throws -> some IntentResult & ProvidesDialog {
-        let store = FileClipStore()
+        let store = SQLiteClipStore()
         let mediaStore = MediaFileStore()
         let crypto = E2EECrypto(keyProvider: KeychainKeyProvider(synchronizable: true))
         let deviceID = ClipNestIntentHelper.deviceID()
@@ -395,7 +395,7 @@ struct CopyClipByIDIntent: AppIntent {
         guard let targetID = UUID(uuidString: itemIDString) else {
             return .result()
         }
-        let store = FileClipStore()
+        let store = SQLiteClipStore()
         let mediaStore = MediaFileStore()
         let items = (try? await store.list(limit: 100, query: nil, pinnedOnly: false)) ?? []
         guard let item = items.first(where: { $0.id == targetID }), item.canUseContent() else {

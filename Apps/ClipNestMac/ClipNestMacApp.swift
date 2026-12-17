@@ -654,7 +654,7 @@ final class MacAppViewModel {
 
     private let deviceID: String
     private let deviceName: String
-    private let store = FileClipStore()
+    private let store = SQLiteClipStore()
     private let mediaStore = MediaFileStore()
     private let crypto: E2EECrypto
     private let monitor: MacClipboardMonitor
@@ -1847,7 +1847,7 @@ final class MacAppViewModel {
             if let localName = item.localMediaFileName {
                 mediaStore.delete(fileName: localName)
             }
-            try? await store.delete(id: item.id)
+            try? await coordinator.deleteAndSync(id: item.id)
             await reload()
         }
     }
@@ -2106,7 +2106,7 @@ final class MacAppViewModel {
         preferences: MacSyncPreferences,
         deviceID: String,
         deviceName: String,
-        store: FileClipStore,
+        store: SQLiteClipStore,
         mediaStore: MediaFileStore,
         crypto: E2EECrypto
     ) -> (SyncCoordinator, CloudKitTransport?) {
