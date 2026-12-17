@@ -1,0 +1,4 @@
+module ClipNestCoreFFI {
+    header "clipnest_core.h"
+    export *
+}

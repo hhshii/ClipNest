@@ -1,0 +1,16 @@
+[package]
+name = "clipnest-ffi"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "C-ABI FFI bindings for clipnest-core (Apple XCFramework, Android JNI/NDK, Go cgo, HarmonyOS N-API)"
+
+[lib]
+name = "clipnest_ffi"
+crate-type = ["staticlib", "cdylib"]
+
+[dependencies]
+clipnest-core = { path = "../clipnest-core" }
+
+[dev-dependencies]
+serde_json = "1.0"
