@@ -32,6 +32,12 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     public var createdAt: Date
     public var updatedAt: Date
     public var expiresAt: Date?
+    public var deletedAt: Date?
+    public var hlcTimestamp: String?
+
+    public var isDeleted: Bool {
+        deletedAt != nil
+    }
 
     public init(
         id: UUID = UUID(),
@@ -51,7 +57,9 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
         tags: [String] = [],
         createdAt: Date = Date(),
         updatedAt: Date? = nil,
-        expiresAt: Date? = nil
+        expiresAt: Date? = nil,
+        deletedAt: Date? = nil,
+        hlcTimestamp: String? = nil
     ) {
         self.id = id
         self.kind = kind
@@ -71,6 +79,8 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
         self.createdAt = createdAt
         self.updatedAt = updatedAt ?? createdAt
         self.expiresAt = expiresAt
+        self.deletedAt = deletedAt
+        self.hlcTimestamp = hlcTimestamp
     }
 
     public static func isExcludedSecretText(_ text: String) -> Bool {

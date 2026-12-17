@@ -141,6 +141,7 @@ public actor SyncCoordinator {
 
     private var listenerTasks: [Task<Void, Never>] = []
     private var inFlightBlobDownloads: [UUID: (token: UUID, contentHash: String, blobID: String, task: Task<URL?, Never>)] = [:]
+    private var hlcClock: HybridLogicalClock
     private var isStopped = false
     private var lanDeliveryCounter: Int = 0
     private var lastLANDeliveryInstant: ContinuousClock.Instant?
@@ -177,6 +178,7 @@ public actor SyncCoordinator {
         self.cloudKitTransport = cloudKitTransport
         self.blobClient = blobClient
         self.onRemoteItemReceived = onRemoteItemReceived
+        self.hlcClock = HybridLogicalClock(deviceID: deviceID)
     }
 
     public func setOnRemoteItemReceived(_ handler: (@Sendable (ClipItem, SyncChannelKind) async -> Void)?) {
@@ -351,6 +353,7 @@ public actor SyncCoordinator {
         let savedLocalName = try mediaStore.save(data: data, id: itemID, fileExtension: ext)
         item.localMediaFileName = savedLocalName
         item.mediaFileName = fileName ?? savedLocalName
+        item.hlcTimestamp = hlcClock.tick(now: item.updatedAt)
         let storedItem = item
 
         let outcome: UpsertOutcome
@@ -495,12 +498,19 @@ public actor SyncCoordinator {
         guard item.canUseContent() else {
             return SyncDeliveryReport(item: item, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
-        let outcome = try await store.upsert(item)
+        var stampedItem = item
+        if let existingHLC = stampedItem.hlcTimestamp {
+            _ = hlcClock.receive(existingHLC, now: max(Date(), stampedItem.updatedAt))
+        }
+        stampedItem.hlcTimestamp = hlcClock.tick(now: max(Date(), stampedItem.updatedAt))
+        let persistedItem = stampedItem
+
+        let outcome = try await store.upsert(persistedItem)
         if case .ignoredDuplicate(let existing) = outcome {
             return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
 
-        var wireItem = item
+        var wireItem = persistedItem
         wireItem.localMediaFileName = nil
         let envelope = try crypto.seal(item: wireItem, senderDeviceID: deviceID)
 
@@ -511,7 +521,7 @@ public actor SyncCoordinator {
         let cloud = cloudKitTransport
 
         async let didLAN: Bool = {
-            guard let lan, await lan.isAvailable(), item.canUseContent() else { return false }
+            guard let lan, await lan.isAvailable(), persistedItem.canUseContent() else { return false }
             do {
                 try await lan.send(envelope)
                 return true
@@ -521,7 +531,7 @@ public actor SyncCoordinator {
         }()
 
         async let didRelay: Bool = {
-            if let relay, await relay.isAvailable(), item.canUseContent() {
+            if let relay, await relay.isAvailable(), persistedItem.canUseContent() {
                 do {
                     try await relay.send(envelope)
                     return true
@@ -529,7 +539,7 @@ public actor SyncCoordinator {
                     // Fall back to HTTPS POST /publish if WebSocket send fails or is half-open.
                 }
             }
-            if let activeBlobClient, item.canUseContent() {
+            if let activeBlobClient, persistedItem.canUseContent() {
                 let roomAuth = try? activeCrypto.deriveRoomAuthToken()
                 do {
                     try await activeBlobClient.publishEnvelope(envelope, roomAuthToken: roomAuth)
@@ -543,7 +553,7 @@ public actor SyncCoordinator {
 
         async let didCloudResult: (Bool, String?) = {
             guard let cloud else { return (false, nil) }
-            guard await cloud.isAvailable(), item.canUseContent() else {
+            guard await cloud.isAvailable(), persistedItem.canUseContent() else {
                 return (false, "iCloud 未就绪")
             }
             do {
@@ -564,7 +574,7 @@ public actor SyncCoordinator {
             : (channelsUsed.contains(.relay) ? .relay : nil)
 
         return SyncDeliveryReport(
-            item: item,
+            item: persistedItem,
             realtimeChannelUsed: primaryRealtime,
             realtimeChannelsUsed: channelsUsed,
             archivedToCloudKit: archived,
@@ -572,10 +582,84 @@ public actor SyncCoordinator {
         )
     }
 
+    /// Marks the specified item as a tombstone with a fresh HLC timestamp in the local store,
+    /// cleans up any local media file, and broadcasts the tombstone envelope across all active transports.
+    public func deleteAndSync(id: UUID) async throws {
+        let now = Date()
+        let existing = try? await store.item(id: id, includeDeleted: true)
+        if let existingHLC = existing?.hlcTimestamp {
+            _ = hlcClock.receive(existingHLC, now: now)
+        }
+        let freshHLC = hlcClock.tick(now: now)
+
+        var tombstone = existing ?? ClipItem(
+            id: id,
+            kind: .text,
+            text: nil,
+            originDeviceID: deviceID,
+            originDeviceName: deviceName,
+            createdAt: now,
+            updatedAt: now
+        )
+        tombstone.text = nil
+        tombstone.payloadData = nil
+        tombstone.thumbnailData = nil
+        tombstone.localMediaFileName = nil
+        tombstone.remoteBlobID = nil
+        tombstone.isPinned = false
+        tombstone.tags = []
+        tombstone.expiresAt = nil
+        tombstone.deletedAt = now
+        tombstone.updatedAt = max(now, (existing?.updatedAt ?? now).addingTimeInterval(0.001))
+        tombstone.hlcTimestamp = freshHLC
+
+        cancelMediaDownload(for: id)
+        if let localMedia = existing?.localMediaFileName {
+            mediaStore.delete(fileName: localMedia)
+        }
+
+        _ = try await store.upsert(tombstone)
+
+        let envelope = try crypto.seal(item: tombstone, senderDeviceID: deviceID)
+        let lan = lanTransport
+        let relay = relayTransport
+        let activeBlobClient = blobClient
+        let activeCrypto = crypto
+        let cloud = cloudKitTransport
+
+        async let sendLAN: Void = {
+            guard let lan, await lan.isAvailable() else { return }
+            try? await lan.send(envelope)
+        }()
+
+        async let sendRelay: Void = {
+            if let relay, await relay.isAvailable() {
+                do {
+                    try await relay.send(envelope)
+                    return
+                } catch {
+                    // Fall through to HTTPS /publish if WebSocket failed mid-flight.
+                }
+            }
+            if let activeBlobClient {
+                let roomAuth = try? activeCrypto.deriveRoomAuthToken()
+                try? await activeBlobClient.publishEnvelope(envelope, roomAuthToken: roomAuth)
+            }
+        }()
+
+        async let sendCloud: Void = {
+            guard let cloud, await cloud.isAvailable() else { return }
+            try? await cloud.send(envelope)
+        }()
+
+        _ = await (sendLAN, sendRelay, sendCloud)
+    }
+
     private struct PreparedIncoming {
         let messageID: UUID
         let item: ClipItem
         let freshlySavedFileName: String?
+        let previousLocalMediaFileName: String?
     }
 
     private func prepareIncoming(
@@ -591,6 +675,25 @@ public actor SyncCoordinator {
             await onDiagnosticEvent?(.decryptionFailed(senderDeviceID: envelope.senderDeviceID, channel: channel))
             return nil
         }
+
+        if let remoteHLC = item.hlcTimestamp {
+            _ = hlcClock.receive(remoteHLC)
+        }
+
+        if item.isDeleted {
+            item.localMediaFileName = nil
+            item.payloadData = nil
+            item.thumbnailData = nil
+            item.isPinned = false
+            let previousMedia = (try? await store.item(id: item.id, includeDeleted: false))?.localMediaFileName
+            return PreparedIncoming(
+                messageID: envelope.messageID,
+                item: item,
+                freshlySavedFileName: nil,
+                previousLocalMediaFileName: previousMedia
+            )
+        }
+
         guard item.originDeviceID != deviceID, item.canUseContent() else { return nil }
         item.localMediaFileName = nil
 
@@ -608,7 +711,12 @@ public actor SyncCoordinator {
             if let savedName = freshlySavedFileName { mediaStore.delete(fileName: savedName) }
             return nil
         }
-        return PreparedIncoming(messageID: envelope.messageID, item: item, freshlySavedFileName: freshlySavedFileName)
+        return PreparedIncoming(
+            messageID: envelope.messageID,
+            item: item,
+            freshlySavedFileName: freshlySavedFileName,
+            previousLocalMediaFileName: nil
+        )
     }
 
     private func finalizeIncoming(
@@ -622,7 +730,7 @@ public actor SyncCoordinator {
         case .ignoredDuplicate(let existing):
             let sameContent = existing.kind == entry.item.kind && existing.contentHash == entry.item.contentHash
             if let savedName = entry.freshlySavedFileName {
-                if sameContent, existing.canUseContent(), entry.item.canUseContent(),
+                if !existing.isDeleted, sameContent, existing.canUseContent(), entry.item.canUseContent(),
                    existing.localMediaFileName == nil, let byteSize = entry.item.mediaByteSize,
                    let updated = try? await store.attachLocalMedia(matching: existing, localMediaFileName: savedName, mediaByteSize: byteSize) {
                     cancelMediaDownload(for: existing.id)
@@ -633,12 +741,27 @@ public actor SyncCoordinator {
                 }
                 mediaStore.delete(fileName: savedName)
             }
-            if sameContent { recordCompletedMessageIfReady(entry.messageID, item: existing) }
-            let result = (returnDuplicate && sameContent && entry.item.canUseContent() && existing.canUseContent() && !isStopped) ? existing : nil
+            if sameContent || (existing.isDeleted && entry.item.isDeleted) {
+                recordCompletedMessageIfReady(entry.messageID, item: existing)
+            }
+            let result = (returnDuplicate && !existing.isDeleted && sameContent && entry.item.canUseContent() && existing.canUseContent() && !isStopped) ? existing : nil
             return (result, false)
 
         case .inserted(let saved), .updated(let saved):
-            guard saved.canUseContent(), !isStopped else { return (nil, false) }
+            guard !isStopped else { return (nil, false) }
+            if saved.isDeleted {
+                cancelMediaDownload(for: saved.id)
+                if let previousMedia = entry.previousLocalMediaFileName {
+                    mediaStore.delete(fileName: previousMedia)
+                }
+                recordCompletedMessageIfReady(entry.messageID, item: saved)
+                if channel == .lan {
+                    lanDeliveryCounter += 1
+                    lastLANDeliveryInstant = ContinuousClock.now
+                }
+                return (saved, true)
+            }
+            guard saved.canUseContent() else { return (nil, false) }
             recordCompletedMessageIfReady(entry.messageID, item: saved)
             if channel == .lan {
                 lanDeliveryCounter += 1
@@ -863,7 +986,7 @@ public actor SyncCoordinator {
     }
 
     public func ensureLocalMediaURL(for item: ClipItem) async -> URL? {
-        guard item.canUseContent(), item.hasBinaryMedia else { return nil }
+        guard !item.isDeleted, item.canUseContent(), item.hasBinaryMedia else { return nil }
         if let localName = item.localMediaFileName, mediaStore.exists(fileName: localName) {
             return mediaStore.fileURL(for: localName)
         }
@@ -915,7 +1038,7 @@ public actor SyncCoordinator {
 
     @discardableResult
     private func downloadAndAttachBlob(for item: ClipItem, blobID: String) async -> URL? {
-        guard !isStopped, !Task.isCancelled, item.canUseContent(), item.hasBinaryMedia else { return nil }
+        guard !isStopped, !Task.isCancelled, !item.isDeleted, item.canUseContent(), item.hasBinaryMedia else { return nil }
         guard let blobClient,
               let current = try? await store.list(limit: nil, query: nil, pinnedOnly: false).first(where: { $0.id == item.id }),
               current.canUseContent(), current.kind == item.kind, current.contentHash == item.contentHash,

@@ -7,6 +7,71 @@ public enum UpsertOutcome: Equatable, Sendable {
     case ignoredDuplicate(ClipItem)
 }
 
+public enum ClipStoreDefaults {
+    /// Retention window for tombstones before physical pruning (7 days).
+    public static let tombstoneRetention: TimeInterval = 7 * 24 * 60 * 60
+}
+
+enum ClipConflictResolver {
+    /// Returns `true` when `candidate` is strictly newer than `existing` according to HLC order
+    /// (when both carry `hlcTimestamp`), falling back to `updatedAt` with tombstone-wins tie-breaking.
+    static func isNewer(_ candidate: ClipItem, than existing: ClipItem) -> Bool {
+        if let candidateHLC = candidate.hlcTimestamp,
+           let existingHLC = existing.hlcTimestamp {
+            switch HybridLogicalClock.compare(candidateHLC, existingHLC) {
+            case .orderedDescending:
+                return true
+            case .orderedAscending:
+                return false
+            case .orderedSame:
+                return candidate.isDeleted && !existing.isDeleted
+            }
+        }
+        if candidate.updatedAt > existing.updatedAt {
+            return true
+        }
+        if candidate.updatedAt < existing.updatedAt {
+            return false
+        }
+        if candidate.isDeleted && !existing.isDeleted {
+            return true
+        }
+        if !candidate.isDeleted && existing.isDeleted {
+            return false
+        }
+        if candidate.hlcTimestamp != nil && existing.hlcTimestamp == nil {
+            return true
+        }
+        return false
+    }
+
+    /// Creates a tombstone copy of `existing` with a strictly newer timestamp and HLC.
+    static func makeTombstone(from existing: ClipItem, now: Date, clock: inout HybridLogicalClock) -> ClipItem {
+        if let existingHLC = existing.hlcTimestamp {
+            _ = clock.receive(existingHLC, now: now)
+        }
+        let freshHLC = clock.tick(now: now)
+        var tombstone = existing
+        tombstone.text = nil
+        tombstone.payloadData = nil
+        tombstone.thumbnailData = nil
+        tombstone.localMediaFileName = nil
+        tombstone.remoteBlobID = nil
+        tombstone.isPinned = false
+        tombstone.tags = []
+        tombstone.expiresAt = nil
+        tombstone.deletedAt = now
+        tombstone.updatedAt = max(now, existing.updatedAt.addingTimeInterval(0.001))
+        tombstone.hlcTimestamp = freshHLC
+        return tombstone
+    }
+
+    static func isTombstoneExpired(_ item: ClipItem, now: Date, retention: TimeInterval) -> Bool {
+        guard let deletedAt = item.deletedAt else { return false }
+        return now.timeIntervalSince(deletedAt) >= retention
+    }
+}
+
 public protocol ClipStore: Sendable {
     func upsert(_ item: ClipItem) async throws -> UpsertOutcome
     func upsertBatch(_ items: [ClipItem]) async throws -> [UpsertOutcome]
@@ -16,9 +81,15 @@ public protocol ClipStore: Sendable {
     func togglePin(id: UUID) async throws -> ClipItem?
     func delete(id: UUID) async throws
     func pruneExpired(now: Date, maxUnpinnedItems: Int) async throws
+    func item(id: UUID, includeDeleted: Bool) async throws -> ClipItem?
 }
 
 public extension ClipStore {
+    func item(id: UUID, includeDeleted: Bool = false) async throws -> ClipItem? {
+        let items = try await list(limit: nil, query: nil, pinnedOnly: false)
+        return items.first { $0.id == id }
+    }
+
     func upsertBatch(_ items: [ClipItem]) async throws -> [UpsertOutcome] {
         var outcomes: [UpsertOutcome] = []
         outcomes.reserveCapacity(items.count)
@@ -62,11 +133,15 @@ public actor InMemoryClipStore: ClipStore {
     }
 
     public func delete(id: UUID) async throws {
-        history.delete(id: id)
+        history.delete(id: id, now: Date())
     }
 
     public func pruneExpired(now: Date = Date(), maxUnpinnedItems: Int = 200) async throws {
         history.pruneExpired(now: now, maxUnpinnedItems: maxUnpinnedItems)
+    }
+
+    public func item(id: UUID, includeDeleted: Bool = false) async -> ClipItem? {
+        history.item(id: id, includeDeleted: includeDeleted, now: Date())
     }
 }
 
@@ -175,8 +250,8 @@ public actor FileClipStore: ClipStore {
 
     public func delete(id: UUID) async throws {
         try withWriteTransaction { pending in
-            pending.delete(id: id)
-            return ((), true)
+            let changed = pending.delete(id: id, now: Date())
+            return ((), changed)
         }
     }
 
@@ -185,6 +260,15 @@ public actor FileClipStore: ClipStore {
             pending.pruneExpired(now: now, maxUnpinnedItems: maxUnpinnedItems)
             return ((), true)
         }
+    }
+
+    public func item(id: UUID, includeDeleted: Bool = false) async throws -> ClipItem? {
+        if try fileVersion() != cachedVersion {
+            try withFileLock(operation: LOCK_SH) {
+                try reloadIfNeededLocked()
+            }
+        }
+        return history.item(id: id, includeDeleted: includeDeleted, now: Date())
     }
 
     private static let sharedSnapshotLock = NSLock()
@@ -327,15 +411,17 @@ private struct ClipHistory {
     }
     private var pinnedCount = 0
     private var firstExpiration: Date?
+    private var hasTombstones = false
     private var searchFields: [SearchFields]?
     private var recentPrefix: [ClipItem]?
+    private var clock = HybridLogicalClock(deviceID: "local-store")
 
     init(items: [ClipItem] = [], keepNewestVersion: Bool = true) {
         var uniqueItems: [ClipItem] = []
         var indexesByID: [UUID: Int] = [:]
         for item in items {
             if let index = indexesByID[item.id] {
-                if !keepNewestVersion || item.updatedAt > uniqueItems[index].updatedAt {
+                if !keepNewestVersion || ClipConflictResolver.isNewer(item, than: uniqueItems[index]) {
                     uniqueItems[index] = item
                 }
             } else {
@@ -353,22 +439,37 @@ private struct ClipHistory {
             return .ignoredDuplicate(item)
         }
 
-        let existingIndex = items.firstIndex { $0.id == item.id }
-        if let existingIndex, !Self.isExpired(items[existingIndex], at: now) {
-            let existing = items[existingIndex]
-            guard item.updatedAt > existing.updatedAt else { return .ignoredDuplicate(existing) }
-            insert(item, replacing: existingIndex)
-            return .updated(item)
+        if let remoteHLC = item.hlcTimestamp {
+            _ = clock.receive(remoteHLC, now: now)
         }
 
-        let newestPinned = items.prefix(pinnedCount).first { !Self.isExpired($0, at: now) }
-        let newestUnpinned = items.dropFirst(pinnedCount).first { !Self.isExpired($0, at: now) }
+        let existingIndex = items.firstIndex { $0.id == item.id }
+        if let existingIndex {
+            let existing = items[existingIndex]
+            if existing.isDeleted || !Self.isExpired(existing, at: now) {
+                guard ClipConflictResolver.isNewer(item, than: existing) else {
+                    return .ignoredDuplicate(existing)
+                }
+                insert(item, replacing: existingIndex)
+                return .updated(item)
+            }
+        }
+
+        // Always persist tombstones for unknown IDs so out-of-order older items cannot resurrect them.
+        if item.isDeleted {
+            insert(item, replacing: existingIndex)
+            return .inserted(item)
+        }
+
+        let newestPinned = items.prefix(pinnedCount).first { !$0.isDeleted && !Self.isExpired($0, at: now) }
+        let newestUnpinned = items.dropFirst(pinnedCount).first { !$0.isDeleted && !Self.isExpired($0, at: now) }
         let latest = [newestPinned, newestUnpinned].compactMap { $0 }.max { $0.createdAt < $1.createdAt }
         if let latest, latest.contentHash == item.contentHash {
             return .ignoredDuplicate(latest)
         }
 
         if let recentSame = items.first(where: {
+            !$0.isDeleted &&
             $0.originDeviceID == item.originDeviceID &&
             $0.contentHash == item.contentHash &&
             abs($0.createdAt.timeIntervalSince(item.createdAt)) < 5.0 &&
@@ -394,7 +495,7 @@ private struct ClipHistory {
     ) -> ClipItem? {
         guard let index = items.firstIndex(where: { $0.id == expected.id }) else { return nil }
         let current = items[index]
-        guard current.kind == expected.kind, current.contentHash == expected.contentHash,
+        guard !current.isDeleted, current.kind == expected.kind, current.contentHash == expected.contentHash,
               current.localMediaFileName == nil, current.canUseContent(at: now) else { return nil }
         return updateLocalMedia(at: index, localMediaFileName: localMediaFileName, mediaByteSize: mediaByteSize, now: now)
     }
@@ -408,6 +509,14 @@ private struct ClipHistory {
         return item
     }
 
+    func item(id: UUID, includeDeleted: Bool, now: Date) -> ClipItem? {
+        guard let found = items.first(where: { $0.id == id }) else { return nil }
+        if !includeDeleted && (found.isDeleted || Self.isExpired(found, at: now)) {
+            return nil
+        }
+        return found
+    }
+
     mutating func list(limit: Int?, query: String?, pinnedOnly: Bool) -> [ClipItem] {
         let end = pinnedOnly ? pinnedCount : items.endIndex
         let maxResults = limit.flatMap { $0 > 0 ? min($0, end) : nil } ?? end
@@ -417,7 +526,7 @@ private struct ClipHistory {
             query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : query.lowercased()
         }
 
-        if needle == nil && !needsExpirationCheck {
+        if needle == nil && !needsExpirationCheck && !hasTombstones {
             if maxResults == items.count { return items }
             if let recentPrefix, recentPrefix.count == maxResults { return recentPrefix }
             let prefix = Array(items.prefix(maxResults))
@@ -432,7 +541,7 @@ private struct ClipHistory {
         var result: [ClipItem] = []
         for index in 0..<end {
             let item = items[index]
-            if Self.isExpired(item, at: now) { continue }
+            if item.isDeleted || Self.isExpired(item, at: now) { continue }
             if let needle, searchFields?[index].contains(needle) != true { continue }
             result.append(item)
             if result.count == maxResults { break }
@@ -445,22 +554,40 @@ private struct ClipHistory {
         var item = items[index]
         item.isPinned.toggle()
         item.updatedAt = now
+        if item.hlcTimestamp != nil {
+            item.hlcTimestamp = clock.tick(now: now)
+        }
         insert(item, replacing: index)
         return item
     }
 
-    mutating func delete(id: UUID) {
-        if let index = items.firstIndex(where: { $0.id == id }) {
-            items.remove(at: index)
-        }
+    @discardableResult
+    mutating func delete(id: UUID, now: Date) -> Bool {
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return false }
+        let existing = items[index]
+        guard !existing.isDeleted else { return false }
+        let tombstone = ClipConflictResolver.makeTombstone(from: existing, now: now, clock: &clock)
+        insert(tombstone, replacing: index)
+        return true
     }
 
-    mutating func pruneExpired(now: Date, maxUnpinnedItems: Int) {
+    mutating func pruneExpired(
+        now: Date,
+        maxUnpinnedItems: Int,
+        tombstoneRetention: TimeInterval = ClipStoreDefaults.tombstoneRetention
+    ) {
         let maxUnpinnedItems = max(0, maxUnpinnedItems)
         let containsExpired = firstExpiration.map { $0 <= now } ?? false
-        guard containsExpired || items.count - pinnedCount > maxUnpinnedItems else { return }
+        let containsExpiredTombstone = hasTombstones && items.contains {
+            ClipConflictResolver.isTombstoneExpired($0, now: now, retention: tombstoneRetention)
+        }
+        let activeUnpinnedCount = items.dropFirst(pinnedCount).reduce(0) { $0 + ($1.isDeleted ? 0 : 1) }
+        guard containsExpired || containsExpiredTombstone || activeUnpinnedCount > maxUnpinnedItems else { return }
         var unpinnedCount = 0
         items.removeAll { item in
+            if item.isDeleted {
+                return ClipConflictResolver.isTombstoneExpired(item, now: now, retention: tombstoneRetention)
+            }
             if Self.isExpired(item, at: now) { return true }
             if item.isPinned { return false }
             unpinnedCount += 1
@@ -474,6 +601,7 @@ private struct ClipHistory {
             normalized.createdAt = Self.wholeSecond(item.createdAt)
             normalized.updatedAt = Self.wholeSecond(item.updatedAt)
             normalized.expiresAt = item.expiresAt.map(Self.wholeSecond)
+            normalized.deletedAt = item.deletedAt.map(Self.wholeSecond)
             return normalized
         }
     }
@@ -487,12 +615,13 @@ private struct ClipHistory {
     }
 
     private func visibleIndex(for id: UUID, now: Date) -> Int? {
-        items.firstIndex { $0.id == id && !Self.isExpired($0, at: now) }
+        items.firstIndex { $0.id == id && !$0.isDeleted && !Self.isExpired($0, at: now) }
     }
 
     private mutating func refreshListMetadata() {
         pinnedCount = items.firstIndex { !$0.isPinned } ?? items.endIndex
         firstExpiration = items.lazy.compactMap(\.expiresAt).min()
+        hasTombstones = items.contains { $0.isDeleted }
         searchFields = nil
         recentPrefix = nil
     }
