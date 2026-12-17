@@ -1,6 +1,10 @@
 import Foundation
 
 public enum RelayEndpoint {
+    public static func validate(_ text: String) -> Bool {
+        baseURL(from: text) != nil
+    }
+
     public static func baseURL(from text: String) -> URL? {
         guard let url = URL(string: text.trimmingCharacters(in: .whitespacesAndNewlines)),
               let components = validatedComponents(for: url) else { return nil }

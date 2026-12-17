@@ -28,7 +28,43 @@ Manual sync key sharing uses the clipboard format:
 ```text
 clipnest-key:<standard-base64(32-byte masterKey)>
 ```
-Clients MUST NOT store or sync clipboard items whose trimmed text starts with `clipnest-key:` (case-insensitive).
+Clients MUST NOT store or sync clipboard items whose trimmed text starts with `clipnest-key:`, `clipnest-pair://`, or `clipnest-kdf2:` (case-insensitive).
+
+### 1.1.1 Salted Passphrase Derivation v2 (Argon2id, RFC 9106)
+
+For newly created passphrase-based rooms, ClipNest defines **KDF v2** using **Argon2id** (RFC 9106, version `0x13`) with a unique per-room 16-byte CSPRNG salt, while keeping v1 PBKDF2-HMAC-SHA256 intact for existing rooms:
+
+| Parameter | Value |
+| :--- | :--- |
+| Input normalization | Trim leading/trailing Unicode whitespace & newlines (`UTF-8` encoded) |
+| Minimum passphrase length | `8` characters (enforced by `applyPassphraseV2`) |
+| Algorithm | `Argon2id` (RFC 9106, `v = 0x13`, `y = 2`) |
+| Memory cost (`m`) | `65,536 KiB` (64 MiB) |
+| Iterations (`t`) | `3` |
+| Parallelism (`p`) | `1` |
+| Salt | `16` cryptographically random bytes per room |
+| Derived key length (`T`) | `32` bytes (256 bits) |
+
+When sharing a KDF v2 passphrase room across devices, the 16-byte salt is encoded as a compact token:
+```text
+clipnest-kdf2:<unpadded-base64url(16-byte salt)>
+```
+Clients MUST exclude `clipnest-kdf2:` strings from clipboard history and sync (`isExcludedSecretText`).
+
+### 1.1.2 High-Entropy QR Pairing URI v2 (`clipnest-pair://v2`)
+
+To pair devices without low-entropy passphrases or iCloud Keychain, ClipNest defines a high-entropy QR pairing URI carrying a 256-bit random Master Key and optional room metadata:
+
+```text
+clipnest-pair://v2?k=<base64url-masterKey>[&r=<percent-encoded-relayURL>][&n=<percent-encoded-deviceName>]
+```
+
+- **`k`** (required): Exact 32-byte Master Key encoded with unpadded Base64url (RFC 4648 §5, 43 characters; `+`, `/`, and `=` MUST be rejected).
+- **`r`** (optional): Percent-encoded Relay endpoint URL (max 512 chars), strictly validated against §3.1 (`RelayEndpoint.validate`).
+- **`n`** (optional): Percent-encoded human-readable originating device name (1..128 chars, no ASCII control characters).
+- **`t`** (optional on decode): Unix epoch timestamp in seconds (`issuedAt`).
+- **Validation**: Decoders MUST reject URIs exceeding `2,048` UTF-8 bytes, unknown schemes/versions, userinfo/port/path/fragment components, duplicate or unknown query keys, non-32-byte keys, or unsafe Relay URLs.
+- **Clipboard Exclusion**: Clients MUST treat `clipnest-pair://` (case-insensitive) as an excluded secret in `isExcludedSecretText(_:)` so pairing URIs are never persisted or synced.
 
 ### 1.2 Domain-Separated Key Derivation (HKDF-SHA256)
 
@@ -241,6 +277,26 @@ To enable native, zero-dependency, mutually authenticated, forward-secret LAN tr
    - `nonce (12 B) = directionIV (4 B) || bigEndian64(seq) (8 B)`
    - `aad (12 B)   = bigEndian64(seq) (8 B) || bigEndian32(len(plaintext)) (4 B)`
    - Wire: `bigEndian32(len(ciphertext) + 16) (4 B) || AES-256-GCM(key, nonce, plaintext, aad)` where `plaintext` is the UTF-8 JSON `SyncEnvelope`.
+
+### 4.2.1 Noise-Aligned Transport Security: `CNL3` (`Noise_NNpsk0` / `Noise_XXpsk3`)
+
+For hardened, specification-aligned LAN transport with minimal attack surface and formal Noise security properties, ClipNest defines **`CNL3`** (`Packages/ClipNestCore/Sources/ClipNestCore/Sync/NoiseHandshake.swift`) strictly following the **Noise Protocol Framework (Revision 34)** while keeping `CNL2` untouched for backward compatibility:
+
+- **Cipher Suite**: `25519` (`Curve25519` X25519 DH) + `ChaChaPoly` (ChaCha20-Poly1305 with 12-byte nonce `0x00000000 || LE64(n)` and 16-byte tag) + `SHA256`.
+- **Prologue**: `"CNL3"` (UTF-8, mixed into rolling transcript hash `h` via `MixHash`).
+- **Pre-Shared Key (`psk`)**: 32-byte `lanPSK` derived via HKDF-SHA256 (§1.2).
+- **Supported Handshake Patterns**:
+  1. **`Noise_NNpsk0_25519_ChaChaPoly_SHA256`** (1-RTT, ephemeral-only + PSK):
+     - `-> psk, e` (`MixKeyAndHash(psk)`, `MixHash(e_pub)`, `MixKey(e_pub)`, `EncryptAndHash(payload)`)
+     - `<- e, ee` (`MixHash(e_pub)`, `MixKey(e_pub)`, `MixKey(DH(e, re))`, `EncryptAndHash(payload)`)
+  2. **`Noise_XXpsk3_25519_ChaChaPoly_SHA256`** (1.5-RTT, mutual static Curve25519 identity + PSK):
+     - `-> e`
+     - `<- e, ee, s, es`
+     - `-> s, se, psk`
+- **Transport Phase (`Split()`)**:
+  - Derives independent directional `CipherState`s `(c1: initiator → responder, c2: responder → initiator)` via Noise HKDF-SHA256.
+  - Each `CipherState` enforces strictly monotonic 64-bit nonces (`0 ..< 2^64 - 1`, reserving `2^64 - 1` for Noise `Rekey()`), and MUST NOT advance the receive nonce on authentication failure.
+  - Framed transport records use `bigEndian32(len(ciphertext) + 16) || ciphertext || tag`.
 
 ### 4.3 Legacy Apple Transport Security (TLS 1.2 PSK)
 

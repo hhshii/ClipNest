@@ -5,6 +5,7 @@ import Security
 
 public enum E2EEError: Error, Equatable, Sendable {
     case invalidMasterKey
+    case invalidSalt
     case passphraseTooShort(minimumLength: Int)
     case encryptionFailed
     case decryptionFailed
@@ -205,6 +206,11 @@ public struct LANSessionCredentials: Sendable {
 public struct E2EECrypto: Sendable {
     public static let minimumPassphraseLength = 8
     public static let passphrasePBKDF2Iterations: UInt32 = 600_000
+    public static let argon2MemoryKiB: UInt32 = 65_536
+    public static let argon2Iterations: UInt32 = 3
+    public static let argon2Parallelism: UInt32 = 1
+    public static let kdf2SaltByteCount = 16
+    public static let kdf2SaltTokenPrefix = ClipItem.kdf2SaltPrefix
 
     private let keyProvider: any MasterKeyProvider
 
@@ -250,6 +256,81 @@ public struct E2EECrypto: Sendable {
         return Data(derivedBytes)
     }
 
+    /// Generates a cryptographically random 16-byte per-room salt for Argon2id KDF v2.
+    public static func generateKDF2Salt() -> Data {
+        var bytes = [UInt8](repeating: 0, count: kdf2SaltByteCount)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status == errSecSuccess {
+            return Data(bytes)
+        }
+        // Fallback to CryptoKit CSPRNG if SecRandomCopyBytes fails unexpectedly.
+        return SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
+    }
+
+    /// Derives a 256-bit master key using RFC 9106 Argon2id with a per-room 16-byte salt (KDF v2).
+    /// Pass `salt: nil` when creating a new room to generate a fresh random salt; pass the shared
+    /// 16-byte salt when joining an existing v2 passphrase room.
+    public static func deriveMasterKeyV2(
+        fromPassphrase passphrase: String,
+        salt: Data? = nil,
+        memoryKiB: UInt32 = argon2MemoryKiB,
+        iterations: UInt32 = argon2Iterations,
+        parallelism: UInt32 = argon2Parallelism
+    ) throws -> (masterKey: SymmetricKey, salt: Data) {
+        let normalized = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else {
+            throw E2EEError.invalidMasterKey
+        }
+        let resolvedSalt: Data
+        if let salt {
+            guard salt.count == kdf2SaltByteCount else {
+                throw E2EEError.invalidSalt
+            }
+            resolvedSalt = salt
+        } else {
+            resolvedSalt = generateKDF2Salt()
+        }
+
+        let derivedData = try Argon2id.deriveKey(
+            password: Data(normalized.utf8),
+            salt: resolvedSalt,
+            memoryKiB: memoryKiB,
+            iterations: iterations,
+            parallelism: parallelism,
+            keyLength: 32
+        )
+        return (SymmetricKey(data: derivedData), resolvedSalt)
+    }
+
+    /// Encodes a 16-byte KDF v2 salt as a compact `clipnest-kdf2:<base64url-salt>` token.
+    public static func encodeKDF2SaltToken(_ salt: Data) throws -> String {
+        guard salt.count == kdf2SaltByteCount else {
+            throw E2EEError.invalidSalt
+        }
+        return "\(kdf2SaltTokenPrefix)\(QRPairingCodec.base64URLEncode(salt))"
+    }
+
+    /// Decodes a `clipnest-kdf2:<base64url-salt>` token into its exact 16-byte salt.
+    public static func decodeKDF2SaltToken(_ token: String) throws -> Data {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count > kdf2SaltTokenPrefix.count,
+              trimmed.prefix(kdf2SaltTokenPrefix.count).lowercased() == kdf2SaltTokenPrefix else {
+            throw E2EEError.invalidSalt
+        }
+        let encoded = String(trimmed.dropFirst(kdf2SaltTokenPrefix.count))
+        guard let decoded = QRPairingCodec.base64URLDecode(encoded),
+              decoded.count == kdf2SaltByteCount else {
+            throw E2EEError.invalidSalt
+        }
+        return decoded
+    }
+
+    /// Returns true if clipboard text contains a ClipNest secret (`clipnest-key:`, `clipnest-pair://`, or `clipnest-kdf2:`)
+    /// that must never be persisted in clipboard history or synced.
+    public static func isExcludedSecretText(_ text: String) -> Bool {
+        ClipItem.isExcludedSecretText(text)
+    }
+
     public func exportMasterKeyBase64() throws -> String {
         let key = try keyProvider.loadOrCreateMasterKey()
         return key.withUnsafeBytes { Data($0).base64EncodedString() }
@@ -275,6 +356,55 @@ public struct E2EECrypto: Sendable {
             throw E2EEError.invalidMasterKey
         }
         try mutable.replaceMasterKey(try Self.deriveMasterKeyData(fromPassphrase: trimmed))
+    }
+
+    /// Derives and stores a KDF v2 (Argon2id) master key, returning the 16-byte room salt.
+    @discardableResult
+    public func applyPassphraseV2(
+        _ passphrase: String,
+        salt: Data? = nil,
+        memoryKiB: UInt32 = argon2MemoryKiB,
+        iterations: UInt32 = argon2Iterations,
+        parallelism: UInt32 = argon2Parallelism
+    ) throws -> Data {
+        let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= Self.minimumPassphraseLength else {
+            throw E2EEError.passphraseTooShort(minimumLength: Self.minimumPassphraseLength)
+        }
+        guard let mutable = keyProvider as? any MutableMasterKeyProvider else {
+            throw E2EEError.invalidMasterKey
+        }
+        let (masterKey, resolvedSalt) = try Self.deriveMasterKeyV2(
+            fromPassphrase: trimmed,
+            salt: salt,
+            memoryKiB: memoryKiB,
+            iterations: iterations,
+            parallelism: parallelism
+        )
+        try mutable.replaceMasterKey(masterKey.withUnsafeBytes { Data($0) })
+        return resolvedSalt
+    }
+
+    /// Exports the current 256-bit master key and optional metadata as a `clipnest-pair://v2?...` URI.
+    public func exportPairingURI(relayURL: String? = nil, deviceName: String? = nil) throws -> String {
+        let key = try keyProvider.loadOrCreateMasterKey()
+        let payload = QRPairingPayload(
+            symmetricKey: key,
+            relayURL: relayURL,
+            deviceName: deviceName
+        )
+        return try QRPairingCodec.encode(payload)
+    }
+
+    /// Decodes a `clipnest-pair://v2?...` URI and installs its 256-bit master key.
+    @discardableResult
+    public func importPairingURI(_ uri: String) throws -> QRPairingPayload {
+        let payload = try QRPairingCodec.decode(uri)
+        guard let mutable = keyProvider as? any MutableMasterKeyProvider else {
+            throw E2EEError.invalidMasterKey
+        }
+        try mutable.replaceMasterKey(payload.masterKey)
+        return payload
     }
 
     private struct DerivedBundle: Sendable {
