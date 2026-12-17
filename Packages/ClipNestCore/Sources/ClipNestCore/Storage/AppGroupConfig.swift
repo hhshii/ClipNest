@@ -10,6 +10,7 @@ public enum AppGroupConfig {
     public static let keychainService = "app.fawen.clipnest.e2ee"
     public static let bonjourServiceType = "_clipnest._tcp"
     public static let storeFileName = "clips-v1.json"
+    public static let sqliteStoreFileName = "clips-v2.sqlite"
     public static let relayURLPlaceholder = "wss://your-relay.workers.dev"
 
     /// Local Debug-only default Relay URL injected via environment variable or `Config/Local.xcconfig`.
@@ -50,5 +51,11 @@ public enum AppGroupConfig {
         return fallbackDir
             .appendingPathComponent("ClipNest", isDirectory: true)
             .appendingPathComponent(storeFileName)
+    }
+
+    public static func sharedSQLiteStoreURL() -> URL {
+        sharedStoreURL()
+            .deletingLastPathComponent()
+            .appendingPathComponent(sqliteStoreFileName)
     }
 }
