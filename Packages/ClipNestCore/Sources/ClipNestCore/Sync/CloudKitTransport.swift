@@ -113,6 +113,10 @@ private final class SyncEngineDelegateBridge: CKSyncEngineDelegate, @unchecked S
 public actor CloudKitTransport: SyncTransport {
     public nonisolated let channel: SyncChannelKind = .cloudKit
 
+    private static let kvsKeyPrefix = "clipnest.env.v1."
+    private static let maxKVSEnvelopes = 14
+    private static let maxSingleEnvelopeBytes = 420 * 1024
+    private static let maxTotalKVSBytes = 780 * 1024
     private static let autoCleanupInterval: TimeInterval = 15 * 60
     private static let sendsBeforeAutoCleanup = 10
     private static let accountRecheckInterval: TimeInterval = 30
@@ -210,7 +214,7 @@ public actor CloudKitTransport: SyncTransport {
     }
 
     public func isAvailable() async -> Bool {
-        isStarted && cloudKitAvailable && syncEngine != nil
+        isStarted
     }
 
     public func currentCleanupPolicy() async -> ICloudCleanupPolicy {
@@ -273,9 +277,12 @@ public actor CloudKitTransport: SyncTransport {
     }
 
     public func diagnostics() async -> ICloudDiagnostics {
-        ICloudDiagnostics(
+        let kvsCount = kvs.dictionaryRepresentation.keys.reduce(into: 0) { count, key in
+            if key.hasPrefix(Self.kvsKeyPrefix) { count += 1 }
+        }
+        return ICloudDiagnostics(
             accountStatus: accountStatusText,
-            kvsKeyCount: 0,
+            kvsKeyCount: kvsCount,
             cloudKitAvailable: cloudKitAvailable,
             lastUploadTime: lastUploadTime,
             lastUploadResult: lastUploadResult,
@@ -305,14 +312,15 @@ public actor CloudKitTransport: SyncTransport {
         }
 
         let kvsSynced = kvs.synchronize()
+        let hasUbiquityToken = FileManager.default.ubiquityIdentityToken != nil
         await refreshAccountStatusIfNeeded(force: true, kvsSynced: kvsSynced)
 
-        guard cloudKitAvailable else {
+        guard cloudKitAvailable || hasUbiquityToken || kvsSynced else {
             isStarted = false
             throw SyncTransportError.notConnected
         }
 
-        if syncEngine == nil {
+        if cloudKitAvailable, syncEngine == nil {
             let savedState = Self.loadStateSerialization(
                 containerIdentifier: containerIdentifier,
                 defaults: changeTokenDefaults
@@ -321,10 +329,11 @@ public actor CloudKitTransport: SyncTransport {
         }
 
         isStarted = true
-        iCloudLogger.info("iCloud CKSyncEngine transport started: \(self.accountStatusText, privacy: .public)")
+        iCloudLogger.info("iCloud hybrid transport started (KVS + CKSyncEngine): \(self.accountStatusText, privacy: .public)")
 
         _ = await syncCleanupPolicyFromICloud()
         _ = await syncRelayURLFromICloud()
+        ingestKVSEnvelopes(emitAll: false)
         scheduleAutoCleanupIfNeeded(force: false)
     }
 
@@ -359,8 +368,52 @@ public actor CloudKitTransport: SyncTransport {
         stream = nil
     }
 
-    /// Deprecated compatibility shim: clipboard envelopes are no longer stored in `NSUbiquitousKeyValueStore`.
-    @available(*, deprecated, message: "Clipboard envelopes are now synced via CloudKit CKSyncEngine; NSUbiquitousKeyValueStore is reserved for settings only.")
+    /// Computes which KVS keys should be removed given both Apple's hard KVS safety budget
+    /// (max 14 keys / 780 KiB) and the user's optional `ICloudCleanupPolicy`.
+    internal static func keysToPruneFromKVS(
+        entries: [(key: String, sentAt: Date, size: Int)],
+        policy: ICloudCleanupPolicy,
+        now: Date = Date()
+    ) -> [String] {
+        var keysToDelete: [String] = []
+        var surviving: [(key: String, sentAt: Date, size: Int)] = []
+
+        if let cutoff = policy.cutoffDate(relativeTo: now) {
+            for entry in entries {
+                if entry.sentAt < cutoff {
+                    keysToDelete.append(entry.key)
+                } else {
+                    surviving.append(entry)
+                }
+            }
+        } else {
+            surviving = entries
+        }
+
+        surviving.sort { $0.sentAt > $1.sentAt }
+
+        let effectiveMaxCount: Int = switch policy.mode {
+        case .byCount:
+            min(maxKVSEnvelopes, policy.maxCount)
+        case .off, .byDays:
+            maxKVSEnvelopes
+        }
+
+        var totalBytes = 0
+        for (index, entry) in surviving.enumerated() {
+            let overCount = index >= effectiveMaxCount
+            let overBytes = index > 0 && (totalBytes + entry.size > maxTotalKVSBytes)
+            if overCount || overBytes {
+                keysToDelete.append(entry.key)
+            } else {
+                totalBytes += entry.size
+            }
+        }
+        return keysToDelete
+    }
+
+    /// Zero-schema instant push via `NSUbiquitousKeyValueStore` (works in TestFlight/Production
+    /// even before CloudKit Dashboard Production schema is deployed, and for App Intents/Extensions).
     @discardableResult
     public static func publishEnvelopeToKVS(
         _ envelope: SyncEnvelope,
@@ -368,16 +421,62 @@ public actor CloudKitTransport: SyncTransport {
         cleanupPolicy: ICloudCleanupPolicy = .disabled,
         now: Date = Date()
     ) -> Bool {
-        false
+        let enc = JSONEncoder()
+        enc.dateEncodingStrategy = .iso8601
+        guard let encoded = try? enc.encode(envelope),
+              encoded.count <= maxSingleEnvelopeBytes else {
+            return false
+        }
+        let key = kvsKeyPrefix + envelope.messageID.uuidString.lowercased()
+        keyValueStore.set(encoded, forKey: key)
+
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        let dict = keyValueStore.dictionaryRepresentation
+        var entries: [(key: String, sentAt: Date, size: Int)] = []
+        for (k, value) in dict where k.hasPrefix(kvsKeyPrefix) {
+            guard let data = value as? Data else {
+                keyValueStore.removeObject(forKey: k)
+                continue
+            }
+            let sentAt = (try? dec.decode(SyncEnvelope.self, from: data))?.sentAt ?? .distantPast
+            entries.append((key: k, sentAt: sentAt, size: data.count))
+        }
+        let keysToDelete = keysToPruneFromKVS(entries: entries, policy: cleanupPolicy, now: now)
+        for obsoleteKey in keysToDelete {
+            keyValueStore.removeObject(forKey: obsoleteKey)
+        }
+        return keyValueStore.synchronize()
     }
 
-    /// Deprecated compatibility shim: clipboard envelopes are no longer read from `NSUbiquitousKeyValueStore`.
-    @available(*, deprecated, message: "Clipboard envelopes are now synced via CloudKit CKSyncEngine; NSUbiquitousKeyValueStore is reserved for settings only.")
+    /// Zero-schema instant pull via `NSUbiquitousKeyValueStore`.
     public static func readEnvelopesFromKVS(
         limit: Int = 20,
         keyValueStore: NSUbiquitousKeyValueStore = .default
     ) -> [SyncEnvelope] {
-        []
+        _ = keyValueStore.synchronize()
+        let dec = JSONDecoder()
+        dec.dateDecodingStrategy = .iso8601
+        let dict = keyValueStore.dictionaryRepresentation
+        var envelopes: [SyncEnvelope] = []
+        for (key, value) in dict where key.hasPrefix(kvsKeyPrefix) {
+            guard let data = value as? Data,
+                  let env = try? dec.decode(SyncEnvelope.self, from: data) else {
+                continue
+            }
+            envelopes.append(env)
+        }
+        return Array(envelopes.sorted { $0.sentAt > $1.sentAt }.prefix(limit))
+    }
+
+    private func ingestKVSEnvelopes(emitAll: Bool) {
+        let envelopes = Self.readEnvelopesFromKVS(limit: Self.maxKVSEnvelopes, keyValueStore: kvs)
+        for env in envelopes {
+            fetchedEnvelopesByID[env.messageID] = env
+            if emitAll || seenMessageIDs.insert(env.messageID).inserted {
+                continuation?.yield(env)
+            }
+        }
     }
 
     public func send(_ envelope: SyncEnvelope) async throws {
@@ -387,22 +486,41 @@ public actor CloudKitTransport: SyncTransport {
             throw SyncTransportError.notConnected
         }
 
+        // Fast zero-schema path: publish bounded envelopes to iCloud KVS so TestFlight/Production
+        // syncs instantaneously even if CloudKit Production schema has not been deployed yet.
+        let kvsDelivered = Self.publishEnvelopeToKVS(
+            envelope,
+            keyValueStore: kvs,
+            cleanupPolicy: cleanupPolicy
+        )
+        seenMessageIDs.insert(envelope.messageID)
+
         if !cloudKitAvailable {
             await refreshAccountStatusIfNeeded(force: false)
         }
+
         guard cloudKitAvailable, let engine = syncEngine else {
+            if kvsDelivered {
+                lastUploadTime = Date()
+                lastUploadResult = "已通过 iCloud KVS 同步"
+                return
+            }
             lastUploadTime = Date()
             lastUploadResult = "失败：CloudKit 未就绪（\(accountStatusText)）"
             throw SyncTransportError.notConnected
         }
-        guard !isCloudKitCircuitCurrentlyOpen(forceRetry: false) else {
+        if isCloudKitCircuitCurrentlyOpen(forceRetry: false) {
+            if kvsDelivered {
+                lastUploadTime = Date()
+                lastUploadResult = "已通过 iCloud KVS 同步（CloudKit 冷却中）"
+                return
+            }
             lastUploadTime = Date()
             lastUploadResult = "失败：CloudKit 容器暂不可用（熔断冷却中）"
             throw SyncTransportError.sendFailed(lastUploadResult)
         }
 
         let recordID = CKRecord.ID(recordName: envelope.messageID.uuidString, zoneID: Self.customZoneID)
-        seenMessageIDs.insert(envelope.messageID)
         pendingOutgoingEnvelopes[recordID] = envelope
         knownRecordTimestamps[recordID] = envelope.sentAt
         lastSendErrorByRecordID.removeValue(forKey: recordID)
@@ -417,15 +535,26 @@ public actor CloudKitTransport: SyncTransport {
         } catch {
             if Self.isServerRejected(error) {
                 cloudKitCircuitOpenedAt = Date()
+                if kvsDelivered {
+                    lastUploadTime = Date()
+                    lastUploadResult = "已通过 iCloud KVS 同步（CloudKit 生产 Schema 待部署）"
+                    return
+                }
             }
             let desc = Self.shortError(error)
             lastUploadTime = Date()
-            lastUploadResult = "CKSyncEngine 上传失败(\(desc))"
+            lastUploadResult = kvsDelivered ? "已通过 iCloud KVS 同步（CloudKit: \(desc)）" : "CKSyncEngine 上传失败(\(desc))"
             iCloudLogger.warning("CKSyncEngine sendChanges failed: \(error.localizedDescription, privacy: .public)")
+            if kvsDelivered { return }
             throw SyncTransportError.sendFailed(lastUploadResult)
         }
 
         if let sendError = lastSendErrorByRecordID.removeValue(forKey: recordID) {
+            if kvsDelivered {
+                lastUploadTime = Date()
+                lastUploadResult = "已通过 iCloud KVS 同步（CloudKit 降级）"
+                return
+            }
             throw SyncTransportError.sendFailed(sendError)
         }
     }
@@ -463,12 +592,20 @@ public actor CloudKitTransport: SyncTransport {
         _ = await syncCleanupPolicyFromICloud()
         _ = await syncRelayURLFromICloud()
 
+        // Always pull zero-schema iCloud KVS envelopes first so TestFlight/Production works
+        // even if CloudKit Production schema has not been deployed yet.
+        let kvsEnvelopes = Self.readEnvelopesFromKVS(limit: max(limit, Self.maxKVSEnvelopes), keyValueStore: kvs)
+        for env in kvsEnvelopes {
+            fetchedEnvelopesByID[env.messageID] = env
+        }
+
         if !cloudKitAvailable {
             await refreshAccountStatusIfNeeded(force: userInitiated, kvsSynced: kvsSyncOK)
         }
 
         var fetchedCount = 0
         var ckErrorText: String?
+        var ckServerRejected = false
         let circuitOpen = isCloudKitCircuitCurrentlyOpen(forceRetry: userInitiated)
 
         if cloudKitAvailable, !circuitOpen, let engine = syncEngine {
@@ -488,13 +625,14 @@ public actor CloudKitTransport: SyncTransport {
             } catch {
                 if Self.isServerRejected(error) {
                     cloudKitCircuitOpenedAt = Date()
+                    ckServerRejected = true
                 }
                 ckErrorText = Self.shortError(error)
                 iCloudLogger.warning("CKSyncEngine fetchChanges failed: \(error.localizedDescription, privacy: .public)")
             }
 
             // Opportunistically flush any pending outgoing records or zone saves.
-            if !engine.state.pendingRecordZoneChanges.isEmpty || !engine.state.pendingDatabaseChanges.isEmpty {
+            if !ckServerRejected, (!engine.state.pendingRecordZoneChanges.isEmpty || !engine.state.pendingDatabaseChanges.isEmpty) {
                 try? await engine.sendChanges(CKSyncEngine.SendChangesOptions(scope: .all))
             }
         } else if !cloudKitAvailable {
@@ -507,13 +645,19 @@ public actor CloudKitTransport: SyncTransport {
                 .prefix(max(0, limit))
         )
 
+        // When CloudKit Production rejects schema creation (CKError 15) but KVS is active,
+        // treat KVS as healthy primary sync and suppress scary CKError 15 banner.
+        let effectiveCloudKitError: String? = (ckServerRejected && kvsSyncOK) ? nil : ckErrorText
+
         lastPullTime = Date()
-        if let ckErrorText {
-            lastPullResult = "CKSyncEngine 失败(\(ckErrorText))"
-        } else if fetchedCount > 0 {
-            lastPullResult = "CKSyncEngine 增量拉取 \(fetchedCount) 条"
+        if let effectiveCloudKitError {
+            lastPullResult = "KVS \(kvsEnvelopes.count) 条 · CKSyncEngine 失败(\(effectiveCloudKitError))"
+        } else if ckServerRejected {
+            lastPullResult = "iCloud KVS \(kvsEnvelopes.count) 条（CloudKit 生产 Schema 待部署）"
+        } else if fetchedCount > 0 || !kvsEnvelopes.isEmpty {
+            lastPullResult = "iCloud 拉取 \(result.count) 条（KVS \(kvsEnvelopes.count) / CK \(fetchedCount)）"
         } else {
-            lastPullResult = "CKSyncEngine 已最新"
+            lastPullResult = "iCloud 已最新"
         }
         iCloudLogger.info("iCloud pull result: \(self.lastPullResult, privacy: .public)")
 
@@ -521,10 +665,10 @@ public actor CloudKitTransport: SyncTransport {
 
         return ICloudPullReport(
             envelopes: result,
-            kvsCount: 0,
+            kvsCount: kvsEnvelopes.count,
             cloudKitCount: fetchedCount,
             kvsSyncOK: kvsSyncOK,
-            cloudKitError: ckErrorText
+            cloudKitError: effectiveCloudKitError
         )
     }
 
@@ -934,13 +1078,18 @@ public actor CloudKitTransport: SyncTransport {
             ICloudRelayURLSync.iCloudKVSKey,
         ]
         let touchesSettings = changedKeys.isEmpty || changedKeys.contains(where: { settingsKeys.contains($0) })
-        guard touchesSettings else { return }
+        let touchesEnvelopes = changedKeys.isEmpty || changedKeys.contains(where: { $0.hasPrefix(Self.kvsKeyPrefix) })
 
         if reason == NSUbiquitousKeyValueStoreAccountChange {
             await refreshAccountStatusIfNeeded(force: true)
         }
-        _ = await syncCleanupPolicyFromICloud()
-        _ = await syncRelayURLFromICloud()
+        if touchesSettings {
+            _ = await syncCleanupPolicyFromICloud()
+            _ = await syncRelayURLFromICloud()
+        }
+        if touchesEnvelopes {
+            ingestKVSEnvelopes(emitAll: false)
+        }
     }
 
     // MARK: - Record Encoding / Decoding (Inline + CKAsset)

@@ -370,12 +370,14 @@ public actor SQLiteClipStore: ClipStore {
                 PRAGMA synchronous=NORMAL;
                 PRAGMA temp_store=MEMORY;
                 PRAGMA cache_size=-8000;
-                PRAGMA mmap_size=67108864;
                 """)
+            // Best-effort mmap: some macOS/iOS sandboxed App Group containers restrict mmap on shared DB files.
+            _ = try? execWithRetry(opened, sql: "PRAGMA mmap_size=67108864;")
 
             let schemaVersion = try querySingleInt64(opened, sql: "PRAGMA user_version;") ?? 0
             if schemaVersion < Int64(Self.currentSchemaVersion) {
-                try execWithRetry(opened, sql: "PRAGMA journal_mode=WAL;")
+                // Best-effort WAL mode: fall back cleanly if a restricted container rejects -shm creation.
+                _ = try? execWithRetry(opened, sql: "PRAGMA journal_mode=WAL;")
                 try createSchemaAndMigrateIfNeeded(opened)
             }
         } catch {
@@ -484,7 +486,8 @@ public actor SQLiteClipStore: ClipStore {
         do {
             data = try Data(contentsOf: legacyJSONURL)
         } catch {
-            throw SQLiteClipStoreError.migrationFailed("Failed reading legacy JSON: \(error.localizedDescription)")
+            try setMetaLocked(key: migratedKey, value: "read_error", db: db)
+            return
         }
 
         if data.isEmpty {
@@ -495,10 +498,23 @@ public actor SQLiteClipStore: ClipStore {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let decodedItems: [ClipItem]
-        do {
-            decodedItems = try decoder.decode([ClipItem].self, from: data)
-        } catch {
-            throw SQLiteClipStoreError.migrationFailed("Failed decoding legacy JSON: \(error.localizedDescription)")
+        if let batch = try? decoder.decode([ClipItem].self, from: data) {
+            decodedItems = batch
+        } else if let rawArray = (try? JSONSerialization.jsonObject(with: data)) as? [Any] {
+            var rescued: [ClipItem] = []
+            rescued.reserveCapacity(rawArray.count)
+            for element in rawArray {
+                guard JSONSerialization.isValidJSONObject(element),
+                      let itemData = try? JSONSerialization.data(withJSONObject: element),
+                      let item = try? decoder.decode(ClipItem.self, from: itemData) else {
+                    continue
+                }
+                rescued.append(item)
+            }
+            decodedItems = rescued
+        } else {
+            try setMetaLocked(key: migratedKey, value: "decode_error", db: db)
+            return
         }
 
         // Deduplicate by UUID keeping the newest version, and skip excluded secrets.
