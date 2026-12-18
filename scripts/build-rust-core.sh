@@ -12,6 +12,7 @@ XCFRAMEWORK="$OUT_DIR/ClipNestCoreFFI.xcframework"
 
 TARGETS=(
     "aarch64-apple-darwin"
+    "x86_64-apple-darwin"
     "aarch64-apple-ios"
     "aarch64-apple-ios-sim"
     "x86_64-apple-ios"
@@ -37,10 +38,16 @@ done
 popd >/dev/null
 
 STAGING_HEADERS="$(mktemp -d)"
+MAC_FAT_DIR="$(mktemp -d)"
 SIM_FAT_DIR="$(mktemp -d)"
-trap 'rm -rf "$STAGING_HEADERS" "$SIM_FAT_DIR"' EXIT
+trap 'rm -rf "$STAGING_HEADERS" "$MAC_FAT_DIR" "$SIM_FAT_DIR"' EXIT
 cp "$HEADERS_DIR/clipnest_core.h" "$STAGING_HEADERS/"
 cp "$HEADERS_DIR/module.modulemap" "$STAGING_HEADERS/"
+
+lipo -create \
+    "$RUST_DIR/target/aarch64-apple-darwin/release/libclipnest_ffi.a" \
+    "$RUST_DIR/target/x86_64-apple-darwin/release/libclipnest_ffi.a" \
+    -output "$MAC_FAT_DIR/libclipnest_ffi.a"
 
 lipo -create \
     "$RUST_DIR/target/aarch64-apple-ios-sim/release/libclipnest_ffi.a" \
@@ -52,7 +59,7 @@ rm -rf "$XCFRAMEWORK"
 
 echo "==> Packaging $XCFRAMEWORK..."
 xcodebuild -create-xcframework \
-    -library "$RUST_DIR/target/aarch64-apple-darwin/release/libclipnest_ffi.a" \
+    -library "$MAC_FAT_DIR/libclipnest_ffi.a" \
     -headers "$STAGING_HEADERS" \
     -library "$RUST_DIR/target/aarch64-apple-ios/release/libclipnest_ffi.a" \
     -headers "$STAGING_HEADERS" \
