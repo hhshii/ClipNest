@@ -126,6 +126,10 @@ public actor SyncCoordinator {
     /// envelopes always stay safely below Cloudflare Workers' 1 MiB WebSocket message cap.
     public static let inlineRelayThresholdBytes = 384 * 1024
 
+    /// Maximum image payload size synced through iCloud CloudKit (`CKAsset` offloads payloads > 256 KiB;
+    /// KVS fast path automatically skips envelopes > 420 KiB).
+    public static let maxCloudKitImageBytes = 10 * 1024 * 1024
+
     public let deviceID: String
     public let deviceName: String
 
@@ -460,10 +464,10 @@ public actor SyncCoordinator {
             guard await cloud.isAvailable(), storedItem.canUseContent() else {
                 return (false, "iCloud 未就绪")
             }
-            // Inline images <= 280 KiB directly for iCloud-only mode so small screenshots sync cleanly.
+            // Sync images up to 10 MiB via CloudKit CKAsset (small images <= 420 KiB also use KVS fast path).
             guard kind == .image else { return (false, "视频暂不走 iCloud") }
-            guard data.count <= 280 * 1024 else {
-                return (false, "图片超 280KB 暂不走 iCloud")
+            guard data.count <= Self.maxCloudKitImageBytes else {
+                return (false, "图片超 10MB 暂不走 iCloud")
             }
             var cloudItem = storedItem
             cloudItem.payloadData = data

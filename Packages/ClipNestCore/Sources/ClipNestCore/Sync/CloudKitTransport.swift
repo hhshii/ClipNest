@@ -67,6 +67,7 @@ public struct ICloudCleanupReport: Equatable, Sendable {
 public struct ICloudPullReport: Sendable {
     public let envelopes: [SyncEnvelope]
     public let kvsCount: Int
+    public let newKVSCount: Int
     public let cloudKitCount: Int
     public let kvsSyncOK: Bool
     public let cloudKitError: String?
@@ -74,12 +75,14 @@ public struct ICloudPullReport: Sendable {
     public init(
         envelopes: [SyncEnvelope],
         kvsCount: Int,
+        newKVSCount: Int = 0,
         cloudKitCount: Int,
         kvsSyncOK: Bool,
         cloudKitError: String?
     ) {
         self.envelopes = envelopes
         self.kvsCount = kvsCount
+        self.newKVSCount = newKVSCount
         self.cloudKitCount = cloudKitCount
         self.kvsSyncOK = kvsSyncOK
         self.cloudKitError = cloudKitError
@@ -132,12 +135,18 @@ public actor CloudKitTransport: SyncTransport {
     private let kvs: NSUbiquitousKeyValueStore
     private let changeTokenDefaults: UserDefaults
     private let assetTempDirectory: URL
+    private let kvsEnvelopeReader: (@Sendable (Int) -> [SyncEnvelope])?
+    private let kvsSynchronizer: (@Sendable () -> Bool)?
+    private let accountStatusProvider: (@Sendable () async throws -> CKAccountStatus)?
+    private let testSyncEngineConfigurator: (@Sendable (CKSyncEngine.State.Serialization?) -> Void)?
+    private let skipSettingsReconcileForTesting: Bool
 
     private var isStarted = false
     private var cloudKitAvailable = false
     private var lastAccountCheckTime: Date?
     private var cloudKitCircuitOpenedAt: Date?
     private var customZoneEnsured = false
+    private var testSyncEngineConfigured = false
     private var seenMessageIDs: Set<UUID> = []
     private var kvsObserver: NSObjectProtocol?
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
@@ -187,6 +196,36 @@ public actor CloudKitTransport: SyncTransport {
         self.lastCleanupResult = cleanupPolicy.isEnabled ? "等待执行" : "已关闭"
         self.assetTempDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("clipnest-ck-assets", isDirectory: true)
+        self.kvsEnvelopeReader = nil
+        self.kvsSynchronizer = nil
+        self.accountStatusProvider = nil
+        self.testSyncEngineConfigurator = nil
+        self.skipSettingsReconcileForTesting = false
+    }
+
+    internal init(
+        containerIdentifier: String = AppGroupConfig.iCloudContainerID,
+        keyValueStore: NSUbiquitousKeyValueStore = .default,
+        cleanupPolicy: ICloudCleanupPolicy = .disabled,
+        changeTokenDefaults: UserDefaults = .standard,
+        kvsEnvelopeReader: (@Sendable (Int) -> [SyncEnvelope])? = nil,
+        kvsSynchronizer: (@Sendable () -> Bool)? = nil,
+        accountStatusProvider: (@Sendable () async throws -> CKAccountStatus)? = nil,
+        testSyncEngineConfigurator: (@Sendable (CKSyncEngine.State.Serialization?) -> Void)? = nil,
+        skipSettingsReconcileForTesting: Bool = true
+    ) {
+        self.containerIdentifier = containerIdentifier
+        self.kvs = keyValueStore
+        self.changeTokenDefaults = changeTokenDefaults
+        self.cleanupPolicy = cleanupPolicy
+        self.lastCleanupResult = cleanupPolicy.isEnabled ? "等待执行" : "已关闭"
+        self.assetTempDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipnest-ck-assets", isDirectory: true)
+        self.kvsEnvelopeReader = kvsEnvelopeReader
+        self.kvsSynchronizer = kvsSynchronizer
+        self.accountStatusProvider = accountStatusProvider
+        self.testSyncEngineConfigurator = testSyncEngineConfigurator
+        self.skipSettingsReconcileForTesting = skipSettingsReconcileForTesting
     }
 
     public static func clearStoredChangeToken(
@@ -209,7 +248,13 @@ public actor CloudKitTransport: SyncTransport {
             await syncEngine?.cancelOperations()
             syncEngine = nil
             delegateBridge = nil
-            configureSyncEngine(stateSerialization: nil)
+            testSyncEngineConfigured = false
+            if let configurator = testSyncEngineConfigurator {
+                testSyncEngineConfigured = true
+                configurator(nil)
+            } else {
+                configureSyncEngine(stateSerialization: nil)
+            }
         }
     }
 
@@ -311,7 +356,7 @@ public actor CloudKitTransport: SyncTransport {
             }
         }
 
-        let kvsSynced = kvs.synchronize()
+        let kvsSynced = synchronizeKVS()
         let hasUbiquityToken = FileManager.default.ubiquityIdentityToken != nil
         await refreshAccountStatusIfNeeded(force: true, kvsSynced: kvsSynced)
 
@@ -320,19 +365,14 @@ public actor CloudKitTransport: SyncTransport {
             throw SyncTransportError.notConnected
         }
 
-        if cloudKitAvailable, syncEngine == nil {
-            let savedState = Self.loadStateSerialization(
-                containerIdentifier: containerIdentifier,
-                defaults: changeTokenDefaults
-            )
-            configureSyncEngine(stateSerialization: savedState)
-        }
-
         isStarted = true
+        ensureSyncEngineConfiguredIfNeeded()
         iCloudLogger.info("iCloud hybrid transport started (KVS + CKSyncEngine): \(self.accountStatusText, privacy: .public)")
 
-        _ = await syncCleanupPolicyFromICloud()
-        _ = await syncRelayURLFromICloud()
+        if !skipSettingsReconcileForTesting {
+            _ = await syncCleanupPolicyFromICloud()
+            _ = await syncRelayURLFromICloud()
+        }
         ingestKVSEnvelopes(emitAll: false)
         scheduleAutoCleanupIfNeeded(force: false)
     }
@@ -343,6 +383,7 @@ public actor CloudKitTransport: SyncTransport {
         lastAccountCheckTime = nil
         cloudKitCircuitOpenedAt = nil
         customZoneEnsured = false
+        testSyncEngineConfigured = false
         accountStatusText = "已关闭"
 
         inFlightPullTask?.cancel()
@@ -469,14 +510,108 @@ public actor CloudKitTransport: SyncTransport {
         return Array(envelopes.sorted { $0.sentAt > $1.sentAt }.prefix(limit))
     }
 
-    private func ingestKVSEnvelopes(emitAll: Bool) {
-        let envelopes = Self.readEnvelopesFromKVS(limit: Self.maxKVSEnvelopes, keyValueStore: kvs)
-        for env in envelopes {
-            fetchedEnvelopesByID[env.messageID] = env
-            if emitAll || seenMessageIDs.insert(env.messageID).inserted {
-                continuation?.yield(env)
+    /// Returns `true` when `userInfo` contains a valid CloudKit remote notification payload.
+    public nonisolated static func isCloudKitRemoteNotification(_ userInfo: [AnyHashable: Any]) -> Bool {
+        CKNotification(fromRemoteNotificationDictionary: userInfo) != nil
+    }
+
+    /// Direct one-shot CloudKit private-zone publish for short-lived processes
+    /// (`SaveClipboardIntent`, `ShareViewController`) that cannot host a long-lived `CKSyncEngine`.
+    @discardableResult
+    public static func publishEnvelopeToCloudKit(
+        _ envelope: SyncEnvelope,
+        containerIdentifier: String = AppGroupConfig.iCloudContainerID
+    ) async -> Bool {
+        let container = CKContainer(identifier: containerIdentifier)
+        do {
+            let status = try await container.accountStatus()
+            guard status == .available else { return false }
+        } catch {
+            iCloudLogger.warning("Direct CloudKit accountStatus failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+
+        let built: (record: CKRecord, tempAssetURL: URL?)
+        do {
+            built = try Self.makeRecord(for: envelope)
+        } catch {
+            iCloudLogger.warning("Direct CloudKit makeRecord failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+        defer {
+            if let tempAssetURL = built.tempAssetURL {
+                try? FileManager.default.removeItem(at: tempAssetURL)
             }
         }
+
+        let database = container.privateCloudDatabase
+        do {
+            _ = try await database.save(built.record)
+            return true
+        } catch {
+            guard Self.isZoneNotFound(error) else {
+                iCloudLogger.warning("Direct CloudKit save failed: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
+            do {
+                _ = try await database.save(CKRecordZone(zoneID: customZoneID))
+                _ = try await database.save(built.record)
+                return true
+            } catch {
+                iCloudLogger.warning("Direct CloudKit zone/save retry failed: \(error.localizedDescription, privacy: .public)")
+                return false
+            }
+        }
+    }
+
+    /// Handles a CloudKit remote notification by pulling recent changes and returning `true`
+    /// if any new unseen envelopes arrived from either CloudKit or KVS.
+    @discardableResult
+    public func handleRemoteNotification() async -> Bool {
+        guard isStarted else { return false }
+        do {
+            let report = try await pullRecentWithReport(limit: 20, userInitiated: false)
+            return report.cloudKitCount > 0 || report.newKVSCount > 0
+        } catch {
+            iCloudLogger.warning("Remote notification pull failed: \(error.localizedDescription, privacy: .public)")
+            return false
+        }
+    }
+
+    private func synchronizeKVS() -> Bool {
+        if let synchronizer = kvsSynchronizer {
+            return synchronizer()
+        }
+        return kvs.synchronize()
+    }
+
+    private func readKVSEnvelopes(limit: Int) -> [SyncEnvelope] {
+        if let reader = kvsEnvelopeReader {
+            return Array(reader(limit).sorted { $0.sentAt > $1.sentAt }.prefix(max(0, limit)))
+        }
+        return Self.readEnvelopesFromKVS(limit: limit, keyValueStore: kvs)
+    }
+
+    @discardableResult
+    private func deliverKVSEnvelopes(_ envelopes: [SyncEnvelope], emitAll: Bool) -> Int {
+        var newCount = 0
+        for env in envelopes.sorted(by: { $0.sentAt < $1.sentAt }) {
+            cacheFetchedEnvelope(env)
+            if emitAll {
+                seenMessageIDs.insert(env.messageID)
+                continuation?.yield(env)
+                newCount += 1
+            } else if seenMessageIDs.insert(env.messageID).inserted {
+                continuation?.yield(env)
+                newCount += 1
+            }
+        }
+        return newCount
+    }
+
+    private func ingestKVSEnvelopes(emitAll: Bool) {
+        let envelopes = readKVSEnvelopes(limit: Self.maxKVSEnvelopes)
+        _ = deliverKVSEnvelopes(envelopes, emitAll: emitAll)
     }
 
     public func send(_ envelope: SyncEnvelope) async throws {
@@ -498,6 +633,7 @@ public actor CloudKitTransport: SyncTransport {
         if !cloudKitAvailable {
             await refreshAccountStatusIfNeeded(force: false)
         }
+        ensureSyncEngineConfiguredIfNeeded()
 
         guard cloudKitAvailable, let engine = syncEngine else {
             if kvsDelivered {
@@ -588,20 +724,21 @@ public actor CloudKitTransport: SyncTransport {
             throw SyncTransportError.notConnected
         }
 
-        let kvsSyncOK = kvs.synchronize()
-        _ = await syncCleanupPolicyFromICloud()
-        _ = await syncRelayURLFromICloud()
+        let kvsSyncOK = synchronizeKVS()
+        if !skipSettingsReconcileForTesting {
+            _ = await syncCleanupPolicyFromICloud()
+            _ = await syncRelayURLFromICloud()
+        }
 
         // Always pull zero-schema iCloud KVS envelopes first so TestFlight/Production works
         // even if CloudKit Production schema has not been deployed yet.
-        let kvsEnvelopes = Self.readEnvelopesFromKVS(limit: max(limit, Self.maxKVSEnvelopes), keyValueStore: kvs)
-        for env in kvsEnvelopes {
-            fetchedEnvelopesByID[env.messageID] = env
-        }
+        let kvsEnvelopes = readKVSEnvelopes(limit: max(limit, Self.maxKVSEnvelopes))
+        let newKVSCount = deliverKVSEnvelopes(kvsEnvelopes, emitAll: false)
 
         if !cloudKitAvailable {
             await refreshAccountStatusIfNeeded(force: userInitiated, kvsSynced: kvsSyncOK)
         }
+        ensureSyncEngineConfiguredIfNeeded()
 
         var fetchedCount = 0
         var ckErrorText: String?
@@ -666,6 +803,7 @@ public actor CloudKitTransport: SyncTransport {
         return ICloudPullReport(
             envelopes: result,
             kvsCount: kvsEnvelopes.count,
+            newKVSCount: newKVSCount,
             cloudKitCount: fetchedCount,
             kvsSyncOK: kvsSyncOK,
             cloudKitError: effectiveCloudKitError
@@ -693,6 +831,9 @@ public actor CloudKitTransport: SyncTransport {
 
         var deletedCK = 0
         var ckErrorText: String?
+        if isStarted, cloudKitAvailable {
+            ensureSyncEngineConfiguredIfNeeded()
+        }
         if isStarted, cloudKitAvailable, !isCloudKitCircuitCurrentlyOpen(forceRetry: false), let engine = syncEngine {
             do {
                 if knownRecordTimestamps.isEmpty {
@@ -751,6 +892,25 @@ public actor CloudKitTransport: SyncTransport {
     }
 
     // MARK: - CKSyncEngine Configuration & Delegate Handling
+
+    private func ensureSyncEngineConfiguredIfNeeded() {
+        guard cloudKitAvailable, syncEngine == nil else { return }
+        if let configurator = testSyncEngineConfigurator {
+            guard !testSyncEngineConfigured else { return }
+            let savedState = Self.loadStateSerialization(
+                containerIdentifier: containerIdentifier,
+                defaults: changeTokenDefaults
+            )
+            testSyncEngineConfigured = true
+            configurator(savedState)
+            return
+        }
+        let savedState = Self.loadStateSerialization(
+            containerIdentifier: containerIdentifier,
+            defaults: changeTokenDefaults
+        )
+        configureSyncEngine(stateSerialization: savedState)
+    }
 
     private func configureSyncEngine(stateSerialization: CKSyncEngine.State.Serialization?) {
         let database = CKContainer(identifier: containerIdentifier).privateCloudDatabase
@@ -882,6 +1042,7 @@ public actor CloudKitTransport: SyncTransport {
             cloudKitAvailable = true
             cloudKitCircuitOpenedAt = nil
             accountStatusText = "CloudKit 可用 · CKSyncEngine"
+            ensureSyncEngineConfiguredIfNeeded()
             syncEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: Self.customZoneID))])
             iCloudLogger.info("CKSyncEngine account signed in")
 
@@ -908,6 +1069,7 @@ public actor CloudKitTransport: SyncTransport {
             serverRecordOverrides.removeAll()
             cleanupAllPendingAssets()
             Self.clearStoredChangeToken(containerIdentifier: containerIdentifier, defaults: changeTokenDefaults)
+            ensureSyncEngineConfiguredIfNeeded()
             syncEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: Self.customZoneID))])
             accountStatusText = "CloudKit 账户已切换"
             iCloudLogger.info("CKSyncEngine account switched")
@@ -1240,7 +1402,12 @@ public actor CloudKitTransport: SyncTransport {
     ) async {
         let now = Date()
         if !force {
-            if cloudKitAvailable { return }
+            if cloudKitAvailable {
+                if isStarted {
+                    ensureSyncEngineConfiguredIfNeeded()
+                }
+                return
+            }
             if let lastCheck = lastAccountCheckTime,
                now.timeIntervalSince(lastCheck) < Self.accountRecheckInterval {
                 return
@@ -1248,13 +1415,18 @@ public actor CloudKitTransport: SyncTransport {
         }
         lastAccountCheckTime = now
 
-        let effectiveKVSSynced = kvsSynced ?? kvs.synchronize()
+        let effectiveKVSSynced = kvsSynced ?? synchronizeKVS()
 
         var ckOK = false
         var ckStatusLabel = ""
         do {
-            let container = CKContainer(identifier: containerIdentifier)
-            let status = try await container.accountStatus()
+            let status: CKAccountStatus
+            if let provider = accountStatusProvider {
+                status = try await provider()
+            } else {
+                let container = CKContainer(identifier: containerIdentifier)
+                status = try await container.accountStatus()
+            }
             switch status {
             case .available:
                 ckOK = true
@@ -1276,6 +1448,9 @@ public actor CloudKitTransport: SyncTransport {
         }
         cloudKitAvailable = ckOK
         accountStatusText = "\(ckStatusLabel) · 设置同步 \(effectiveKVSSynced ? "就绪" : "未同步")"
+        if isStarted {
+            ensureSyncEngineConfiguredIfNeeded()
+        }
     }
 
     private func isCloudKitCircuitCurrentlyOpen(forceRetry: Bool, now: Date = Date()) -> Bool {
