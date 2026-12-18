@@ -842,10 +842,11 @@ final class MacAppViewModel {
         }
 
         Task {
+            await reload()
+            monitor.start()
             await startCurrentCoordinator()
             await reload()
             await refreshRuntimeStatus()
-            monitor.start()
             startStatusPolling()
         }
     }
@@ -1853,9 +1854,17 @@ final class MacAppViewModel {
     }
 
     func reload() async {
-        let recent = (try? await coordinator.recentItems(limit: 50)) ?? []
+        let recent: [ClipItem]
+        do {
+            recent = try await coordinator.recentItems(limit: 50)
+        } catch {
+            syncLogger.error("Failed to load recent items from store: \(String(describing: error), privacy: .public)")
+            setStatus("本地历史读取异常：\(error.localizedDescription)", tone: .warning)
+            recent = []
+        }
         let now = Date()
         var nextItems = recent.filter { $0.canUseContent(at: now) }
+        syncLogger.info("reload() loaded \(recent.count, privacy: .public) raw items, \(nextItems.count, privacy: .public) usable")
 
         // Anchor rows with an active deferred copy promotion so an interleaved reload
         // never jumps a copied row out from under the cursor mid-confirmation.
@@ -2246,6 +2255,7 @@ private struct MacMenuBarRootView: View {
         )
         .onAppear {
             viewModel.discardExpiredItems()
+            Task { await viewModel.reload() }
             viewModel.syncICloudSilentlyIfNeeded()
         }
         .task(id: expiration) {

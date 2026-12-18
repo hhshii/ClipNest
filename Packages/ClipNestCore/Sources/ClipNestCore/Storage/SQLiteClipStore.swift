@@ -1,5 +1,9 @@
 import Foundation
 import SQLite3
+#if canImport(OSLog)
+import OSLog
+private let sqliteStoreLogger = Logger(subsystem: "app.fawen.clipnest", category: "sqlite-store")
+#endif
 
 public enum SQLiteClipStoreError: Error, Equatable, Sendable {
     case openFailed(code: Int32, message: String)
@@ -371,14 +375,23 @@ public actor SQLiteClipStore: ClipStore {
                 PRAGMA temp_store=MEMORY;
                 PRAGMA cache_size=-8000;
                 """)
-            // Best-effort mmap: some macOS/iOS sandboxed App Group containers restrict mmap on shared DB files.
-            _ = try? execWithRetry(opened, sql: "PRAGMA mmap_size=67108864;")
+            // Disable mmap for App Group sandbox safety (8 MB page cache keeps the entire history in RAM).
+            _ = try? execWithRetry(opened, sql: "PRAGMA mmap_size=0;")
 
             let schemaVersion = try querySingleInt64(opened, sql: "PRAGMA user_version;") ?? 0
             if schemaVersion < Int64(Self.currentSchemaVersion) {
                 // Best-effort WAL mode: fall back cleanly if a restricted container rejects -shm creation.
                 _ = try? execWithRetry(opened, sql: "PRAGMA journal_mode=WAL;")
                 try createSchemaAndMigrateIfNeeded(opened)
+            } else {
+                // Upgrade recovery: if an earlier build initialized an empty clips-v2.sqlite before
+                // clips-v1.json was migrated (or after a transient read/decode failure), retry migration.
+                let hasAnyRow = (try? querySingleInt64(opened, sql: "SELECT EXISTS(SELECT 1 FROM clips LIMIT 1);")) ?? 1
+                if hasAnyRow == 0, FileManager.default.fileExists(atPath: legacyJSONURL.path) {
+                    try? withWriteTransaction(opened) {
+                        try migrateLegacyJSONIfNeededLocked(opened, allowRetryIfEmpty: true)
+                    }
+                }
             }
         } catch {
             for stmt in stmtCache.values {
@@ -386,6 +399,9 @@ public actor SQLiteClipStore: ClipStore {
             }
             stmtCache.removeAll()
             sqlite3_close_v2(opened)
+            #if canImport(OSLog)
+            sqliteStoreLogger.error("SQLiteClipStore open/init failed at \(self.databaseURL.path, privacy: .private): \(String(describing: error), privacy: .public)")
+            #endif
             throw error
         }
 
@@ -465,10 +481,13 @@ public actor SQLiteClipStore: ClipStore {
         }
     }
 
-    private func migrateLegacyJSONIfNeededLocked(_ db: OpaquePointer) throws {
+    private func migrateLegacyJSONIfNeededLocked(_ db: OpaquePointer, allowRetryIfEmpty: Bool = false) throws {
         let migratedKey = "legacy_json_migrated"
-        if try getMetaLocked(key: migratedKey, db: db) != nil {
-            return
+        if let previousStatus = try getMetaLocked(key: migratedKey, db: db) {
+            let shouldRetry = allowRetryIfEmpty && !previousStatus.hasPrefix("migrated:")
+            if !shouldRetry && !(allowRetryIfEmpty && previousStatus == "migrated:0") {
+                return
+            }
         }
 
         let existingCount = try querySingleInt64(db, sql: "SELECT COUNT(*) FROM clips;") ?? 0

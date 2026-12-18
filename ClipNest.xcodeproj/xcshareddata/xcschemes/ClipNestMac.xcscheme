@@ -15,7 +15,7 @@
             <BuildableReference
                BuildableIdentifier = "primary"
                BlueprintIdentifier = "A10000080000000000000001"
-               BuildableName = "ClipNestMac.app"
+               BuildableName = "ClipNest.app"
                BlueprintName = "ClipNestMac"
                ReferencedContainer = "container:ClipNest.xcodeproj">
             </BuildableReference>
@@ -44,7 +44,7 @@
          <BuildableReference
             BuildableIdentifier = "primary"
             BlueprintIdentifier = "A10000080000000000000001"
-            BuildableName = "ClipNestMac.app"
+            BuildableName = "ClipNest.app"
             BlueprintName = "ClipNestMac"
             ReferencedContainer = "container:ClipNest.xcodeproj">
          </BuildableReference>

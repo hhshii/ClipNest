@@ -511,6 +511,33 @@ struct SQLiteClipStoreTests {
         #expect(reopened.map(\.id) == [item1.id, item5.id, item4.id, item3.id])
     }
 
+    @Test("Retries legacy clips-v1.json migration when an existing v2 SQLite store is empty")
+    func retriesLegacyJSONMigrationWhenExistingV2DatabaseIsEmpty() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let dbURL = dir.appendingPathComponent("clips-v2.sqlite")
+        let legacyURL = dir.appendingPathComponent("clips-v1.json")
+
+        // 1. Initialize an empty v2 DB before clips-v1.json exists (sets user_version=2, legacy_json_migrated="none").
+        let firstStore = SQLiteClipStore(databaseURL: dbURL, legacyJSONURL: legacyURL)
+        let initial = try await firstStore.list(limit: 50)
+        #expect(initial.isEmpty)
+        await firstStore.close()
+
+        // 2. Write legacy clips-v1.json (simulating upgrade after an earlier empty SQLite init).
+        let legacyStore = FileClipStore(fileURL: legacyURL)
+        let item = ClipItem(kind: .text, text: "migrated-after-retry", originDeviceID: "mac", originDeviceName: "Mac")
+        _ = try await legacyStore.upsert(item)
+
+        // 3. Reopen SQLiteClipStore: it must detect the empty clips table and migrate legacy clips-v1.json.
+        let secondStore = SQLiteClipStore(databaseURL: dbURL, legacyJSONURL: legacyURL)
+        let migrated = try await secondStore.list(limit: 50)
+        #expect(migrated.count == 1)
+        #expect(migrated.first?.id == item.id)
+        #expect(migrated.first?.text == "migrated-after-retry")
+    }
+
     private func makeTempDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("clipnest-sqlite-test-\(UUID().uuidString)", isDirectory: true)
