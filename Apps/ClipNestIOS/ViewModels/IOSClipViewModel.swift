@@ -307,6 +307,10 @@ final class IOSClipViewModel {
                 self?.reconcileICloudSettingsFromCloud()
             }
         }
+        IOSAppDelegate.onCloudKitRemoteNotification = { [weak self] in
+            guard let self else { return false }
+            return await self.handleRemoteNotification()
+        }
     }
 
     deinit {
@@ -329,6 +333,21 @@ final class IOSClipViewModel {
         hasStartedOnce = true
         await runForegroundSyncSequence(shouldReconnect: false, startInitialCoordinator: true)
         startStatusPolling()
+    }
+
+    func handleRemoteNotification() async -> Bool {
+        guard syncPreferences.cloudKitEnabled else { return false }
+        if !hasStartedOnce {
+            hasStartedOnce = true
+            await startCurrentCoordinator()
+        }
+        let received = await cloudKitTransport?.handleRemoteNotification() ?? false
+        await reload()
+        await refreshRuntimeStatus()
+        if received {
+            WidgetCenter.shared.reloadAllTimelines()
+        }
+        return received
     }
 
     func handleScenePhaseChange(to newPhase: ScenePhase) {
@@ -1628,6 +1647,8 @@ final class IOSClipViewModel {
            let activeCloudKit = cloudKitTransport,
            await activeCloudKit.isAvailable() {
             _ = try? await activeCloudKit.pullRecentWithReport(limit: 20)
+            await reload()
+            await refreshRuntimeStatus()
             return
         }
         isReconnecting = true
@@ -1707,8 +1728,10 @@ final class IOSClipViewModel {
         }
         await activeCoordinator.start()
         if let activeCloudKit {
-            Task {
+            Task { [weak self] in
                 _ = try? await activeCloudKit.pullRecent(limit: 20)
+                await self?.reload()
+                await self?.refreshRuntimeStatus()
             }
         }
     }

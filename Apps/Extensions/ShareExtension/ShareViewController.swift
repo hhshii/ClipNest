@@ -7,7 +7,7 @@ import WidgetKit
 
 /// Share Extension for capturing text, URLs, images, and videos from Photos, Safari, WeChat, etc.
 /// Saves into the shared App Group container, shows a crisp frosted-glass status HUD, reloads widgets,
-/// and syncs over all enabled remote channels (云中继 + iCloud KVS).
+/// and syncs over all enabled remote channels (云中继 + iCloud).
 final class ShareViewController: UIViewController {
     private static let maxVideoBytes = 50 * 1024 * 1024
     private static let maxRelayImageBytes = 10 * 1024 * 1024
@@ -555,21 +555,34 @@ final class ShareViewController: UIViewController {
             return delivered
         }
 
-        if let blobClient {
-            do {
-                try await blobClient.publishEnvelope(envelope)
-                delivered.append("云中继")
-            } catch {}
-        }
-
-        if cloudEnabled,
-           CloudKitTransport.publishEnvelopeToKVS(
+        let kvsDelivered = cloudEnabled && CloudKitTransport.publishEnvelopeToKVS(
             envelope,
             cleanupPolicy: ICloudCleanupPolicy.load(
                 from: UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard,
                 fallback: .standard
             )
-           ) {
+        )
+
+        async let relayDelivered: Bool = {
+            guard let blobClient else { return false }
+            do {
+                try await blobClient.publishEnvelope(envelope)
+                return true
+            } catch {
+                return false
+            }
+        }()
+
+        async let cloudKitDelivered: Bool = {
+            guard cloudEnabled else { return false }
+            return await CloudKitTransport.publishEnvelopeToCloudKit(envelope)
+        }()
+
+        let (relayOK, cloudKitOK) = await (relayDelivered, cloudKitDelivered)
+        if relayOK {
+            delivered.append("云中继")
+        }
+        if kvsDelivered || cloudKitOK {
             delivered.append("iCloud")
         }
 
@@ -623,8 +636,54 @@ final class ShareViewController: UIViewController {
             return delivered
         }
 
+        // Prepare iCloud payloads (compact KVS <= 260 KB + full CloudKit CKAsset <= 10 MiB)
+        var kvsDelivered = false
+        var ckEnvelopeToPublish: SyncEnvelope?
+        if cloudEnabled, kind == .image {
+            if data.count <= Self.maxRelayImageBytes {
+                var ckItem = localItem
+                ckItem.localMediaFileName = nil
+                ckItem.remoteBlobID = nil
+                ckItem.payloadData = data
+                ckItem.mediaByteSize = data.count
+                if ckItem.canUseContent() {
+                    ckEnvelopeToPublish = try? crypto.seal(item: ckItem, senderDeviceID: deviceID)
+                }
+            }
+
+            if let compactData = compactICloudData ?? (data.count <= Self.maxICloudImageBytes ? data : nil) {
+                let kvsEnvelope: SyncEnvelope?
+                if data.count <= Self.maxICloudImageBytes, let ckEnvelopeToPublish {
+                    kvsEnvelope = ckEnvelopeToPublish
+                } else {
+                    var cloudItem = localItem
+                    cloudItem.localMediaFileName = nil
+                    cloudItem.remoteBlobID = nil
+                    cloudItem.payloadData = compactData
+                    cloudItem.mediaByteSize = compactData.count
+                    kvsEnvelope = cloudItem.canUseContent()
+                        ? (try? crypto.seal(item: cloudItem, senderDeviceID: deviceID))
+                        : nil
+                }
+                if let kvsEnvelope,
+                   CloudKitTransport.publishEnvelopeToKVS(
+                    kvsEnvelope,
+                    cleanupPolicy: ICloudCleanupPolicy.load(
+                        from: UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard,
+                        fallback: .standard
+                    )
+                   ) {
+                    kvsDelivered = true
+                }
+            }
+        }
+
+        let crypto = self.crypto
+        let cloudKitEnvelope = ckEnvelopeToPublish
+
         // 1. Publish via 云中继 (supports full-resolution images and videos)
-        if let blobClient {
+        async let relayDelivered: Bool = {
+            guard let blobClient else { return false }
             var wireItem = localItem
             wireItem.localMediaFileName = nil
             var relayReady = true
@@ -635,7 +694,7 @@ final class ShareViewController: UIViewController {
                 let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
                 do {
                     let encryptedBlob = try crypto.sealBlob(data, authenticating: aad)
-                    guard localItem.canUseContent() else { return delivered }
+                    guard localItem.canUseContent() else { return false }
                     try await blobClient.uploadEncryptedBlob(
                         encryptedBlob,
                         roomID: creds.roomID,
@@ -647,34 +706,31 @@ final class ShareViewController: UIViewController {
                     relayReady = false
                 }
             }
-            if relayReady,
-               wireItem.canUseContent(),
-               let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID) {
-                do {
-                    try await blobClient.publishEnvelope(envelope, roomAuthToken: creds.roomAuthToken)
-                    delivered.append("云中继")
-                } catch {}
+            guard relayReady,
+                  wireItem.canUseContent(),
+                  let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID) else {
+                return false
             }
-        }
+            do {
+                try await blobClient.publishEnvelope(envelope, roomAuthToken: creds.roomAuthToken)
+                return true
+            } catch {
+                return false
+            }
+        }()
 
-        // 2. Publish via iCloud KVS (compact E2EE image <= 260 KB)
-        if cloudEnabled, kind == .image, let compactData = compactICloudData ?? (data.count <= Self.maxICloudImageBytes ? data : nil) {
-            var cloudItem = localItem
-            cloudItem.localMediaFileName = nil
-            cloudItem.remoteBlobID = nil
-            cloudItem.payloadData = compactData
-            cloudItem.mediaByteSize = compactData.count
-            if cloudItem.canUseContent(),
-               let envelope = try? crypto.seal(item: cloudItem, senderDeviceID: deviceID),
-               CloudKitTransport.publishEnvelopeToKVS(
-                envelope,
-                cleanupPolicy: ICloudCleanupPolicy.load(
-                    from: UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard,
-                    fallback: .standard
-                )
-               ) {
-                delivered.append("iCloud")
-            }
+        // 2. Publish full JPEG (<= 10 MiB) directly to CloudKit CKAsset concurrently with Relay
+        async let cloudKitDelivered: Bool = {
+            guard let cloudKitEnvelope else { return false }
+            return await CloudKitTransport.publishEnvelopeToCloudKit(cloudKitEnvelope)
+        }()
+
+        let (relayOK, cloudKitOK) = await (relayDelivered, cloudKitDelivered)
+        if relayOK {
+            delivered.append("云中继")
+        }
+        if kvsDelivered || cloudKitOK {
+            delivered.append("iCloud")
         }
 
         return delivered

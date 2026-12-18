@@ -182,16 +182,21 @@ struct SaveClipboardIntent: AppIntent {
                 }
                 var synced = false
                 if let envelope = try? crypto.seal(item: item, senderDeviceID: deviceID) {
-                    if let blobClient, (try? await blobClient.publishEnvelope(envelope)) != nil {
-                        synced = true
-                    }
-                    if ClipNestIntentHelper.isCloudKitEnabled(),
-                       CloudKitTransport.publishEnvelopeToKVS(
+                    let cloudEnabled = ClipNestIntentHelper.isCloudKitEnabled()
+                    let kvsSynced = cloudEnabled && CloudKitTransport.publishEnvelopeToKVS(
                         envelope,
                         cleanupPolicy: ICloudCleanupPolicy.load()
-                       ) {
-                        synced = true
-                    }
+                    )
+                    async let relaySynced: Bool = {
+                        guard let blobClient else { return false }
+                        return (try? await blobClient.publishEnvelope(envelope)) != nil
+                    }()
+                    async let cloudKitSynced: Bool = {
+                        guard cloudEnabled else { return false }
+                        return await CloudKitTransport.publishEnvelopeToCloudKit(envelope)
+                    }()
+                    let (relayOK, cloudKitOK) = await (relaySynced, cloudKitSynced)
+                    synced = relayOK || kvsSynced || cloudKitOK
                 }
                 WidgetCenter.shared.reloadAllTimelines()
                 await MainActor.run {
@@ -201,8 +206,12 @@ struct SaveClipboardIntent: AppIntent {
             }
         }
 
-        let imageMaxBytes = (blobClient == nil && ClipNestIntentHelper.isCloudKitEnabled())
-            ? 260 * 1024
+        let cloudEnabled = ClipNestIntentHelper.isCloudKitEnabled()
+        let cloudKitMaxImageBytes = 10 * 1024 * 1024
+        let kvsMaxImageBytes = 280 * 1024
+        let kvsCompactTargetBytes = 260 * 1024
+        let imageMaxBytes = (blobClient == nil && cloudEnabled)
+            ? cloudKitMaxImageBytes
             : 25 * 1024 * 1024
         if let image = pasteImage, let jpeg = ClipNestIntentHelper.compressedJPEGData(from: image, maxBytes: imageMaxBytes) {
             ClipNestIntentHelper.markPasteboardChangeCountHandled(changeCount)
@@ -235,8 +244,44 @@ struct SaveClipboardIntent: AppIntent {
                 return .result(dialog: "该图片已同步，无需重复上传。")
             }
 
-            var synced = false
-            if let blobClient, let creds {
+            var kvsSynced = false
+            var ckEnvelopeToPublish: SyncEnvelope?
+            if cloudEnabled {
+                let ckData: Data? = jpeg.count <= cloudKitMaxImageBytes
+                    ? jpeg
+                    : ClipNestIntentHelper.compressedJPEGData(from: image, maxBytes: cloudKitMaxImageBytes)
+                if let ckData {
+                    var ckItem = localItem
+                    ckItem.localMediaFileName = nil
+                    ckItem.remoteBlobID = nil
+                    ckItem.payloadData = ckData
+                    ckItem.mediaByteSize = ckData.count
+                    ckEnvelopeToPublish = try? crypto.seal(item: ckItem, senderDeviceID: deviceID)
+                }
+
+                if jpeg.count <= kvsMaxImageBytes, let envelope = ckEnvelopeToPublish {
+                    kvsSynced = CloudKitTransport.publishEnvelopeToKVS(
+                        envelope,
+                        cleanupPolicy: ICloudCleanupPolicy.load()
+                    )
+                } else if let compactData = ClipNestIntentHelper.compressedJPEGData(from: image, maxBytes: kvsCompactTargetBytes) {
+                    var kvsItem = localItem
+                    kvsItem.localMediaFileName = nil
+                    kvsItem.remoteBlobID = nil
+                    kvsItem.payloadData = compactData
+                    kvsItem.mediaByteSize = compactData.count
+                    if let kvsEnvelope = try? crypto.seal(item: kvsItem, senderDeviceID: deviceID) {
+                        kvsSynced = CloudKitTransport.publishEnvelopeToKVS(
+                            kvsEnvelope,
+                            cleanupPolicy: ICloudCleanupPolicy.load()
+                        )
+                    }
+                }
+            }
+
+            let cloudKitEnvelope = ckEnvelopeToPublish
+            async let relaySynced: Bool = {
+                guard let blobClient, let creds else { return false }
                 var wireItem = localItem
                 wireItem.localMediaFileName = nil
                 var uploadReady = true
@@ -258,24 +303,20 @@ struct SaveClipboardIntent: AppIntent {
                         uploadReady = false
                     }
                 }
-                if uploadReady,
-                   let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID),
-                   (try? await blobClient.publishEnvelope(envelope, roomAuthToken: creds.roomAuthToken)) != nil {
-                    synced = true
+                guard uploadReady,
+                      let envelope = try? crypto.seal(item: wireItem, senderDeviceID: deviceID),
+                      (try? await blobClient.publishEnvelope(envelope, roomAuthToken: creds.roomAuthToken)) != nil else {
+                    return false
                 }
-            }
-            if ClipNestIntentHelper.isCloudKitEnabled(), jpeg.count <= 280 * 1024 {
-                var cloudItem = localItem
-                cloudItem.localMediaFileName = nil
-                cloudItem.payloadData = jpeg
-                if let envelope = try? crypto.seal(item: cloudItem, senderDeviceID: deviceID),
-                   CloudKitTransport.publishEnvelopeToKVS(
-                    envelope,
-                    cleanupPolicy: ICloudCleanupPolicy.load()
-                   ) {
-                    synced = true
-                }
-            }
+                return true
+            }()
+            async let cloudKitSynced: Bool = {
+                guard let cloudKitEnvelope else { return false }
+                return await CloudKitTransport.publishEnvelopeToCloudKit(cloudKitEnvelope)
+            }()
+
+            let (relayOK, cloudKitOK) = await (relaySynced, cloudKitSynced)
+            let synced = relayOK || kvsSynced || cloudKitOK
             WidgetCenter.shared.reloadAllTimelines()
             await MainActor.run {
                 NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)

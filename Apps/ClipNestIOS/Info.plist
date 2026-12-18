@@ -32,6 +32,10 @@
 	<string>剪存需要使用相机扫描配对二维码，以安全导入端到端加密同步密钥。</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>剪存需要访问局域网，以在 iPhone、iPad 与 Mac 之间毫秒级同步剪贴板。</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>remote-notification</string>
+	</array>
 	<key>UILaunchScreen</key>
 	<dict/>
 	<key>UISupportedInterfaceOrientations</key>
