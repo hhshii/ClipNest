@@ -1,6 +1,7 @@
 import AppKit
 import ClipNestCore
 import ImageIO
+import Network
 import OSLog
 import ServiceManagement
 import SwiftUI
@@ -598,6 +599,44 @@ private func macChannelDisplayName(_ channel: SyncChannelKind) -> String {
     }
 }
 
+private struct NetworkPathSignature: Equatable, Sendable {
+    enum Status: Equatable, Sendable {
+        case satisfied
+        case unsatisfied
+        case requiresConnection
+    }
+
+    let status: Status
+    let interfaces: [String]
+
+    init(path: NWPath) {
+        switch path.status {
+        case .satisfied:
+            self.status = .satisfied
+        case .unsatisfied:
+            self.status = .unsatisfied
+        case .requiresConnection:
+            self.status = .requiresConnection
+        @unknown default:
+            self.status = .unsatisfied
+        }
+        self.interfaces = path.availableInterfaces
+            .map { "\($0.name):\(Self.typeLabel($0.type))" }
+            .sorted()
+    }
+
+    private static func typeLabel(_ type: NWInterface.InterfaceType) -> String {
+        switch type {
+        case .wifi: return "wifi"
+        case .wiredEthernet: return "wired"
+        case .cellular: return "cellular"
+        case .loopback: return "loopback"
+        case .other: return "other"
+        @unknown default: return "unknown"
+        }
+    }
+}
+
 // MARK: - View Model
 
 @MainActor
@@ -637,6 +676,7 @@ final class MacAppViewModel {
     var copiedTarget: MacCopiedTarget?
     var inlineSettingsFeedback: MacInlineFeedback?
     var isApplyingPassphrase = false
+    var hasRecentRemoteDelivery = false
 
     var nextExpiration: Date? { cachedNextExpiration }
 
@@ -683,9 +723,18 @@ final class MacAppViewModel {
     @ObservationIgnored private var pendingPromotedItems: [UUID: ClipItem] = [:]
     @ObservationIgnored private var inlineFeedbackResetTask: Task<Void, Never>?
     @ObservationIgnored private var statusToneResetTask: Task<Void, Never>?
+    @ObservationIgnored private var remoteDeliveryPulseResetTask: Task<Void, Never>?
     @ObservationIgnored private var wakeObserver: NSObjectProtocol?
     @ObservationIgnored private var terminationObserver: NSObjectProtocol?
     @ObservationIgnored private var iCloudPolicyObserver: NSObjectProtocol?
+    @ObservationIgnored private var backgroundSyncActivity: NSObjectProtocol?
+    @ObservationIgnored private let networkMonitor = NWPathMonitor()
+    @ObservationIgnored private let networkMonitorQueue = DispatchQueue(
+        label: "app.fawen.clipnest.mac.network-monitor",
+        qos: .utility
+    )
+    @ObservationIgnored private var lastNetworkPathSignature: NetworkPathSignature?
+    @ObservationIgnored private var networkReconnectTask: Task<Void, Never>?
     @ObservationIgnored private var syncKeyPasteboardExport: (changeCount: Int, identifier: Data)?
     @ObservationIgnored private var syncKeyPasteboardExpiry: Task<Void, Never>?
 
@@ -727,10 +776,18 @@ final class MacAppViewModel {
         self.statusTone = .neutral
         self.refreshLaunchAtLoginStatus()
 
+        MacAppDelegate.activeViewModel = self
+        updateBackgroundSyncActivity()
+        startNetworkMonitor()
+
         terminationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.clearExportedSyncKey() }
+            MainActor.assumeIsolated {
+                self?.clearExportedSyncKey()
+                self?.endBackgroundSyncActivity()
+                self?.stopNetworkMonitor()
+            }
         }
 
         iCloudPolicyObserver = NotificationCenter.default.addObserver(
@@ -848,6 +905,107 @@ final class MacAppViewModel {
             await reload()
             await refreshRuntimeStatus()
             startStatusPolling()
+        }
+    }
+
+    deinit {
+        networkMonitor.pathUpdateHandler = nil
+        networkMonitor.cancel()
+    }
+
+    // MARK: - Background Activity, Network Reconnect & Push
+
+    private func updateBackgroundSyncActivity() {
+        if hasAnySyncChannelEnabled {
+            guard backgroundSyncActivity == nil else { return }
+            backgroundSyncActivity = ProcessInfo.processInfo.beginActivity(
+                options: [.userInitiatedAllowingIdleSystemSleep, .suddenTerminationDisabled],
+                reason: "Keep ClipNest background clipboard sync active"
+            )
+            syncLogger.info("Enabled macOS App Nap prevention for background sync")
+        } else {
+            endBackgroundSyncActivity()
+        }
+    }
+
+    private func endBackgroundSyncActivity() {
+        guard let activity = backgroundSyncActivity else { return }
+        ProcessInfo.processInfo.endActivity(activity)
+        backgroundSyncActivity = nil
+        syncLogger.info("Ended macOS App Nap prevention activity")
+    }
+
+    private func startNetworkMonitor() {
+        networkMonitor.pathUpdateHandler = { [weak self] path in
+            let signature = NetworkPathSignature(path: path)
+            Task { @MainActor [weak self] in
+                self?.handleNetworkPathUpdate(signature)
+            }
+        }
+        networkMonitor.start(queue: networkMonitorQueue)
+    }
+
+    private func stopNetworkMonitor() {
+        networkReconnectTask?.cancel()
+        networkReconnectTask = nil
+        networkMonitor.pathUpdateHandler = nil
+        networkMonitor.cancel()
+    }
+
+    private func handleNetworkPathUpdate(_ signature: NetworkPathSignature) {
+        guard let previous = lastNetworkPathSignature else {
+            lastNetworkPathSignature = signature
+            return
+        }
+        guard previous != signature else { return }
+        lastNetworkPathSignature = signature
+
+        guard signature.status == .satisfied else {
+            networkReconnectTask?.cancel()
+            networkReconnectTask = nil
+            return
+        }
+
+        let recoveredFromOffline = previous.status != .satisfied
+        let interfacesChanged = previous.interfaces != signature.interfaces
+        guard recoveredFromOffline || interfacesChanged else { return }
+        guard hasAnySyncChannelEnabled else { return }
+
+        networkReconnectTask?.cancel()
+        networkReconnectTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1500))
+            guard !Task.isCancelled, let self else { return }
+            guard self.hasAnySyncChannelEnabled else { return }
+            syncLogger.info("Network path changed (recovered=\(recoveredFromOffline, privacy: .public), interfacesChanged=\(interfacesChanged, privacy: .public)); restarting sync coordinator")
+            self.restartCoordinator(with: self.currentPreferences, statusMessage: "网络变化，重连同步通道…")
+        }
+    }
+
+    func handleRemoteNotification() async {
+        guard cloudKitEnabled else { return }
+        await restartTask?.value
+        guard cloudKitEnabled else { return }
+        let received = await cloudKitTransport?.handleRemoteNotification() ?? false
+        syncLogger.info("Processed CloudKit remote notification (received=\(received, privacy: .public))")
+        await reload()
+        await refreshRuntimeStatus()
+    }
+
+    private func pulseRecentRemoteDelivery() {
+        remoteDeliveryPulseResetTask?.cancel()
+        if !hasRecentRemoteDelivery {
+            withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.snappy)) {
+                hasRecentRemoteDelivery = true
+            }
+        }
+        remoteDeliveryPulseResetTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(2200))
+            guard !Task.isCancelled, let self else { return }
+            if self.hasRecentRemoteDelivery {
+                withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.smooth)) {
+                    self.hasRecentRemoteDelivery = false
+                }
+            }
         }
     }
 
@@ -1335,6 +1493,7 @@ final class MacAppViewModel {
             message = "\(action)\(displayName) · 当前：\(prefs.activeChannelsSummary)"
             tone = .success
         }
+        updateBackgroundSyncActivity()
         restartCoordinator(with: prefs, statusMessage: message, tone: tone)
     }
 
@@ -1568,6 +1727,7 @@ final class MacAppViewModel {
         let msg = invalidRelay
             ? "云中继地址须使用 wss:// 或 https://"
             : "同步已更新：\(prefs.activeChannelsSummary)"
+        updateBackgroundSyncActivity()
         restartCoordinator(with: prefs, statusMessage: msg, tone: invalidRelay ? .warning : .success)
         if showingSettings {
             showInlineSettingsFeedback(
@@ -1955,6 +2115,7 @@ final class MacAppViewModel {
         )
         coordinator = nextCoordinator
         cloudKitTransport = nextCloudKit
+        updateBackgroundSyncActivity()
         setStatus(statusMessage, tone: tone, autoResetSuccess: tone == .success)
 
         restartTask = Task {
@@ -1988,7 +2149,10 @@ final class MacAppViewModel {
                                 self?.periodicICloudPullTask = nil
                             }
                         }
-                        _ = try? await activeCloudKit.pullRecent(limit: 20, userInitiated: false)
+                        let pulled = (try? await activeCloudKit.pullRecent(limit: 20, userInitiated: false)) ?? []
+                        guard let self, !pulled.isEmpty else { return }
+                        await self.reload()
+                        await self.refreshRuntimeStatus()
                     }
                 }
             }
@@ -2062,6 +2226,9 @@ final class MacAppViewModel {
 
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
         guard item.canUseContent() else { return }
+        if !item.isDeleted {
+            pulseRecentRemoteDelivery()
+        }
         if keyMismatchWarning {
             withAnimation(MacClipMotion.systemAdaptive(MacClipMotion.snappy)) {
                 keyMismatchWarning = false
@@ -2175,15 +2342,61 @@ final class MacAppViewModel {
     }
 }
 
+// MARK: - App Delegate & Push Registration
+
+@MainActor
+final class MacAppDelegate: NSObject, NSApplicationDelegate {
+    static weak var activeViewModel: MacAppViewModel?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApplication.shared.registerForRemoteNotifications()
+        syncLogger.info("Requested macOS remote notification registration")
+    }
+
+    func application(
+        _ application: NSApplication,
+        didRegisterForRemoteNotificationsWithDeviceToken deviceToken: Data
+    ) {
+        syncLogger.info("Registered for macOS remote notifications (tokenLength=\(deviceToken.count, privacy: .public))")
+    }
+
+    func application(
+        _ application: NSApplication,
+        didFailToRegisterForRemoteNotificationsWithError error: any Error
+    ) {
+        syncLogger.warning("Failed to register for macOS remote notifications: \(error.localizedDescription, privacy: .public)")
+    }
+
+    func application(
+        _ application: NSApplication,
+        didReceiveRemoteNotification userInfo: [String: Any]
+    ) {
+        guard CloudKitTransport.isCloudKitRemoteNotification(userInfo) else { return }
+        syncLogger.info("Received CloudKit remote notification; forwarding to view model")
+        Task { @MainActor in
+            await Self.activeViewModel?.handleRemoteNotification()
+        }
+    }
+}
+
 // MARK: - App Entry Point
 
 @main
 struct ClipNestMacApp: App {
+    @NSApplicationDelegateAdaptor(MacAppDelegate.self) private var appDelegate
     @State private var viewModel = MacAppViewModel()
 
     var body: some Scene {
-        MenuBarExtra("剪存", image: "MenuBarIcon") {
+        MenuBarExtra {
             MacMenuBarRootView(viewModel: viewModel)
+        } label: {
+            if viewModel.hasRecentRemoteDelivery {
+                Image(systemName: "arrow.down.circle.fill")
+                    .accessibilityLabel("剪存")
+            } else {
+                Image("MenuBarIcon")
+                    .accessibilityLabel("剪存")
+            }
         }
         .menuBarExtraStyle(.window)
     }
