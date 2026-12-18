@@ -2236,6 +2236,7 @@ private struct MacMenuBarRootView: View {
                         .transition(MacClipTransition.pageSwitch(leading: true, reduceMotion: reduceMotion))
                 }
             }
+            .frame(maxWidth: .infinity, alignment: .top)
             .clipped()
 
             Divider()
@@ -2243,8 +2244,10 @@ private struct MacMenuBarRootView: View {
 
             footerBar
         }
-        .padding(12)
-        .frame(width: 392)
+        .frame(width: 368, alignment: .leading)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(width: 396, alignment: .center)
         .animation(
             MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion),
             value: viewModel.showingSettings
@@ -2678,7 +2681,7 @@ private struct MacClipboardListView: View {
                             }
                         }
                         .padding(.vertical, 2)
-                        .containerRelativeFrame(.horizontal, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .animation(
                             MacClipMotion.adaptive(MacClipMotion.reorder, reduceMotion: reduceMotion),
                             value: viewModel.filteredItemIDs
@@ -3926,8 +3929,18 @@ private struct MacSyncSettingsView: View {
                     VStack(alignment: .leading, spacing: 6) {
                         HStack(spacing: 6) {
                             TextField(AppGroupConfig.relayURLPlaceholder, text: $viewModel.relayURL)
-                                .textFieldStyle(.roundedBorder)
+                                .textFieldStyle(.plain)
                                 .font(.caption)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 5)
+                                .background {
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Color.primary.opacity(0.055))
+                                }
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                                }
                                 .onSubmit {
                                     viewModel.applySyncSettings()
                                 }
@@ -4112,7 +4125,7 @@ private struct MacSyncSettingsView: View {
 
                 debugSection
             }
-            .containerRelativeFrame(.horizontal, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .animation(
                 MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion),
                 value: viewModel.hasAnySyncChannelEnabled
@@ -4229,8 +4242,18 @@ private struct MacSyncSettingsView: View {
 
             HStack(spacing: 6) {
                 SecureField("输入自定义同步口令", text: $viewModel.passphraseInput)
-                    .textFieldStyle(.roundedBorder)
+                    .textFieldStyle(.plain)
                     .font(.caption)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 5)
+                    .background {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color.primary.opacity(0.055))
+                    }
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color.primary.opacity(0.12), lineWidth: 0.75)
+                    }
                     .onSubmit {
                         viewModel.applyPassphrase()
                     }
