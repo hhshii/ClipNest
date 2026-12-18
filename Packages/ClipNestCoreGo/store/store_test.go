@@ -155,3 +155,110 @@ func TestPreferencesStoreRoundTrip(t *testing.T) {
 		t.Fatalf("reloaded prefs mismatch: %+v err=%v", reloaded, err)
 	}
 }
+
+func TestStoreOriginPreservationCrossDeviceDedupAndDeviceFiltering(t *testing.T) {
+	base := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
+	ms := NewMemoryClipStore()
+
+	// 1. Same-UUID update preserves original non-empty OriginDeviceID and OriginDeviceName
+	txt1 := "origin preserved text"
+	orig := model.NewClipItem(model.KindText, &txt1, nil, "mac-origin", "MacBook Pro")
+	orig.CreatedAt = model.NewTimestamp(base)
+	orig.UpdatedAt = model.NewTimestamp(base)
+	if out, err := ms.Upsert(orig); err != nil || out.Status != UpsertInserted {
+		t.Fatalf("insert orig failed: %+v err=%v", out, err)
+	}
+
+	mutated := orig.Clone()
+	mutated.OriginDeviceID = "win-clobber"
+	mutated.OriginDeviceName = "Windows Clobber"
+	mutated.IsPinned = true
+	mutated.UpdatedAt = model.NewTimestamp(base.Add(5 * time.Second))
+	out, err := ms.Upsert(mutated)
+	if err != nil || out.Status != UpsertUpdated {
+		t.Fatalf("expected same-UUID update, got %+v err=%v", out, err)
+	}
+	if out.Item.OriginDeviceID != "mac-origin" || out.Item.OriginDeviceName != "MacBook Pro" || !out.Item.IsPinned {
+		t.Fatalf("expected origin preserved & pin updated, got %+v", out.Item)
+	}
+
+	// 2. Cross-device dedup within 30s even with another clip in between
+	interTxt := "intervening clip"
+	inter := model.NewClipItem(model.KindText, &interTxt, nil, "win-1", "Windows PC")
+	inter.CreatedAt = model.NewTimestamp(base.Add(10 * time.Second))
+	inter.UpdatedAt = inter.CreatedAt
+	if _, err := ms.Upsert(inter); err != nil {
+		t.Fatalf("insert inter: %v", err)
+	}
+
+	echoTxt := txt1
+	echo := model.NewClipItem(model.KindText, &echoTxt, nil, "win-1", "Windows PC")
+	echo.CreatedAt = model.NewTimestamp(base.Add(20 * time.Second)) // 20s after orig (< 30s)
+	echo.UpdatedAt = echo.CreatedAt
+	out, err = ms.Upsert(echo)
+	if err != nil || out.Status != UpsertIgnoredDuplicate || out.Item.OriginDeviceID != "mac-origin" {
+		t.Fatalf("expected cross-device echo within 30s ignored with original creator, got %+v err=%v", out, err)
+	}
+
+	// 3. Canonical winner: strictly earlier CreatedAt replaces later Universal Clipboard copy
+	raceTxt := "universal clipboard race"
+	laterCopy := model.NewClipItem(model.KindText, &raceTxt, nil, "win-1", "Windows PC")
+	laterCopy.CreatedAt = model.NewTimestamp(base.Add(40 * time.Second))
+	laterCopy.UpdatedAt = laterCopy.CreatedAt
+	if _, err := ms.Upsert(laterCopy); err != nil {
+		t.Fatalf("insert laterCopy: %v", err)
+	}
+	earlierOrig := model.NewClipItem(model.KindText, &raceTxt, nil, "iphone-1", "iPhone 16 Pro")
+	earlierOrig.CreatedAt = model.NewTimestamp(base.Add(35 * time.Second)) // 5s earlier
+	earlierOrig.UpdatedAt = earlierOrig.CreatedAt
+	out, err = ms.Upsert(earlierOrig)
+	if err != nil || out.Status != UpsertUpdated {
+		t.Fatalf("expected earlier canonical item to win, got %+v err=%v", out, err)
+	}
+	if out.Item.OriginDeviceID != "iphone-1" || out.Item.OriginDeviceName != "iPhone 16 Pro" {
+		t.Fatalf("expected iphone-1 to be canonical origin, got %+v", out.Item)
+	}
+
+	// 4. Tie-break on equal CreatedAt when non-latest: smaller OriginDeviceID wins
+	tieTxt := "tie break text"
+	tieB := model.NewClipItem(model.KindText, &tieTxt, nil, "dev-z", "Device Z")
+	tieB.CreatedAt = model.NewTimestamp(base.Add(60 * time.Second))
+	tieB.UpdatedAt = tieB.CreatedAt
+	_, _ = ms.Upsert(tieB)
+
+	spacerTxt := "spacer newest"
+	spacer := model.NewClipItem(model.KindText, &spacerTxt, nil, "iphone-1", "iPhone 16 Pro")
+	spacer.CreatedAt = model.NewTimestamp(base.Add(65 * time.Second))
+	spacer.UpdatedAt = spacer.CreatedAt
+	_, _ = ms.Upsert(spacer)
+
+	tieA := model.NewClipItem(model.KindText, &tieTxt, nil, "dev-a", "Device A")
+	tieA.CreatedAt = model.NewTimestamp(base.Add(60 * time.Second))
+	tieA.UpdatedAt = tieA.CreatedAt
+	out, err = ms.Upsert(tieA)
+	if err != nil || out.Status != UpsertUpdated || out.Item.OriginDeviceID != "dev-a" {
+		t.Fatalf("expected smaller OriginDeviceID dev-a to win equal-timestamp tie-break, got %+v err=%v", out, err)
+	}
+
+	// 5. ListFiltered & ListDevices
+	iphoneItems, err := ms.ListFiltered(10, "", false, "iphone-1")
+	if err != nil || len(iphoneItems) != 2 {
+		t.Fatalf("expected 2 iphone-1 items, got %d err=%v", len(iphoneItems), err)
+	}
+	for _, it := range iphoneItems {
+		if it.OriginDeviceID != "iphone-1" {
+			t.Fatalf("unexpected device in filtered list: %+v", it)
+		}
+	}
+
+	devices, err := ms.ListDevices()
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	if len(devices) != 4 {
+		t.Fatalf("expected 4 distinct devices, got %+v", devices)
+	}
+	if devices[0].DeviceID != "iphone-1" || devices[0].ItemCount != 2 {
+		t.Fatalf("expected iphone-1 first (most recent) with count=2, got %+v", devices[0])
+	}
+}

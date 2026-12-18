@@ -23,6 +23,11 @@ interface SocketAttachment {
   deviceID: string;
 }
 
+interface RecentQueryOptions {
+  since?: number;
+  limit?: number;
+}
+
 export const MAX_RECENT_ENVELOPES = 20;
 export const ENVELOPE_TTL_MS = 10 * 60 * 1000; // 10 minutes hot cache (ciphertext only)
 export const MAX_PAYLOAD_BYTES = 1536 * 1024; // 1.5 MiB (safely below DO SQLite 2 MB row cap)
@@ -56,6 +61,33 @@ const strictTextDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: fal
 const PING_FRAME = '{"type":"ping"}';
 const PONG_FRAME = '{"type":"pong"}';
 const CLEANUP_RETRY_MS = 60_000;
+
+function parseOptionalEpochMs(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return undefined;
+  return parsed;
+}
+
+function parseOptionalLimit(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!/^-?\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return undefined;
+  return Math.min(MAX_RECENT_ENVELOPES, Math.max(1, Math.trunc(parsed)));
+}
+
+function parseRecentQueryOptions(url: URL, allowReplayLimit: boolean): RecentQueryOptions {
+  const since = parseOptionalEpochMs(url.searchParams.get("since"));
+  const limit = allowReplayLimit
+    ? (parseOptionalLimit(url.searchParams.get("replay_limit")) ??
+      parseOptionalLimit(url.searchParams.get("limit")))
+    : parseOptionalLimit(url.searchParams.get("limit"));
+  return { since, limit };
+}
 
 function getByteLength(data: ArrayBuffer | string): number {
   if (typeof data !== "string") {
@@ -492,7 +524,7 @@ export class ClipRoom implements DurableObject {
       if (!deviceID) {
         return new Response("Missing device parameter", { status: 400 });
       }
-      return this.handleRecent(deviceID);
+      return this.handleRecent(deviceID, parseRecentQueryOptions(url, false));
     }
 
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
@@ -559,7 +591,8 @@ export class ClipRoom implements DurableObject {
     }
 
     // Replay recent hot-cached ciphertext frames to newly connected devices (e.g., iOS wake-up).
-    for (const { is_binary: isBinary, payload } of this.loadRecentFrames(deviceID)) {
+    const replayOptions = parseRecentQueryOptions(url, true);
+    for (const { is_binary: isBinary, payload } of this.loadRecentFrames(deviceID, replayOptions)) {
       try {
         server.send(isBinary || typeof payload === "string" ? payload : textDecoder.decode(payload));
       } catch {
@@ -1133,8 +1166,8 @@ export class ClipRoom implements DurableObject {
     );
   }
 
-  private handleRecent(deviceID: string): Response {
-    const frames = this.loadRecentFrames(deviceID);
+  private handleRecent(deviceID: string, options?: RecentQueryOptions): Response {
+    const frames = this.loadRecentFrames(deviceID, options);
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(textEncoder.encode('{"ok":true,"envelopes":['));
@@ -1164,26 +1197,62 @@ export class ClipRoom implements DurableObject {
     });
   }
 
-  private *loadRecentFrames(deviceID: string): Generator<{
+  private *loadRecentFrames(
+    deviceID: string,
+    options?: RecentQueryOptions,
+  ): Generator<{
     is_binary: number;
     payload: ArrayBuffer | string;
   }> {
     this.pruneRecentEnvelopes(Date.now());
+    const since = options?.since;
+    const limit = options?.limit;
     const sql = this.getSql();
     if (!sql) {
-      for (const envelope of this.recentMemory) {
-        if (envelope.senderDeviceID !== deviceID) {
-          yield {
-            is_binary: typeof envelope.payload === "string" ? 0 : 1,
-            payload: envelope.payload,
-          };
-        }
+      let matching = this.recentMemory.filter(
+        (envelope) =>
+          envelope.senderDeviceID !== deviceID &&
+          (since === undefined || envelope.receivedAt > since),
+      );
+      if (limit !== undefined && matching.length > limit) {
+        matching = matching.slice(matching.length - limit);
+      }
+      for (const envelope of matching) {
+        yield {
+          is_binary: typeof envelope.payload === "string" ? 0 : 1,
+          payload: envelope.payload,
+        };
       }
       return;
     }
+    if (since === undefined && limit === undefined) {
+      yield* sql.exec<{ is_binary: number; payload: ArrayBuffer }>(
+        `SELECT is_binary, payload FROM recent_envelopes WHERE sender_device_id <> ? ORDER BY seq ASC`,
+        deviceID,
+      );
+      return;
+    }
+    if (since !== undefined && limit === undefined) {
+      yield* sql.exec<{ is_binary: number; payload: ArrayBuffer }>(
+        `SELECT is_binary, payload FROM recent_envelopes WHERE sender_device_id <> ? AND received_at > ? ORDER BY seq ASC`,
+        deviceID,
+        since,
+      );
+      return;
+    }
+    if (since === undefined) {
+      yield* sql.exec<{ is_binary: number; payload: ArrayBuffer }>(
+        `SELECT is_binary, payload FROM (SELECT seq, is_binary, payload FROM recent_envelopes WHERE sender_device_id <> ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`,
+        deviceID,
+        limit!,
+      );
+      return;
+    }
     yield* sql.exec<{ is_binary: number; payload: ArrayBuffer }>(
-      `SELECT is_binary, payload FROM recent_envelopes WHERE sender_device_id <> ? ORDER BY seq ASC`,
+      `SELECT is_binary, payload FROM (SELECT seq, is_binary, payload FROM recent_envelopes WHERE sender_device_id <> ? AND received_at > ? ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC`,
       deviceID,
+      since,
+      limit!,
     );
   }
 

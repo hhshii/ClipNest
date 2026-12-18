@@ -857,3 +857,153 @@ input {
   background: var(--surface-muted);
   color: var(--text);
 }
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+@keyframes spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spin {
+  animation: spin 0.9s linear infinite;
+}
+
+/* Device filter chips */
+.device-filter-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 12px 7px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.device-filter-bar::-webkit-scrollbar {
+  display: none;
+}
+
+.device-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 23px;
+  padding: 0 8px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 520;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.device-chip:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.device-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.device-chip-name {
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.device-chip-count {
+  font-size: 10px;
+  opacity: 0.72;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Device badge on clip card */
+.device-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 0 5px;
+  height: 16px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 540;
+  max-width: 130px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.device-badge.local {
+  background: var(--green-bg);
+  color: var(--green);
+}
+
+.device-badge.remote {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+/* Smart remote run folding pill */
+.folded-run-pill {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 8px;
+  border: 1px dashed var(--border-strong);
+  background: var(--surface-muted);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.folded-run-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  cursor: pointer;
+  padding: 1px 2px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folded-run-toggle:hover {
+  color: var(--text);
+}
+
+.folded-run-filter {
+  border: none;
+  background: transparent;
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 550;
+  cursor: pointer;
+  padding: 1px 5px;
+  border-radius: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.folded-run-filter:hover {
+  background: var(--accent-soft);
+}

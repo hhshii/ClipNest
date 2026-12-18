@@ -23,6 +23,10 @@ const (
 	MaxVideoBytes = 100 * 1024 * 1024
 	// ThumbnailMaxDimension caps generated preview thumbnails.
 	ThumbnailMaxDimension = 240
+	// DefaultLoopGuardTTL keeps written clipboard payloads suppressed for 30s across duplicate OS notifications.
+	DefaultLoopGuardTTL = 30 * time.Second
+	// DefaultLoopGuardMaxEntries bounds the LoopGuard map size.
+	DefaultLoopGuardMaxEntries = 64
 )
 
 // Kind identifies the clipboard payload category.
@@ -70,39 +74,133 @@ type Monitor interface {
 }
 
 // LoopGuard suppresses clipboard echoes caused by ClipNest writing remote or
-// history items back to the OS clipboard.
+// history items back to the OS clipboard using a bounded multi-entry TTL map.
 type LoopGuard struct {
-	mu            sync.Mutex
-	suppressedKey string
-	suppressedAt  time.Time
+	mu         sync.Mutex
+	entries    map[string]time.Time
+	TTL        time.Duration
+	MaxEntries int
 }
 
-// MarkWritten records a payload signature that should be ignored on the next
-// clipboard update notification within a short window.
+func (g *LoopGuard) ttl() time.Duration {
+	if g.TTL > 0 {
+		return g.TTL
+	}
+	return DefaultLoopGuardTTL
+}
+
+func (g *LoopGuard) maxEntries() int {
+	if g.MaxEntries > 0 {
+		return g.MaxEntries
+	}
+	return DefaultLoopGuardMaxEntries
+}
+
+// MarkWritten records a payload signature that should be ignored on subsequent
+// clipboard update notifications within the TTL window (entries are NOT removed
+// on first read so duplicate OS notifications do not leak).
 func (g *LoopGuard) MarkWritten(kind Kind, data []byte) {
+	keys := payloadDigests(kind, data)
+	if len(keys) == 0 {
+		return
+	}
+	now := time.Now()
+	exp := now.Add(g.ttl())
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	g.suppressedKey = payloadDigest(kind, data)
-	g.suppressedAt = time.Now()
+	if g.entries == nil {
+		g.entries = make(map[string]time.Time)
+	}
+	g.pruneLocked(now)
+	limit := g.maxEntries()
+	for _, k := range keys {
+		if _, exists := g.entries[k]; !exists && len(g.entries) >= limit {
+			g.evictOldestLocked()
+		}
+		g.entries[k] = exp
+	}
 }
 
-// ShouldIgnore returns true if the incoming clipboard content matches what we
-// just wrote ourselves.
+// MarkWrittenFile hashes the actual file bytes referenced by filePath so that
+// OS file-drop clipboard notifications (which read file bytes via EventFromFile)
+// match ShouldIgnore(ev.Kind, ev.Data).
+func (g *LoopGuard) MarkWrittenFile(kind Kind, filePath string) {
+	if strings.TrimSpace(filePath) == "" {
+		return
+	}
+	if ev, ok := EventFromFile(filePath); ok {
+		g.MarkWritten(ev.Kind, ev.Data)
+		if ev.Kind != kind {
+			g.MarkWritten(kind, ev.Data)
+		}
+		return
+	}
+	if data, err := os.ReadFile(filePath); err == nil {
+		g.MarkWritten(kind, data)
+		return
+	}
+	g.MarkWritten(kind, []byte(filePath))
+}
+
+// ShouldIgnore returns true if the incoming clipboard content matches any active
+// non-expired entry we wrote ourselves. Entries remain valid until TTL expiry.
 func (g *LoopGuard) ShouldIgnore(kind Kind, data []byte) bool {
+	keys := payloadDigests(kind, data)
+	if len(keys) == 0 {
+		return false
+	}
+	now := time.Now()
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if g.suppressedKey == "" {
+	if len(g.entries) == 0 {
 		return false
 	}
-	if time.Since(g.suppressedAt) > 3*time.Second {
-		g.suppressedKey = ""
-		return false
-	}
-	if payloadDigest(kind, data) == g.suppressedKey {
-		g.suppressedKey = ""
-		return true
+	g.pruneLocked(now)
+	for _, k := range keys {
+		if exp, ok := g.entries[k]; ok && exp.After(now) {
+			return true
+		}
 	}
 	return false
+}
+
+func (g *LoopGuard) pruneLocked(now time.Time) {
+	for k, exp := range g.entries {
+		if !exp.After(now) {
+			delete(g.entries, k)
+		}
+	}
+}
+
+func (g *LoopGuard) evictOldestLocked() {
+	var oldestKey string
+	var oldestExp time.Time
+	first := true
+	for k, exp := range g.entries {
+		if first || exp.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = exp
+			first = false
+		}
+	}
+	if !first {
+		delete(g.entries, oldestKey)
+	}
+}
+
+func payloadDigests(kind Kind, data []byte) []string {
+	primary := payloadDigest(kind, data)
+	if kind != KindText {
+		return []string{primary}
+	}
+	// Normalize CRLF -> LF so Windows/macOS line-ending conversions still match.
+	normalized := strings.ReplaceAll(string(data), "\r\n", "\n")
+	if normalized == string(data) {
+		return []string{primary}
+	}
+	return []string{primary, payloadDigest(kind, []byte(normalized))}
 }
 
 func payloadDigest(kind Kind, data []byte) string {

@@ -9,6 +9,7 @@ public struct SyncEnvelope: Codable, Hashable, Sendable {
     public let senderDeviceID: String
     public let sentAt: Date
     public let ciphertext: Data
+    public var isBackfill: Bool?
 
     public init(
         version: Int = SyncEnvelope.currentVersion,
@@ -16,7 +17,8 @@ public struct SyncEnvelope: Codable, Hashable, Sendable {
         roomID: String,
         senderDeviceID: String,
         sentAt: Date = Date(),
-        ciphertext: Data
+        ciphertext: Data,
+        isBackfill: Bool? = nil
     ) {
         self.version = version
         self.messageID = messageID
@@ -24,6 +26,42 @@ public struct SyncEnvelope: Codable, Hashable, Sendable {
         self.senderDeviceID = senderDeviceID
         self.sentAt = sentAt
         self.ciphertext = ciphertext
+        self.isBackfill = (isBackfill == true) ? true : nil
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case version
+        case messageID
+        case roomID
+        case senderDeviceID
+        case sentAt
+        case ciphertext
+        case isBackfill
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.version = try container.decode(Int.self, forKey: .version)
+        self.messageID = try container.decode(UUID.self, forKey: .messageID)
+        self.roomID = try container.decode(String.self, forKey: .roomID)
+        self.senderDeviceID = try container.decode(String.self, forKey: .senderDeviceID)
+        self.sentAt = try container.decode(Date.self, forKey: .sentAt)
+        self.ciphertext = try container.decode(Data.self, forKey: .ciphertext)
+        let decodedBackfill = try container.decodeIfPresent(Bool.self, forKey: .isBackfill)
+        self.isBackfill = (decodedBackfill == true) ? true : nil
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        try container.encode(version, forKey: .version)
+        try container.encode(messageID, forKey: .messageID)
+        try container.encode(roomID, forKey: .roomID)
+        try container.encode(senderDeviceID, forKey: .senderDeviceID)
+        try container.encode(sentAt, forKey: .sentAt)
+        try container.encode(ciphertext, forKey: .ciphertext)
+        if isBackfill == true {
+            try container.encode(true, forKey: .isBackfill)
+        }
     }
 
     /// Lightweight LAN control envelope requesting peers on the same TLS-authenticated room

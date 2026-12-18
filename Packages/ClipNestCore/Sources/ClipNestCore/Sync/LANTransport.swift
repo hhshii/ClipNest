@@ -53,6 +53,7 @@ public actor LANTransport: SyncTransport {
 
     private var connections: [UUID: PeerConnectionEntry] = [:]
     private var peerKeyToConnectionID: [String: UUID] = [:]
+    private var deviceIDToConnectionKey: [String: UUID] = [:]
 
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
@@ -281,6 +282,7 @@ public actor LANTransport: SyncTransport {
         for key in Array(connections.keys) {
             removeConnection(key: key, error: nil)
         }
+        deviceIDToConnectionKey.removeAll()
 
         continuation?.finish()
         continuation = nil
@@ -342,6 +344,25 @@ public actor LANTransport: SyncTransport {
         let readyTargets: [(connection: NWConnection, v2Session: LANv2Session?)] = connections.values
             .filter(\.isReady)
             .map { ($0.connection, $0.v2Session) }
+        try await send(envelope, to: readyTargets)
+    }
+
+    /// Sends an envelope directly to the ready connection associated with `targetDeviceID` when known,
+    /// avoiding unnecessary broadcasts on pull replies; falls back to broadcasting if the peer mapping is unavailable.
+    public func send(_ envelope: SyncEnvelope, toPeerDeviceID targetDeviceID: String) async throws {
+        if let key = deviceIDToConnectionKey[targetDeviceID],
+           let entry = connections[key],
+           entry.isReady {
+            try await send(envelope, to: [(entry.connection, entry.v2Session)])
+            return
+        }
+        try await send(envelope)
+    }
+
+    private func send(
+        _ envelope: SyncEnvelope,
+        to readyTargets: [(connection: NWConnection, v2Session: LANv2Session?)]
+    ) async throws {
         guard !readyTargets.isEmpty, envelope.roomID.lowercased() == credentials.roomID else {
             throw SyncTransportError.notConnected
         }
@@ -715,6 +736,7 @@ public actor LANTransport: SyncTransport {
         if peerKeyToConnectionID[entry.peerIdentity] == key {
             peerKeyToConnectionID.removeValue(forKey: entry.peerIdentity)
         }
+        deviceIDToConnectionKey = deviceIDToConnectionKey.filter { $0.value != key }
         for waiter in entry.readinessWaiters {
             waiter.resume(throwing: error ?? SyncTransportError.notConnected)
         }
@@ -763,6 +785,9 @@ public actor LANTransport: SyncTransport {
         guard let envelope, envelope.roomID.lowercased() == credentials.roomID else {
             removeConnection(key: key, error: nil)
             return
+        }
+        if !envelope.senderDeviceID.isEmpty {
+            deviceIDToConnectionKey[envelope.senderDeviceID] = key
         }
         continuation?.yield(envelope)
         if isComplete {

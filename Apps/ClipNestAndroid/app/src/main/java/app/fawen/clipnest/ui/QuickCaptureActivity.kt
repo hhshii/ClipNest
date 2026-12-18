@@ -32,17 +32,27 @@ class QuickCaptureActivity : Activity() {
         app.appScope.launch {
             val message = when (read) {
                 is ClipboardReadResult.Text -> {
-                    val report = app.syncCoordinator.captureLocalText(read.text)
-                    when {
-                        report.skippedReason != null -> report.skippedReason
-                        report.delivered -> "已加密同步到剪存"
-                        else -> "已保存到剪存（本地）"
+                    if (app.clipboardHelper.isRecentSelfWriteText(read.text) ||
+                        app.syncCoordinator.isEchoSuppressedText(read.text)
+                    ) {
+                        "剪贴板内容刚同步，无需重复发送"
+                    } else {
+                        val report = app.syncCoordinator.captureLocalText(read.text)
+                        when {
+                            report.skippedReason != null -> report.skippedReason
+                            report.delivered -> "已加密同步到剪存"
+                            else -> "已保存到剪存（本地）"
+                        }
                     }
                 }
                 is ClipboardReadResult.MediaUri -> {
                     val media = app.clipboardHelper.readMediaFromUri(read.uri)
                     if (media == null) {
                         "无法读取剪贴板媒体或超过 16 MB"
+                    } else if (app.clipboardHelper.isRecentSelfWriteMedia(media.bytes) ||
+                        app.syncCoordinator.isEchoSuppressedMedia(media.bytes)
+                    ) {
+                        "剪贴板媒体刚同步，无需重复发送"
                     } else {
                         val report = app.syncCoordinator.captureLocalMedia(
                             kind = media.kind,

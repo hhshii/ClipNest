@@ -10,7 +10,9 @@ import app.fawen.clipnest.detection.ContentClassifier
 import app.fawen.clipnest.model.ClipContentKind
 import app.fawen.clipnest.model.ClipItem
 import app.fawen.clipnest.model.SyncSettings
+import app.fawen.clipnest.storage.ClipDeviceSummary
 import app.fawen.clipnest.sync.LanDiscoveryStatus
+import app.fawen.clipnest.sync.ReceiveSource
 import app.fawen.clipnest.sync.RelayConnectionState
 import app.fawen.clipnest.sync.SyncDiagnosticEvent
 import app.fawen.clipnest.system.ClipNestSyncService
@@ -41,17 +43,22 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
     private val coordinator = app.syncCoordinator
     private val clipboard = app.clipboardHelper
 
+    val localDeviceID: String = coordinator.deviceID
     val settings: StateFlow<SyncSettings> = coordinator.settings
     val relayState: StateFlow<RelayConnectionState> = coordinator.relayState
     val lanStatus: StateFlow<LanDiscoveryStatus> = coordinator.lanStatus
     val roomFingerprint: StateFlow<String> = coordinator.roomFingerprint
     val keyMismatchWarning: StateFlow<Boolean> = coordinator.keyMismatchWarning
+    val devices: StateFlow<List<ClipDeviceSummary>> = coordinator.devices
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
 
     private val _selectedFilter = MutableStateFlow(ClipCategoryFilter.ALL)
     val selectedFilter: StateFlow<ClipCategoryFilter> = _selectedFilter.asStateFlow()
+
+    private val _selectedDeviceID = MutableStateFlow<String?>(null)
+    val selectedDeviceID: StateFlow<String?> = _selectedDeviceID.asStateFlow()
 
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
@@ -74,10 +81,14 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
     val filteredItems: StateFlow<List<ClipItem>> = combine(
         coordinator.items,
         _searchQuery,
-        _selectedFilter
-    ) { items, query, filter ->
+        _selectedFilter,
+        _selectedDeviceID
+    ) { items, query, filter, selectedDevice ->
         val trimmed = query.trim().lowercase()
         items.filter { item ->
+            if (selectedDevice != null && item.originDeviceID != selectedDevice) {
+                return@filter false
+            }
             val matchesFilter = when (filter) {
                 ClipCategoryFilter.ALL -> true
                 ClipCategoryFilter.PINNED -> item.isPinned
@@ -97,10 +108,20 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
 
     init {
         viewModelScope.launch {
+            coordinator.devices.collect { list ->
+                val selected = _selectedDeviceID.value
+                if (selected != null && list.none { it.deviceID == selected }) {
+                    _selectedDeviceID.value = null
+                }
+            }
+        }
+        viewModelScope.launch {
             coordinator.events.collect { event ->
                 when (event) {
                     is SyncDiagnosticEvent.RemoteItemReceived -> {
-                        showToast("已同步来自 ${event.item.originDeviceName} 的剪贴板")
+                        if (event.source == ReceiveSource.REALTIME || !_isPulling.value) {
+                            showToast("已同步来自 ${event.item.originDeviceName} 的剪贴板")
+                        }
                     }
                     is SyncDiagnosticEvent.DecryptionFailed -> {
                         showToast("收到无法解密的消息，请检查房间口令/密钥")
@@ -120,6 +141,10 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
 
     fun selectFilter(filter: ClipCategoryFilter) {
         _selectedFilter.value = filter
+    }
+
+    fun selectDevice(deviceID: String?) {
+        _selectedDeviceID.value = deviceID
     }
 
     fun toggleLan(enabled: Boolean) {
@@ -235,6 +260,10 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
     fun captureClipboardManually() {
         when (val read = clipboard.readPrimary()) {
             is ClipboardReadResult.Text -> {
+                if (clipboard.isRecentSelfWriteText(read.text) || coordinator.isEchoSuppressedText(read.text)) {
+                    showToast("剪贴板内容刚同步，无需重复发送")
+                    return
+                }
                 viewModelScope.launch {
                     val report = coordinator.captureLocalText(read.text)
                     val msg = when {
@@ -248,7 +277,7 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
                 }
             }
             is ClipboardReadResult.MediaUri -> {
-                captureMediaUris(listOf(read.uri))
+                captureMediaUris(listOf(read.uri), respectEchoGuard = true)
             }
             ClipboardReadResult.Empty -> {
                 showToast("系统剪贴板为空")
@@ -266,7 +295,7 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
-    fun captureMediaUris(uris: List<Uri>) {
+    fun captureMediaUris(uris: List<Uri>, respectEchoGuard: Boolean = false) {
         if (uris.isEmpty()) return
         viewModelScope.launch {
             _isUploadingMedia.value = true
@@ -278,6 +307,12 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
                     val media = clipboard.readMediaFromUri(uri)
                     if (media == null) {
                         errorMsg = "部分媒体无法读取或超过 16 MB 上限"
+                        continue
+                    }
+                    if (respectEchoGuard &&
+                        (clipboard.isRecentSelfWriteMedia(media.bytes) || coordinator.isEchoSuppressedMedia(media.bytes))
+                    ) {
+                        errorMsg = "剪贴板媒体刚同步，无需重复发送"
                         continue
                     }
                     val report = coordinator.captureLocalMedia(
@@ -308,11 +343,19 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
     }
 
     fun copyItem(item: ClipItem, cleanTrackingUrl: Boolean = false) {
+        // Suppress local echo before writing to system clipboard; keep origin intact and never re-push.
+        coordinator.suppressLocalEcho(item)
         if (item.hasBinaryMedia) {
             viewModelScope.launch {
                 val file = coordinator.ensureLocalMediaFile(item)
                 if (file != null) {
-                    clipboard.copyMediaFile(file)
+                    val bytes = withContext(Dispatchers.IO) {
+                        runCatching { file.readBytes() }.getOrNull()
+                    }
+                    if (bytes != null) {
+                        coordinator.suppressLocalEchoMedia(bytes, item.contentHash)
+                    }
+                    clipboard.copyMediaFile(file, contentHash = item.contentHash)
                     showToast("已复制媒体到系统剪贴板")
                 } else {
                     showToast("媒体尚未下载完成")
@@ -322,7 +365,10 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
         }
         val text = item.text ?: return
         val output = if (cleanTrackingUrl) ContentClassifier.cleanTrackingParameters(text) else text
-        clipboard.copyText(output)
+        if (output != text) {
+            coordinator.suppressLocalEchoText(output)
+        }
+        clipboard.copyText(output, contentHash = item.contentHash)
         showToast(if (cleanTrackingUrl) "已去除追踪参数并复制" else "已复制到系统剪贴板")
     }
 

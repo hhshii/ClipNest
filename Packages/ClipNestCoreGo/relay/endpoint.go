@@ -106,6 +106,12 @@ func HTTPBaseURL(baseURL *url.URL) (*url.URL, error) {
 
 // WebSocketURL constructs the validated `/ws?room=...&device=...` URL for RelayTransport.
 func WebSocketURL(baseURL *url.URL, roomID, deviceID string) (*url.URL, error) {
+	return WebSocketURLWithOptions(baseURL, roomID, deviceID, nil, 0)
+}
+
+// WebSocketURLWithOptions constructs the validated `/ws` URL with optional `since` (epoch ms)
+// and `replay_limit` query parameters for bounded reconnect replay.
+func WebSocketURLWithOptions(baseURL *url.URL, roomID, deviceID string, since *time.Time, replayLimit int) (*url.URL, error) {
 	trimmedRoom := strings.TrimSpace(roomID)
 	trimmedDevice := strings.TrimSpace(deviceID)
 	if trimmedRoom == "" || trimmedDevice == "" {
@@ -129,6 +135,12 @@ func WebSocketURL(baseURL *url.URL, roomID, deviceID string) (*url.URL, error) {
 	q := url.Values{}
 	q.Set("room", trimmedRoom)
 	q.Set("device", trimmedDevice)
+	if since != nil && !since.IsZero() {
+		q.Set("since", strconv.FormatInt(since.UTC().UnixMilli(), 10))
+	}
+	if replayLimit > 0 {
+		q.Set("replay_limit", strconv.Itoa(replayLimit))
+	}
 	v.RawQuery = q.Encode()
 	return v, nil
 }

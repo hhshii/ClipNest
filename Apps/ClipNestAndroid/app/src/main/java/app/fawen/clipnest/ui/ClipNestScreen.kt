@@ -104,6 +104,8 @@ fun ClipNestScreen(
     val roomFingerprint by viewModel.roomFingerprint.collectAsState()
     val keyMismatchWarning by viewModel.keyMismatchWarning.collectAsState()
     val items by viewModel.filteredItems.collectAsState()
+    val devices by viewModel.devices.collectAsState()
+    val selectedDeviceID by viewModel.selectedDeviceID.collectAsState()
     val searchQuery by viewModel.searchQuery.collectAsState()
     val selectedFilter by viewModel.selectedFilter.collectAsState()
     val toastMessage by viewModel.toastMessage.collectAsState()
@@ -272,10 +274,46 @@ fun ClipNestScreen(
                 }
             }
 
+            if (devices.size > 1) {
+                item(key = "device-filter-chips") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = selectedDeviceID == null,
+                            onClick = { viewModel.selectDevice(null) },
+                            label = { Text("全部设备") }
+                        )
+                        devices.forEach { device ->
+                            val label = if (device.deviceID == viewModel.localDeviceID) {
+                                "本机 (${device.itemCount})"
+                            } else {
+                                "${device.deviceName} (${device.itemCount})"
+                            }
+                            FilterChip(
+                                selected = selectedDeviceID == device.deviceID,
+                                onClick = {
+                                    viewModel.selectDevice(
+                                        if (selectedDeviceID == device.deviceID) null else device.deviceID
+                                    )
+                                },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                }
+            }
+
             if (items.isEmpty()) {
                 item(key = "empty-state") {
                     EmptyHistoryState(
-                        hasQuery = searchQuery.isNotBlank() || selectedFilter != ClipCategoryFilter.ALL,
+                        hasQuery = searchQuery.isNotBlank() ||
+                            selectedFilter != ClipCategoryFilter.ALL ||
+                            selectedDeviceID != null,
                         onCaptureClipboard = { viewModel.captureClipboardManually() },
                         modifier = Modifier.fillMaxWidth()
                     )

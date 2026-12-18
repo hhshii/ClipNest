@@ -229,13 +229,52 @@ public actor SQLiteClipStore: ClipStore {
         }
     }
 
-    public func list(limit: Int? = nil, query: String? = nil, pinnedOnly: Bool = false) async throws -> [ClipItem] {
+    public func attachLocalOCRText(
+        id: UUID,
+        expectedContentHash: String,
+        recognizedText: String
+    ) async throws -> ClipItem? {
+        guard !recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !ClipItem.isExcludedSecretText(recognizedText) else {
+            return nil
+        }
+        let db = try ensureOpen()
+        return try withWriteTransaction(db) {
+            let now = Date()
+            guard var current = try fetchItemLocked(id: id, db: db),
+                  !current.isDeleted,
+                  !Self.isExpired(current, at: now),
+                  current.kind == .image,
+                  current.contentHash == expectedContentHash,
+                  (current.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else {
+                return nil
+            }
+            current.text = recognizedText
+            try writeRowLocked(current, db: db)
+            try upsertFTSRowLocked(current, isUpdate: true, db: db)
+            markLocalWrite()
+            return current
+        }
+    }
+
+    public func list(
+        limit: Int? = nil,
+        query: String? = nil,
+        pinnedOnly: Bool = false,
+        originDeviceID: String? = nil
+    ) async throws -> [ClipItem] {
         let now = Date().timeIntervalSince1970
         let effectiveLimit = limit.flatMap { $0 > 0 ? $0 : nil }
+        let deviceFilter = originDeviceID.flatMap { $0.isEmpty ? nil : $0 }
 
         let isUnfiltered = query.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? true
         if isUnfiltered && self.db == nil {
-            if let cached = trySharedSnapshotRead(now: now, limit: effectiveLimit, pinnedOnly: pinnedOnly) {
+            if let cached = trySharedSnapshotRead(
+                now: now,
+                limit: effectiveLimit,
+                pinnedOnly: pinnedOnly,
+                originDeviceID: deviceFilter
+            ) {
                 return cached
             }
         }
@@ -244,7 +283,13 @@ public actor SQLiteClipStore: ClipStore {
 
         guard let rawQuery = query,
               !rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return try listUnfilteredWithCacheLocked(now: now, limit: effectiveLimit, pinnedOnly: pinnedOnly, db: db)
+            return try listUnfilteredWithCacheLocked(
+                now: now,
+                limit: effectiveLimit,
+                pinnedOnly: pinnedOnly,
+                originDeviceID: deviceFilter,
+                db: db
+            )
         }
 
         let trimmed = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -257,6 +302,7 @@ public actor SQLiteClipStore: ClipStore {
                 now: now,
                 limit: effectiveLimit,
                 pinnedOnly: pinnedOnly,
+                originDeviceID: deviceFilter,
                 db: db
             )
             if !ftsResults.isEmpty {
@@ -269,8 +315,66 @@ public actor SQLiteClipStore: ClipStore {
             now: now,
             limit: effectiveLimit,
             pinnedOnly: pinnedOnly,
+            originDeviceID: deviceFilter,
             db: db
         )
+    }
+
+    public func listDevices() async throws -> [ClipDeviceSummary] {
+        let nowDate = Date()
+        let now = nowDate.timeIntervalSince1970
+
+        if self.db == nil {
+            let path = databaseURL.path
+            if let entry = Self.sharedSnapshotLock.withLock({ Self.sharedSnapshots[path] }),
+               entry.fetchedLimit == nil,
+               (entry.earliestExpiresAt == nil || now < entry.earliestExpiresAt!) {
+                let current = currentDBFileVersion()
+                if current.dbStamp.exists, entry.version == current {
+                    return ClipDeviceSummary.summarize(from: entry.items, now: nowDate)
+                }
+            }
+        }
+
+        let db = try ensureOpen()
+        let currentVersion = try queryDataVersionLocked(db)
+        if let snapshot = warmSnapshot,
+           snapshot.dataVersion == currentVersion,
+           snapshot.localGeneration == localWriteGeneration,
+           snapshot.fetchedLimit == nil,
+           (snapshot.earliestExpiresAt == nil || now < snapshot.earliestExpiresAt!) {
+            return ClipDeviceSummary.summarize(from: snapshot.items, now: nowDate)
+        }
+
+        return try withCachedStatement(.listDevices, db: db) { stmt in
+            sqlite3_bind_double(stmt, 1, now)
+            sqlite3_bind_double(stmt, 2, now)
+            var summaries: [ClipDeviceSummary] = []
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
+                    guard let deviceID = columnString(stmt, index: 0), !deviceID.isEmpty else {
+                        continue
+                    }
+                    let deviceName = columnString(stmt, index: 1) ?? ""
+                    let itemCount = Int(sqlite3_column_int64(stmt, 2))
+                    let lastSeenAt = Date(timeIntervalSince1970: sqlite3_column_double(stmt, 3))
+                    summaries.append(
+                        ClipDeviceSummary(
+                            deviceID: deviceID,
+                            deviceName: deviceName,
+                            itemCount: itemCount,
+                            lastSeenAt: lastSeenAt
+                        )
+                    )
+                } else if rc == SQLITE_DONE {
+                    break
+                } else {
+                    throw statementError(db, code: rc)
+                }
+            }
+            return summaries
+        }
     }
 
     public func togglePin(id: UUID) async throws -> ClipItem? {
@@ -347,7 +451,7 @@ public actor SQLiteClipStore: ClipStore {
 
     // MARK: - Open, Schema & Migration
 
-    private static let currentSchemaVersion: Int32 = 2
+    private static let currentSchemaVersion: Int32 = 3
 
     private func ensureOpen() throws -> OpaquePointer {
         if let db { return db }
@@ -440,6 +544,10 @@ public actor SQLiteClipStore: ClipStore {
             try exec(db, sql: """
                 CREATE INDEX IF NOT EXISTS idx_clips_list_order
                     ON clips (deleted_at, is_pinned DESC, created_at DESC);
+                """)
+            try exec(db, sql: """
+                CREATE INDEX IF NOT EXISTS idx_clips_device_list_order
+                    ON clips (deleted_at, origin_device_id, is_pinned DESC, created_at DESC);
                 """)
             try exec(db, sql: """
                 CREATE INDEX IF NOT EXISTS idx_clips_created_at
@@ -586,7 +694,12 @@ public actor SQLiteClipStore: ClipStore {
         )
     }
 
-    private func trySharedSnapshotRead(now: Double, limit: Int?, pinnedOnly: Bool) -> [ClipItem]? {
+    private func trySharedSnapshotRead(
+        now: Double,
+        limit: Int?,
+        pinnedOnly: Bool,
+        originDeviceID: String?
+    ) -> [ClipItem]? {
         let path = databaseURL.path
         guard let entry = Self.sharedSnapshotLock.withLock({ Self.sharedSnapshots[path] }) else {
             return nil
@@ -596,6 +709,12 @@ public actor SQLiteClipStore: ClipStore {
               entry.version == current,
               (entry.earliestExpiresAt == nil || now < entry.earliestExpiresAt!) else {
             return nil
+        }
+        if let originDeviceID {
+            // Only satisfy device-filtered queries from a complete snapshot so older items from this device aren't missed.
+            guard entry.fetchedLimit == nil else { return nil }
+            let source = pinnedOnly ? (entry.pinnedItems ?? entry.items.filter(\.isPinned)) : entry.items
+            return Self.filterByDevice(source, originDeviceID: originDeviceID, limit: limit)
         }
         if !pinnedOnly {
             let coversRequest: Bool
@@ -616,6 +735,20 @@ public actor SQLiteClipStore: ClipStore {
             return Array(pinned.prefix(limit))
         }
         return nil
+    }
+
+    private static func filterByDevice(_ items: [ClipItem], originDeviceID: String, limit: Int?) -> [ClipItem] {
+        var result: [ClipItem] = []
+        if let limit {
+            result.reserveCapacity(min(limit, items.count))
+        }
+        for item in items where item.originDeviceID == originDeviceID {
+            result.append(item)
+            if let limit, result.count >= limit {
+                break
+            }
+        }
+        return result
     }
 
     private func resetPruneTracking() {
@@ -707,23 +840,24 @@ public actor SQLiteClipStore: ClipStore {
                 guard ClipConflictResolver.isNewer(item, than: existing) else {
                     return .ignoredDuplicate(existing)
                 }
-                try writeRowLocked(item, db: db)
-                if item.isDeleted {
-                    try deleteFTSRowLocked(id: item.id, db: db)
+                let merged = ClipConflictResolver.preserveOrigin(from: existing, into: item)
+                try writeRowLocked(merged, db: db)
+                if merged.isDeleted {
+                    try deleteFTSRowLocked(id: merged.id, db: db)
                 } else {
-                    try upsertFTSRowLocked(item, isUpdate: true, db: db)
+                    try upsertFTSRowLocked(merged, isUpdate: true, db: db)
                 }
                 if let count = trackedUnpinnedCount {
                     let wasActiveUnpinned = !existing.isDeleted && !existing.isPinned
-                    let isActiveUnpinned = !item.isDeleted && !item.isPinned
+                    let isActiveUnpinned = !merged.isDeleted && !merged.isPinned
                     trackedUnpinnedCount = max(0, count + (isActiveUnpinned ? 1 : 0) - (wasActiveUnpinned ? 1 : 0))
                 }
-                if !item.isDeleted, let exp = item.expiresAt?.timeIntervalSince1970 {
+                if !merged.isDeleted, let exp = merged.expiresAt?.timeIntervalSince1970 {
                     recordExpiryTimestamp(exp)
-                } else if item.isDeleted, let del = item.deletedAt?.timeIntervalSince1970 {
+                } else if merged.isDeleted, let del = merged.deletedAt?.timeIntervalSince1970 {
                     recordTombstoneTimestamp(del)
                 }
-                return .updated(item)
+                return .updated(merged)
             }
             // Existing row was expired and non-deleted; replacing it cleanly.
             try writeRowLocked(item, db: db)
@@ -751,19 +885,37 @@ public actor SQLiteClipStore: ClipStore {
 
         let nowSec = now.timeIntervalSince1970
 
-        if let latest = try fetchLatestActiveLocked(now: nowSec, db: db),
-           latest.contentHash == item.contentHash {
-            return .ignoredDuplicate(latest)
-        }
-
         if let recentSame = try fetchRecentSameLocked(
-            originDeviceID: item.originDeviceID,
             contentHash: item.contentHash,
             createdAt: item.createdAt.timeIntervalSince1970,
             now: nowSec,
             db: db
         ) {
+            if ClipConflictResolver.incomingWinsCrossDeviceDedup(item, over: recentSame) {
+                let merged = ClipConflictResolver.mergeCrossDeviceWinner(item, replacing: recentSame)
+                try deleteFTSRowLocked(id: recentSame.id, db: db)
+                try withCachedStatement(.deleteClipByID, db: db) { stmt in
+                    bindText(stmt, index: 1, value: recentSame.id.uuidString)
+                    try stepDone(stmt, db: db)
+                }
+                try writeRowLocked(merged, db: db)
+                try upsertFTSRowLocked(merged, isUpdate: false, db: db)
+                if let count = trackedUnpinnedCount {
+                    let wasActiveUnpinned = !recentSame.isPinned
+                    let isActiveUnpinned = !merged.isPinned
+                    trackedUnpinnedCount = max(0, count + (isActiveUnpinned ? 1 : 0) - (wasActiveUnpinned ? 1 : 0))
+                }
+                if let exp = merged.expiresAt?.timeIntervalSince1970 {
+                    recordExpiryTimestamp(exp)
+                }
+                return .updated(merged)
+            }
             return .ignoredDuplicate(recentSame)
+        }
+
+        if let latest = try fetchLatestActiveLocked(now: nowSec, db: db),
+           latest.contentHash == item.contentHash {
+            return .ignoredDuplicate(latest)
         }
 
         try writeRowLocked(item, db: db)
@@ -950,14 +1102,27 @@ public actor SQLiteClipStore: ClipStore {
         case listUnfilteredAllLimit
         case listUnfilteredPinned
         case listUnfilteredPinnedLimit
+        case listUnfilteredDeviceAll
+        case listUnfilteredDeviceAllLimit
+        case listUnfilteredDevicePinned
+        case listUnfilteredDevicePinnedLimit
         case listFTSAll
         case listFTSAllLimit
         case listFTSPinned
         case listFTSPinnedLimit
+        case listFTSDeviceAll
+        case listFTSDeviceAllLimit
+        case listFTSDevicePinned
+        case listFTSDevicePinnedLimit
         case listLIKEAll
         case listLIKEAllLimit
         case listLIKEPinned
         case listLIKEPinnedLimit
+        case listLIKEDeviceAll
+        case listLIKEDeviceAllLimit
+        case listLIKEDevicePinned
+        case listLIKEDevicePinnedLimit
+        case listDevices
         case pruneExpiredFTS
         case pruneExpiredClips
         case pruneTombstones
@@ -988,9 +1153,9 @@ public actor SQLiteClipStore: ClipStore {
                     SELECT \(SQLiteClipStore.selectColumns) FROM clips
                     WHERE deleted_at IS NULL
                       AND (expires_at IS NULL OR expires_at > ?)
-                      AND origin_device_id = ?
                       AND content_hash = ?
-                      AND ABS(created_at - ?) < 5.0
+                      AND ABS(created_at - ?) < 30.0
+                    ORDER BY created_at ASC, origin_device_id ASC
                     LIMIT 1;
                     """
             case .writeRow:
@@ -1039,6 +1204,36 @@ public actor SQLiteClipStore: ClipStore {
                       AND is_pinned = 1
                     ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
                     """
+            case .listUnfilteredDeviceAll:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND origin_device_id = ?
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    ORDER BY is_pinned DESC, created_at DESC;
+                    """
+            case .listUnfilteredDeviceAllLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND origin_device_id = ?
+                      AND (expires_at IS NULL OR expires_at > ?)
+                    ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
+                    """
+            case .listUnfilteredDevicePinned:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND origin_device_id = ?
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_pinned = 1
+                    ORDER BY is_pinned DESC, created_at DESC;
+                    """
+            case .listUnfilteredDevicePinnedLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL AND origin_device_id = ?
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_pinned = 1
+                    ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
+                    """
             case .listFTSAll:
                 return """
                     SELECT \(SQLiteClipStore.selectPrefixedColumns)
@@ -1077,6 +1272,52 @@ public actor SQLiteClipStore: ClipStore {
                     INNER JOIN clips_fts f ON f.clip_id = c.id
                     WHERE clips_fts MATCH ?
                       AND c.deleted_at IS NULL
+                      AND (c.expires_at IS NULL OR c.expires_at > ?)
+                      AND c.is_pinned = 1
+                    ORDER BY c.is_pinned DESC, c.created_at DESC LIMIT ?;
+                    """
+            case .listFTSDeviceAll:
+                return """
+                    SELECT \(SQLiteClipStore.selectPrefixedColumns)
+                    FROM clips c
+                    INNER JOIN clips_fts f ON f.clip_id = c.id
+                    WHERE clips_fts MATCH ?
+                      AND c.deleted_at IS NULL
+                      AND c.origin_device_id = ?
+                      AND (c.expires_at IS NULL OR c.expires_at > ?)
+                    ORDER BY c.is_pinned DESC, c.created_at DESC;
+                    """
+            case .listFTSDeviceAllLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectPrefixedColumns)
+                    FROM clips c
+                    INNER JOIN clips_fts f ON f.clip_id = c.id
+                    WHERE clips_fts MATCH ?
+                      AND c.deleted_at IS NULL
+                      AND c.origin_device_id = ?
+                      AND (c.expires_at IS NULL OR c.expires_at > ?)
+                    ORDER BY c.is_pinned DESC, c.created_at DESC LIMIT ?;
+                    """
+            case .listFTSDevicePinned:
+                return """
+                    SELECT \(SQLiteClipStore.selectPrefixedColumns)
+                    FROM clips c
+                    INNER JOIN clips_fts f ON f.clip_id = c.id
+                    WHERE clips_fts MATCH ?
+                      AND c.deleted_at IS NULL
+                      AND c.origin_device_id = ?
+                      AND (c.expires_at IS NULL OR c.expires_at > ?)
+                      AND c.is_pinned = 1
+                    ORDER BY c.is_pinned DESC, c.created_at DESC;
+                    """
+            case .listFTSDevicePinnedLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectPrefixedColumns)
+                    FROM clips c
+                    INNER JOIN clips_fts f ON f.clip_id = c.id
+                    WHERE clips_fts MATCH ?
+                      AND c.deleted_at IS NULL
+                      AND c.origin_device_id = ?
                       AND (c.expires_at IS NULL OR c.expires_at > ?)
                       AND c.is_pinned = 1
                     ORDER BY c.is_pinned DESC, c.created_at DESC LIMIT ?;
@@ -1135,6 +1376,83 @@ public actor SQLiteClipStore: ClipStore {
                       )
                     ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
                     """
+            case .listLIKEDeviceAll:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND origin_device_id = ?
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND (
+                        LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
+                        OR LOWER(tags_text) LIKE ? ESCAPE '\\'
+                        OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY is_pinned DESC, created_at DESC;
+                    """
+            case .listLIKEDeviceAllLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND origin_device_id = ?
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND (
+                        LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
+                        OR LOWER(tags_text) LIKE ? ESCAPE '\\'
+                        OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
+                    """
+            case .listLIKEDevicePinned:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND origin_device_id = ?
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_pinned = 1
+                      AND (
+                        LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
+                        OR LOWER(tags_text) LIKE ? ESCAPE '\\'
+                        OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY is_pinned DESC, created_at DESC;
+                    """
+            case .listLIKEDevicePinnedLimit:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NULL
+                      AND origin_device_id = ?
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND is_pinned = 1
+                      AND (
+                        LOWER(COALESCE(text, '')) LIKE ? ESCAPE '\\'
+                        OR LOWER(tags_text) LIKE ? ESCAPE '\\'
+                        OR LOWER(origin_device_name) LIKE ? ESCAPE '\\'
+                        OR LOWER(COALESCE(media_file_name, '')) LIKE ? ESCAPE '\\'
+                      )
+                    ORDER BY is_pinned DESC, created_at DESC LIMIT ?;
+                    """
+            case .listDevices:
+                return """
+                    SELECT
+                        origin_device_id,
+                        (SELECT c2.origin_device_name FROM clips c2
+                         WHERE c2.deleted_at IS NULL
+                           AND (c2.expires_at IS NULL OR c2.expires_at > ?)
+                           AND c2.origin_device_id = clips.origin_device_id
+                         ORDER BY c2.created_at DESC, c2.updated_at DESC
+                         LIMIT 1) AS latest_device_name,
+                        COUNT(*) AS item_count,
+                        MAX(created_at) AS last_seen_at
+                    FROM clips
+                    WHERE deleted_at IS NULL
+                      AND (expires_at IS NULL OR expires_at > ?)
+                      AND origin_device_id != ''
+                    GROUP BY origin_device_id
+                    ORDER BY last_seen_at DESC, origin_device_id ASC;
+                    """
             case .pruneExpiredFTS:
                 return """
                     DELETE FROM clips_fts
@@ -1188,6 +1506,7 @@ public actor SQLiteClipStore: ClipStore {
         now: Double,
         limit: Int?,
         pinnedOnly: Bool,
+        originDeviceID: String?,
         db: OpaquePointer
     ) throws -> [ClipItem] {
         // Read data_version BEFORE SELECT so an external write concurrent with SELECT
@@ -1198,7 +1517,12 @@ public actor SQLiteClipStore: ClipStore {
            snapshot.dataVersion == currentVersion,
            snapshot.localGeneration == localWriteGeneration,
            (snapshot.earliestExpiresAt == nil || now < snapshot.earliestExpiresAt!) {
-            if !pinnedOnly {
+            if let originDeviceID {
+                if snapshot.fetchedLimit == nil {
+                    let source = pinnedOnly ? (snapshot.pinnedItems ?? snapshot.items.filter(\.isPinned)) : snapshot.items
+                    return Self.filterByDevice(source, originDeviceID: originDeviceID, limit: limit)
+                }
+            } else if !pinnedOnly {
                 let coversRequest: Bool
                 if let fetched = snapshot.fetchedLimit {
                     coversRequest = (limit != nil && limit! <= fetched) || snapshot.items.count < fetched
@@ -1240,9 +1564,15 @@ public actor SQLiteClipStore: ClipStore {
         }
 
         let preQueryFileVersion = currentDBFileVersion()
-        let rows = try listUnfilteredLocked(now: now, limit: limit, pinnedOnly: pinnedOnly, db: db)
+        let rows = try listUnfilteredLocked(
+            now: now,
+            limit: limit,
+            pinnedOnly: pinnedOnly,
+            originDeviceID: originDeviceID,
+            db: db
+        )
 
-        if !pinnedOnly {
+        if !pinnedOnly && originDeviceID == nil {
             let isComplete = (limit == nil) || (rows.count < limit!)
             var earliest: Double?
             for item in rows {
@@ -1316,7 +1646,6 @@ public actor SQLiteClipStore: ClipStore {
     }
 
     private func fetchRecentSameLocked(
-        originDeviceID: String,
         contentHash: String,
         createdAt: Double,
         now: Double,
@@ -1324,9 +1653,8 @@ public actor SQLiteClipStore: ClipStore {
     ) throws -> ClipItem? {
         try withCachedStatement(.fetchRecentSame, db: db) { stmt in
             sqlite3_bind_double(stmt, 1, now)
-            bindText(stmt, index: 2, value: originDeviceID)
-            bindText(stmt, index: 3, value: contentHash)
-            sqlite3_bind_double(stmt, 4, createdAt)
+            bindText(stmt, index: 2, value: contentHash)
+            sqlite3_bind_double(stmt, 3, createdAt)
             let rc = sqlite3_step(stmt)
             if rc == SQLITE_ROW {
                 return decodeRow(stmt)
@@ -1342,8 +1670,26 @@ public actor SQLiteClipStore: ClipStore {
         now: Double,
         limit: Int?,
         pinnedOnly: Bool,
+        originDeviceID: String?,
         db: OpaquePointer
     ) throws -> [ClipItem] {
+        if let originDeviceID {
+            let key: StatementKey = switch (pinnedOnly, limit != nil) {
+            case (false, false): .listUnfilteredDeviceAll
+            case (false, true): .listUnfilteredDeviceAllLimit
+            case (true, false): .listUnfilteredDevicePinned
+            case (true, true): .listUnfilteredDevicePinnedLimit
+            }
+            return try withCachedStatement(key, db: db) { stmt in
+                bindText(stmt, index: 1, value: originDeviceID)
+                sqlite3_bind_double(stmt, 2, now)
+                if let limit {
+                    sqlite3_bind_int64(stmt, 3, Int64(limit))
+                }
+                return try readAllRows(stmt, db: db, capacityHint: limit)
+            }
+        }
+
         let key: StatementKey = switch (pinnedOnly, limit != nil) {
         case (false, false): .listUnfilteredAll
         case (false, true): .listUnfilteredAllLimit
@@ -1365,8 +1711,27 @@ public actor SQLiteClipStore: ClipStore {
         now: Double,
         limit: Int?,
         pinnedOnly: Bool,
+        originDeviceID: String?,
         db: OpaquePointer
     ) throws -> [ClipItem] {
+        if let originDeviceID {
+            let key: StatementKey = switch (pinnedOnly, limit != nil) {
+            case (false, false): .listFTSDeviceAll
+            case (false, true): .listFTSDeviceAllLimit
+            case (true, false): .listFTSDevicePinned
+            case (true, true): .listFTSDevicePinnedLimit
+            }
+            return try withCachedStatement(key, db: db) { stmt in
+                bindText(stmt, index: 1, value: ftsQuery)
+                bindText(stmt, index: 2, value: originDeviceID)
+                sqlite3_bind_double(stmt, 3, now)
+                if let limit {
+                    sqlite3_bind_int64(stmt, 4, Int64(limit))
+                }
+                return try readAllRows(stmt, db: db, capacityHint: limit)
+            }
+        }
+
         let key: StatementKey = switch (pinnedOnly, limit != nil) {
         case (false, false): .listFTSAll
         case (false, true): .listFTSAllLimit
@@ -1389,10 +1754,32 @@ public actor SQLiteClipStore: ClipStore {
         now: Double,
         limit: Int?,
         pinnedOnly: Bool,
+        originDeviceID: String?,
         db: OpaquePointer
     ) throws -> [ClipItem] {
         let escaped = Self.escapeLIKEPattern(query.lowercased())
         let pattern = "%\(escaped)%"
+
+        if let originDeviceID {
+            let key: StatementKey = switch (pinnedOnly, limit != nil) {
+            case (false, false): .listLIKEDeviceAll
+            case (false, true): .listLIKEDeviceAllLimit
+            case (true, false): .listLIKEDevicePinned
+            case (true, true): .listLIKEDevicePinnedLimit
+            }
+            return try withCachedStatement(key, db: db) { stmt in
+                bindText(stmt, index: 1, value: originDeviceID)
+                sqlite3_bind_double(stmt, 2, now)
+                bindText(stmt, index: 3, value: pattern)
+                bindText(stmt, index: 4, value: pattern)
+                bindText(stmt, index: 5, value: pattern)
+                bindText(stmt, index: 6, value: pattern)
+                if let limit {
+                    sqlite3_bind_int64(stmt, 7, Int64(limit))
+                }
+                return try readAllRows(stmt, db: db, capacityHint: limit)
+            }
+        }
 
         let key: StatementKey = switch (pinnedOnly, limit != nil) {
         case (false, false): .listLIKEAll

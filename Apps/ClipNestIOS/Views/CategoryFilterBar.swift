@@ -1,3 +1,4 @@
+import ClipNestCore
 import SwiftUI
 
 /// Equal-width 5-category capsule filter bar tailored for the iOS Widget Bento layout.
@@ -86,5 +87,130 @@ struct CategoryFilterBar: View {
             base
                 .matchedGeometryEffect(id: "activeCategoryPill", in: selectionNamespace)
         }
+    }
+}
+
+/// Horizontal scrollable device origin filter strip displayed below `CategoryFilterBar`
+/// whenever multiple devices exist in history (or a device filter is active).
+struct DeviceFilterStrip: View {
+    let selectedFilter: IOSDeviceFilter
+    let localDeviceName: String
+    let totalCount: Int
+    let localCount: Int
+    let remoteDevices: [ClipDeviceSummary]
+    let onSelect: (IOSDeviceFilter) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var glideAnimation: Animation {
+        ClipMotion.adaptive(ClipMotion.tactile, reduceMotion: reduceMotion)
+    }
+
+    var body: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                deviceChip(
+                    filter: .all,
+                    title: "全部设备",
+                    systemImage: "square.stack.3d.up",
+                    count: totalCount,
+                    isRemote: false
+                )
+
+                deviceChip(
+                    filter: .local,
+                    title: "本机",
+                    systemImage: ClipFormatting.deviceSymbol(for: localDeviceName),
+                    count: localCount,
+                    isRemote: false
+                )
+
+                ForEach(remoteDevices) { device in
+                    let label = device.deviceName.isEmpty ? "其他设备" : device.deviceName
+                    deviceChip(
+                        filter: .device(id: device.deviceID, name: label),
+                        title: label,
+                        systemImage: ClipFormatting.deviceSymbol(for: label),
+                        count: device.itemCount,
+                        isRemote: true
+                    )
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 2)
+        }
+        .animation(glideAnimation, value: selectedFilter)
+    }
+
+    private func deviceChip(
+        filter: IOSDeviceFilter,
+        title: String,
+        systemImage: String,
+        count: Int,
+        isRemote: Bool
+    ) -> some View {
+        let isSelected = selectedFilter == filter
+
+        return Button {
+            withAnimation(glideAnimation) {
+                onSelect(isSelected && filter != .all ? .all : filter)
+            }
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: systemImage)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(
+                        isSelected
+                            ? Color.white
+                            : (isRemote ? Color.accentColor : .secondary)
+                    )
+                    .accessibilityHidden(true)
+
+                Text(title)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(isSelected ? Color.white : .primary)
+                    .lineLimit(1)
+
+                if count > 0 {
+                    Text("\(count)")
+                        .font(.caption2.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.88) : .secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            isSelected
+                                ? Color.white.opacity(0.20)
+                                : Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06),
+                            in: Capsule()
+                        )
+                        .contentTransition(.numericText())
+                }
+            }
+            .padding(.horizontal, 11)
+            .frame(height: 30)
+            .background {
+                Capsule()
+                    .fill(
+                        isSelected
+                            ? Color.accentColor
+                            : Color(.secondarySystemGroupedBackground)
+                    )
+                    .overlay {
+                        Capsule()
+                            .strokeBorder(
+                                isSelected
+                                    ? Color.accentColor.opacity(0.2)
+                                    : Color.primary.opacity(colorScheme == .dark ? 0.09 : 0.06),
+                                lineWidth: 0.6
+                            )
+                    }
+            }
+            .contentShape(Capsule())
+        }
+        .buttonStyle(ScalePressButtonStyle(pressedScale: 0.94))
+        .hoverEffect(.highlight)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityLabel("\(title)，\(count) 条")
     }
 }

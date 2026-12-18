@@ -24,16 +24,19 @@ final class KeyboardSessionModel {
     }
 
     var items: [ClipItem] = []
+    var knownDevices: [ClipDeviceSummary] = []
     var isLoading = false
     var isSyncingPasteboard = false
     var hasFullAccess = false
     var needsInputModeSwitchKey = true
     var banner: BannerState?
 
+    @ObservationIgnored let localDeviceID: String = KeyboardSessionModel.sharedDeviceID()
     @ObservationIgnored private let store = SQLiteClipStore()
     @ObservationIgnored private let mediaStore = MediaFileStore()
     @ObservationIgnored private var bannerDismissTask: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    private static let pasteboardChangeCountKey = "clipnest.pasteboard.lastHandledChangeCount"
 
     @ObservationIgnored var onInsertText: ((String) -> Void)?
     @ObservationIgnored var onDeleteBackward: (() -> Void)?
@@ -45,11 +48,14 @@ final class KeyboardSessionModel {
         isLoading = items.isEmpty
         loadTask = Task { [weak self] in
             guard let self else { return }
-            let fetched = (try? await self.store.list(limit: 48, query: nil, pinnedOnly: false)) ?? []
+            async let fetchedTask = (try? await self.store.list(limit: 48, query: nil, pinnedOnly: false)) ?? []
+            async let devicesTask = (try? await self.store.listDevices()) ?? []
+            let (fetched, devices) = await (fetchedTask, devicesTask)
             guard !Task.isCancelled else { return }
             let now = Date()
             let visible = fetched.filter { $0.canUseContent(at: now) }
             self.items = visible
+            self.knownDevices = devices
             self.isLoading = false
         }
     }
@@ -80,14 +86,16 @@ final class KeyboardSessionModel {
             }()
 
             if let imageData, let image = UIImage(data: imageData) {
-                UIPasteboard.general.image = image
+                UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: image]], options: [.localOnly: true])
+                Self.markPasteboardChangeCountHandled()
                 showBanner("已复制图片到剪贴板，可长按粘贴", symbol: "photo.fill", tone: .success)
                 return
             }
         }
 
         if let text = usableInsertText(for: item) {
-            UIPasteboard.general.string = text
+            UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]], options: [.localOnly: true])
+            Self.markPasteboardChangeCountHandled()
             showBanner("已复制到剪贴板", symbol: "doc.on.doc.fill", tone: .success)
             return
         }
@@ -108,7 +116,8 @@ final class KeyboardSessionModel {
             defer { self.isSyncingPasteboard = false }
 
             let pasteboard = UIPasteboard.general
-            let deviceID = Self.sharedDeviceID()
+            let changeCount = pasteboard.changeCount
+            let deviceID = self.localDeviceID
             let deviceName = UIDevice.current.name
 
             if let rawString = pasteboard.string {
@@ -118,6 +127,7 @@ final class KeyboardSessionModel {
                     return
                 }
                 guard !ClipItem.isExcludedSecretText(rawString) else {
+                    Self.markPasteboardChangeCountHandled(changeCount)
                     self.showBanner("同步密钥不会写入剪贴板历史", symbol: "lock.shield.fill", tone: .info)
                     return
                 }
@@ -130,6 +140,7 @@ final class KeyboardSessionModel {
                     tags: classified.tags
                 )
                 if let outcome = try? await self.store.upsert(clip) {
+                    Self.markPasteboardChangeCountHandled(changeCount)
                     switch outcome {
                     case .ignoredDuplicate:
                         self.showBanner("剪贴板内容已在历史中", symbol: "checkmark.circle", tone: .info)
@@ -157,6 +168,7 @@ final class KeyboardSessionModel {
                     tags: ["url"]
                 )
                 if let outcome = try? await self.store.upsert(clip) {
+                    Self.markPasteboardChangeCountHandled(changeCount)
                     if case .ignoredDuplicate = outcome {
                         self.showBanner("链接已在历史中", symbol: "checkmark.circle", tone: .info)
                     } else {
@@ -171,7 +183,7 @@ final class KeyboardSessionModel {
             }
 
             if let image = pasteboard.image,
-               let jpegData = image.jpegData(compressionQuality: 0.82) {
+               let jpegData = image.jpegData(compressionQuality: 0.85) {
                 let itemID = UUID()
                 let thumbData = Self.makeThumbnailJPEG(from: image, maxDimension: 220)
                 guard let localName = try? self.mediaStore.save(data: jpegData, id: itemID, fileExtension: "jpg") else {
@@ -185,7 +197,7 @@ final class KeyboardSessionModel {
                     kind: .image,
                     text: ocrText,
                     thumbnailData: thumbData,
-                    mediaFileName: "clipboard-image.jpg",
+                    mediaFileName: "clipboard.jpg",
                     mediaMimeType: "image/jpeg",
                     mediaByteSize: jpegData.count,
                     localMediaFileName: localName,
@@ -195,6 +207,7 @@ final class KeyboardSessionModel {
                     tags: ocrText == nil ? ["image"] : ["image", "ocr"]
                 )
                 if let outcome = try? await self.store.upsert(clip) {
+                    Self.markPasteboardChangeCountHandled(changeCount)
                     if case .ignoredDuplicate = outcome {
                         self.mediaStore.delete(fileName: localName)
                         self.showBanner("图片已在历史中", symbol: "checkmark.circle", tone: .info)
@@ -257,6 +270,11 @@ final class KeyboardSessionModel {
         guard let text = item.text else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return trimmed.isEmpty ? nil : text
+    }
+
+    private static func markPasteboardChangeCountHandled(_ count: Int = UIPasteboard.general.changeCount) {
+        UserDefaults(suiteName: AppGroupConfig.appGroupID)?.set(count, forKey: pasteboardChangeCountKey)
+        UserDefaults.standard.set(count, forKey: pasteboardChangeCountKey)
     }
 
     private static func sharedDeviceID() -> String {

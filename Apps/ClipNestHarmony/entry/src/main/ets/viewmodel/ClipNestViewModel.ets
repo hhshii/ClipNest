@@ -1,11 +1,12 @@
 import { common } from '@kit.AbilityKit';
 import { ClipItem, isExcludedSecretText } from '../core/ClipItem';
-import { InMemoryClipStore } from '../core/ClipStore';
+import { ClipDeviceSummary, InMemoryClipStore } from '../core/ClipStore';
 import { cleanTrackingParameters } from '../core/ContentClassifier';
 import { E2EECrypto, E2EEError } from '../core/E2EECrypto';
 import { DEFAULT_RELAY_URL, validateRelayBaseURL } from '../core/RelayEndpoint';
 import {
   ChannelState,
+  ReceiveSource,
   SyncChannelKind,
   SyncCoordinator,
   SyncDiagnosticEvent,
@@ -30,6 +31,8 @@ export type ClipFilterCategory = 'all' | 'pinned' | 'text' | 'link' | 'media';
 export interface ViewStateSnapshot {
   items: ClipItem[];
   filteredItems: ClipItem[];
+  devices: ClipDeviceSummary[];
+  selectedDeviceID: string;
   selectedCategory: ClipFilterCategory;
   searchQuery: string;
   roomFingerprint: string;
@@ -63,6 +66,8 @@ export class ClipNestViewModel {
   private listeners: Array<(snapshot: ViewStateSnapshot) => void> = [];
 
   private items: ClipItem[] = [];
+  private devices: ClipDeviceSummary[] = [];
+  private selectedDeviceID: string = '';
   private selectedCategory: ClipFilterCategory = 'all';
   private searchQuery: string = '';
   private roomFingerprint: string = '--------';
@@ -109,6 +114,8 @@ export class ClipNestViewModel {
     return {
       items: this.items,
       filteredItems: this.computeFilteredItems(),
+      devices: this.devices,
+      selectedDeviceID: this.selectedDeviceID,
       selectedCategory: this.selectedCategory,
       searchQuery: this.searchQuery,
       roomFingerprint: this.roomFingerprint,
@@ -240,6 +247,13 @@ export class ClipNestViewModel {
           this.showToast('检测到剪存同步密钥，已自动忽略避免外泄');
           return;
         }
+        if (
+          this.clipboard.isRecentSelfWriteText(clip.text) ||
+          this.coordinator.isEchoSuppressedText(clip.text)
+        ) {
+          this.showToast('剪贴板内容刚同步，无需重复发送');
+          return;
+        }
         const report = await this.coordinator.captureLocalText(clip.text);
         if (report.realtimeChannelsUsed.length > 0) {
           this.showToast(`已加密同步 (${report.realtimeChannelsUsed.join(' + ').toUpperCase()})`);
@@ -247,6 +261,13 @@ export class ClipNestViewModel {
           this.showToast('已保存到本地剪存');
         }
       } else if (clip.kind === 'image' && clip.imageBytes) {
+        if (
+          this.clipboard.isRecentSelfWriteImage(clip.imageBytes) ||
+          this.coordinator.isEchoSuppressedMedia(clip.imageBytes)
+        ) {
+          this.showToast('剪贴板图片刚同步，无需重复发送');
+          return;
+        }
         this.isUploadingMedia = true;
         this.emit();
         try {
@@ -366,11 +387,16 @@ export class ClipNestViewModel {
   }
 
   async copyItem(item: ClipItem, cleanURL: boolean = false): Promise<void> {
+    // Suppress local echo BEFORE writing to pasteboard; never mutate origin or re-push.
+    this.coordinator?.suppressLocalEcho(item);
     if (item.text !== undefined && item.text.length > 0) {
       const targetText = cleanURL && item.kind === 'url'
         ? cleanTrackingParameters(item.text)
         : item.text;
-      await this.clipboard.writeText(targetText);
+      if (targetText !== item.text) {
+        this.coordinator?.suppressLocalEchoText(targetText);
+      }
+      await this.clipboard.writeText(targetText, item.contentHash);
       this.showToast(cleanURL ? '已去追踪参数并复制' : '已复制到剪贴板');
       return;
     }
@@ -379,7 +405,8 @@ export class ClipNestViewModel {
       if (localName) {
         const bytes = await this.coordinator.readLocalMediaBytes(localName);
         if (bytes && bytes.length > 0) {
-          await this.clipboard.writeImageBytes(bytes);
+          this.coordinator.suppressLocalEchoMedia(bytes, item.contentHash);
+          await this.clipboard.writeImageBytes(bytes, item.contentHash);
           this.showToast('已复制图片到剪贴板');
           return;
         }
@@ -470,6 +497,11 @@ export class ClipNestViewModel {
     this.emit();
   }
 
+  setSelectedDeviceID(deviceID: string): void {
+    this.selectedDeviceID = deviceID;
+    this.emit();
+  }
+
   setSearchQuery(query: string): void {
     this.searchQuery = query;
     this.emit();
@@ -517,8 +549,12 @@ export class ClipNestViewModel {
       blobClient,
       lanEnabled: this.preferences.lanEnabled,
       relayEnabled: this.preferences.relayEnabled,
-      onRemoteItemReceived: async (item: ClipItem, channel: SyncChannelKind) => {
-        await this.handleRemoteItemReceived(item, channel);
+      onRemoteItemReceived: async (
+        item: ClipItem,
+        channel: SyncChannelKind,
+        source?: ReceiveSource
+      ) => {
+        await this.handleRemoteItemReceived(item, channel, source ?? 'realtime');
       },
       onDiagnosticEvent: (event: SyncDiagnosticEvent) => {
         this.handleDiagnosticEvent(event);
@@ -534,17 +570,60 @@ export class ClipNestViewModel {
     this.emit();
   }
 
-  private async handleRemoteItemReceived(item: ClipItem, channel: SyncChannelKind): Promise<void> {
+  private shouldAutoWriteToPasteboard(item: ClipItem, source: ReceiveSource): boolean {
+    if (!this.preferences.autoWriteRemoteToPasteboard) {
+      return false;
+    }
+    if (source === 'realtime') {
+      return true;
+    }
+    // Never overwrite system pasteboard with stale backfill items;
+    // only allow a single newest fresh item (<= 2 minutes old and newer than latest local clip).
+    const ageMs = Date.now() - item.createdAt.getTime();
+    if (ageMs > 2 * 60 * 1000) {
+      return false;
+    }
+    let latestLocalCreatedMs = -1;
+    for (let i = 0; i < this.items.length; i++) {
+      const existing = this.items[i];
+      if (existing.originDeviceID === this.preferences.deviceID) {
+        const ts = existing.createdAt.getTime();
+        if (ts > latestLocalCreatedMs) {
+          latestLocalCreatedMs = ts;
+        }
+      }
+    }
+    if (latestLocalCreatedMs >= 0 && item.createdAt.getTime() <= latestLocalCreatedMs) {
+      return false;
+    }
+    return true;
+  }
+
+  private async handleRemoteItemReceived(
+    item: ClipItem,
+    channel: SyncChannelKind,
+    source: ReceiveSource = 'realtime'
+  ): Promise<void> {
     this.keyMismatchWarning = false;
-    if (this.preferences.autoWriteRemoteToPasteboard) {
+    if (this.shouldAutoWriteToPasteboard(item, source)) {
       if (item.text !== undefined && item.text.length > 0) {
-        if (!this.clipboard.isRecentSelfWrite(item.contentHash)) {
-          await this.clipboard.writeText(item.text);
+        if (
+          !this.clipboard.isRecentSelfWrite(item.contentHash) &&
+          !this.clipboard.isRecentSelfWriteText(item.text)
+        ) {
+          this.coordinator?.suppressLocalEcho(item);
+          await this.clipboard.writeText(item.text, item.contentHash);
         }
       } else if (item.kind === 'image' && item.localMediaFileName && this.coordinator) {
         const bytes = await this.coordinator.readLocalMediaBytes(item.localMediaFileName);
-        if (bytes && bytes.length > 0 && !this.clipboard.isRecentSelfWrite(item.contentHash)) {
-          await this.clipboard.writeImageBytes(bytes);
+        if (
+          bytes &&
+          bytes.length > 0 &&
+          !this.clipboard.isRecentSelfWrite(item.contentHash) &&
+          !this.clipboard.isRecentSelfWriteImage(bytes, item.contentHash)
+        ) {
+          this.coordinator.suppressLocalEchoMedia(bytes, item.contentHash);
+          await this.clipboard.writeImageBytes(bytes, item.contentHash);
         }
       }
     }
@@ -565,6 +644,13 @@ export class ClipNestViewModel {
 
   private async refreshItemsFromStore(): Promise<void> {
     this.items = await this.clipStore.list(200);
+    this.devices = await this.clipStore.listDevices();
+    if (
+      this.selectedDeviceID.length > 0 &&
+      !this.devices.some((dev) => dev.deviceID === this.selectedDeviceID)
+    ) {
+      this.selectedDeviceID = '';
+    }
     this.emit();
   }
 
@@ -573,6 +659,9 @@ export class ClipNestViewModel {
     const out: ClipItem[] = [];
     for (let i = 0; i < this.items.length; i++) {
       const item = this.items[i];
+      if (this.selectedDeviceID.length > 0 && item.originDeviceID !== this.selectedDeviceID) {
+        continue;
+      }
       if (!this.matchesCategory(item, this.selectedCategory)) {
         continue;
       }

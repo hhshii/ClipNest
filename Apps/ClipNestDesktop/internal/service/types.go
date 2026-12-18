@@ -20,6 +20,15 @@ type ClipItemDTO struct {
 	ExpiresAt        string `json:"expiresAt,omitempty"`
 }
 
+// DeviceSummaryDTO describes a known origin device in clipboard history.
+type DeviceSummaryDTO struct {
+	DeviceID   string `json:"deviceID"`
+	DeviceName string `json:"deviceName"`
+	ItemCount  int    `json:"itemCount"`
+	LastSeenAt string `json:"lastSeenAt"`
+	IsLocal    bool   `json:"isLocal"`
+}
+
 // ChannelStatusDTO reflects live LAN and Relay toggle + connection state.
 type ChannelStatusDTO struct {
 	LANEnabled     bool   `json:"lanEnabled"`
@@ -39,6 +48,7 @@ type SettingsDTO struct {
 	DefaultRelayURL  string `json:"defaultRelayURL"`
 	StartOnLogin     bool   `json:"startOnLogin"`
 	MonitoringPaused bool   `json:"monitoringPaused"`
+	DeviceID         string `json:"deviceID"`
 	DeviceName       string `json:"deviceName"`
 	Platform         string `json:"platform"`
 }
@@ -46,8 +56,9 @@ type SettingsDTO struct {
 // AppStateDTO is the full snapshot pushed to the web UI via GetState and
 // the "clipnest:state" event.
 type AppStateDTO struct {
-	Items                 []ClipItemDTO    `json:"items"`
-	Channels              ChannelStatusDTO `json:"channels"`
+	Items                 []ClipItemDTO      `json:"items"`
+	Devices               []DeviceSummaryDTO `json:"devices"`
+	Channels              ChannelStatusDTO   `json:"channels"`
 	Settings              SettingsDTO      `json:"settings"`
 	RoomFingerprint       string           `json:"roomFingerprint"`
 	StatusText            string           `json:"statusText"`

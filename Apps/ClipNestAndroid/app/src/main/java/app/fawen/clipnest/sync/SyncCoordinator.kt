@@ -7,6 +7,7 @@ import app.fawen.clipnest.model.ClipItem
 import app.fawen.clipnest.model.SyncChannelKind
 import app.fawen.clipnest.model.SyncEnvelope
 import app.fawen.clipnest.model.SyncSettings
+import app.fawen.clipnest.storage.ClipDeviceSummary
 import app.fawen.clipnest.storage.ClipStore
 import app.fawen.clipnest.storage.MediaFileStore
 import app.fawen.clipnest.storage.UpsertOutcome
@@ -25,6 +26,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import java.io.File
+import java.security.MessageDigest
+import java.time.Instant
 import java.util.Collections
 import java.util.Locale
 import java.util.UUID
@@ -32,11 +35,20 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
+enum class ReceiveSource {
+    REALTIME,
+    BACKFILL
+}
+
 sealed class SyncDiagnosticEvent {
     data class DecryptionFailed(val senderDeviceID: String, val channel: SyncChannelKind) : SyncDiagnosticEvent()
     data class MediaReady(val itemID: String, val localFileName: String) : SyncDiagnosticEvent()
     data class MediaTransferFailed(val itemID: String, val reason: String) : SyncDiagnosticEvent()
-    data class RemoteItemReceived(val item: ClipItem, val channel: SyncChannelKind) : SyncDiagnosticEvent()
+    data class RemoteItemReceived(
+        val item: ClipItem,
+        val channel: SyncChannelKind,
+        val source: ReceiveSource = ReceiveSource.REALTIME
+    ) : SyncDiagnosticEvent()
 }
 
 data class SyncDeliveryReport(
@@ -76,6 +88,16 @@ class SyncCoordinator(
     private val lanActivityCounter = AtomicInteger(0)
     private val lastLanActivityMs = AtomicLong(0L)
     private val lastLanPullReplyMs = AtomicLong(0L)
+    private val lastRelayCursorMs = AtomicLong(0L)
+
+    // Consolidates LAN + Relay backfill arrivals during pullFromEnabledChannels() into one event.
+    private val activePullBatchDepth = AtomicInteger(0)
+    private val pullBatchLock = Any()
+    private var pullBatchNewest: Pair<ClipItem, SyncChannelKind>? = null
+
+    // Bounded multi-entry TTL echo-suppression cache (30s, max 64 entries).
+    private val echoCacheLock = Any()
+    private val echoCache = LinkedHashMap<String, Long>(64, 0.75f, false)
 
     // Bounded fast-path deduplication for multi-channel (LAN + Relay) arrival.
     private val completedMessageIDs = Collections.synchronizedMap(
@@ -89,6 +111,9 @@ class SyncCoordinator(
 
     private val _items = MutableStateFlow<List<ClipItem>>(emptyList())
     val items: StateFlow<List<ClipItem>> = _items.asStateFlow()
+
+    private val _devices = MutableStateFlow<List<ClipDeviceSummary>>(emptyList())
+    val devices: StateFlow<List<ClipDeviceSummary>> = _devices.asStateFlow()
 
     private val _relayState = MutableStateFlow(RelayConnectionState.OFF)
     val relayState: StateFlow<RelayConnectionState> = _relayState.asStateFlow()
@@ -288,9 +313,122 @@ class SyncCoordinator(
         _relayState.value = RelayConnectionState.OFF
     }
 
-    suspend fun reloadItems(query: String? = null, pinnedOnly: Boolean = false) {
+    suspend fun reloadItems(
+        query: String? = null,
+        pinnedOnly: Boolean = false,
+        originDeviceID: String? = null
+    ) {
         store.pruneExpired()
-        _items.value = store.list(limit = _settings.value.maxHistoryCount, query = query, pinnedOnly = pinnedOnly)
+        _items.value = store.list(
+            limit = _settings.value.maxHistoryCount,
+            query = query,
+            pinnedOnly = pinnedOnly,
+            originDeviceID = originDeviceID
+        )
+        _devices.value = store.listDevices()
+    }
+
+    suspend fun listDevices(): List<ClipDeviceSummary> = store.listDevices()
+
+    fun suppressLocalEcho(item: ClipItem, nowMs: Long = System.currentTimeMillis()) {
+        recordEchoHash(item.contentHash, nowMs)
+        item.text?.let { recordEchoText(it, item.contentHash, nowMs) }
+        item.payloadData?.let { recordEchoMedia(it, item.contentHash, nowMs) }
+    }
+
+    fun suppressLocalEchoText(text: String, contentHash: String? = null, nowMs: Long = System.currentTimeMillis()) {
+        recordEchoText(text, contentHash, nowMs)
+    }
+
+    fun suppressLocalEchoMedia(bytes: ByteArray, contentHash: String? = null, nowMs: Long = System.currentTimeMillis()) {
+        recordEchoMedia(bytes, contentHash, nowMs)
+    }
+
+    fun suppressLocalEchoHash(contentHash: String, nowMs: Long = System.currentTimeMillis()) {
+        recordEchoHash(contentHash, nowMs)
+    }
+
+    fun isEchoSuppressedText(text: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        return hasEchoKey(normalizedTextKey(text), nowMs)
+    }
+
+    fun isEchoSuppressedMedia(
+        bytes: ByteArray,
+        contentHash: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (hasEchoKey(mediaBytesKey(bytes), nowMs)) return true
+        if (hasEchoHash(ClipItem.computeHash(ClipContentKind.IMAGE, null, bytes), nowMs)) return true
+        if (!contentHash.isNullOrBlank() && hasEchoHash(contentHash, nowMs)) return true
+        return false
+    }
+
+    fun isEchoSuppressed(item: ClipItem, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (hasEchoHash(item.contentHash, nowMs)) return true
+        if (item.text != null && isEchoSuppressedText(item.text, nowMs)) return true
+        if (item.payloadData != null && isEchoSuppressedMedia(item.payloadData, item.contentHash, nowMs)) return true
+        return false
+    }
+
+    private fun recordEchoKey(key: String, nowMs: Long) {
+        val normalized = key.trim().lowercase(Locale.US)
+        if (normalized.isEmpty()) return
+        synchronized(echoCacheLock) {
+            val it = echoCache.entries.iterator()
+            while (it.hasNext()) {
+                if (it.next().value <= nowMs) it.remove()
+            }
+            echoCache.remove(normalized)
+            echoCache[normalized] = nowMs + ECHO_SUPPRESSION_TTL_MS
+            while (echoCache.size > ECHO_SUPPRESSION_MAX_ENTRIES) {
+                val oldest = echoCache.keys.firstOrNull() ?: break
+                echoCache.remove(oldest)
+            }
+        }
+    }
+
+    private fun recordEchoHash(contentHash: String, nowMs: Long) {
+        if (contentHash.isNotBlank()) {
+            recordEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
+        }
+    }
+
+    private fun recordEchoText(text: String, contentHash: String?, nowMs: Long) {
+        recordEchoKey(normalizedTextKey(text), nowMs)
+        recordEchoHash(ClipItem.computeHash(ClipContentKind.TEXT, text, null), nowMs)
+        val classified = ContentClassifier.classify(text)
+        if (classified.kind != ClipContentKind.TEXT) {
+            recordEchoHash(ClipItem.computeHash(classified.kind, text, null), nowMs)
+        }
+        if (!contentHash.isNullOrBlank()) {
+            recordEchoHash(contentHash, nowMs)
+        }
+    }
+
+    private fun recordEchoMedia(bytes: ByteArray, contentHash: String?, nowMs: Long) {
+        recordEchoKey(mediaBytesKey(bytes), nowMs)
+        recordEchoHash(ClipItem.computeHash(ClipContentKind.IMAGE, null, bytes), nowMs)
+        if (!contentHash.isNullOrBlank()) {
+            recordEchoHash(contentHash, nowMs)
+        }
+    }
+
+    private fun hasEchoKey(key: String, nowMs: Long): Boolean {
+        val normalized = key.trim().lowercase(Locale.US)
+        if (normalized.isEmpty()) return false
+        synchronized(echoCacheLock) {
+            val expiresAt = echoCache[normalized] ?: return false
+            if (expiresAt <= nowMs) {
+                echoCache.remove(normalized)
+                return false
+            }
+            return true
+        }
+    }
+
+    private fun hasEchoHash(contentHash: String, nowMs: Long): Boolean {
+        if (contentHash.isBlank()) return false
+        return hasEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
     }
 
     suspend fun captureLocalText(rawText: String): SyncDeliveryReport {
@@ -316,6 +454,9 @@ class SyncCoordinator(
             originDeviceName = deviceName,
             tags = classification.tags
         )
+        if (isEchoSuppressedText(rawText) || isEchoSuppressed(item)) {
+            return SyncDeliveryReport(item, sentViaLan = false, sentViaRelay = false, skippedReason = "内容刚同步，无需重复发送")
+        }
         return captureLocalItem(item)
     }
 
@@ -329,6 +470,22 @@ class SyncCoordinator(
     ): SyncDeliveryReport {
         val itemID = UUID.randomUUID().toString().uppercase(Locale.US)
         val hash = ClipItem.computeHash(kind, text = null, payloadData = data)
+        if (isEchoSuppressedMedia(data, hash)) {
+            val skipped = ClipItem(
+                id = itemID,
+                kind = kind,
+                payloadData = null,
+                thumbnailData = thumbnailData,
+                mediaFileName = fileName,
+                mediaMimeType = mimeType,
+                mediaByteSize = data.size,
+                contentHash = hash,
+                originDeviceID = deviceID,
+                originDeviceName = deviceName,
+                tags = tags
+            )
+            return SyncDeliveryReport(skipped, sentViaLan = false, sentViaRelay = false, skippedReason = "媒体刚同步，无需重复发送")
+        }
         val ext = MediaFileStore.fileExtension(kind, mimeType, fileName)
         val savedLocalName = mediaStore.save(data, itemID, ext)
 
@@ -433,6 +590,9 @@ class SyncCoordinator(
         if (!item.canUseContent()) {
             return SyncDeliveryReport(item, sentViaLan = false, sentViaRelay = false, skippedReason = "受保护内容不同步")
         }
+        if (isEchoSuppressed(item)) {
+            return SyncDeliveryReport(item, sentViaLan = false, sentViaRelay = false, skippedReason = "内容刚同步，无需重复发送")
+        }
         val outcome = store.upsert(item)
         reloadItems()
         if (outcome is UpsertOutcome.IgnoredDuplicate) {
@@ -485,10 +645,34 @@ class SyncCoordinator(
         }.getOrDefault(false)
     }
 
-    suspend fun pullFromEnabledChannels(): Int = coroutineScope {
-        val lanDeferred = async { pullFromLanPeers() }
-        val relayDeferred = async { pullRecentFromRelay() }
-        lanDeferred.await() + relayDeferred.await()
+    suspend fun pullFromEnabledChannels(): Int {
+        activePullBatchDepth.incrementAndGet()
+        return try {
+            val total = coroutineScope {
+                val lanDeferred = async { pullFromLanPeers() }
+                val relayDeferred = async { pullRecentFromRelay(emitEvent = false) }
+                lanDeferred.await() + relayDeferred.await()
+            }
+            total
+        } finally {
+            if (activePullBatchDepth.decrementAndGet() == 0) {
+                val newest = synchronized(pullBatchLock) {
+                    val winner = pullBatchNewest
+                    pullBatchNewest = null
+                    winner
+                }
+                if (newest != null) {
+                    reloadItems()
+                    _events.tryEmit(
+                        SyncDiagnosticEvent.RemoteItemReceived(
+                            item = newest.first,
+                            channel = newest.second,
+                            source = ReceiveSource.BACKFILL
+                        )
+                    )
+                }
+            }
+        }
     }
 
     suspend fun pullFromLanPeers(responseTimeoutMs: Long = 400L): Int {
@@ -527,10 +711,11 @@ class SyncCoordinator(
         if (nowMs - prev < 200L) return
         lastLanPullReplyMs.set(nowMs)
 
-        val recent = store.list(limit = 12, query = null, pinnedOnly = false)
-            .filter { it.canUseContent() }
+        val recent = store.list(limit = null, query = null, pinnedOnly = false)
+            .filter { !it.isPinned && it.canUseContent() }
             .sortedByDescending { it.createdAt }
-            .take(8)
+            .take(MAX_LAN_PULL_REPLY_ITEMS)
+            .reversed()
 
         for (item in recent) {
             var wireItem = item.copy(localMediaFileName = null)
@@ -548,57 +733,158 @@ class SyncCoordinator(
         }
     }
 
-    suspend fun pullRecentFromRelay(): Int {
+    suspend fun pullRecentFromRelay(
+        sinceMs: Long? = null,
+        limit: Int = DEFAULT_RELAY_PULL_LIMIT,
+        emitEvent: Boolean = true
+    ): Int {
         if (!_settings.value.isRelayEnabled) return 0
         val client = blobClient ?: return 0
         val creds = runCatching { crypto.sessionCredentials() }.getOrNull() ?: return 0
+        val effectiveSince = sinceMs ?: lastRelayCursorMs.get().takeIf { it > 0L }
         val envelopes = runCatching {
-            client.fetchRecentEnvelopes(creds.roomID, deviceID, creds.roomAuthToken)
+            client.fetchRecentEnvelopes(
+                roomID = creds.roomID,
+                deviceID = deviceID,
+                roomAuthToken = creds.roomAuthToken,
+                sinceMs = effectiveSince,
+                limit = limit
+            )
         }.getOrDefault(emptyList())
-        var insertedCount = 0
+        val inserted = handleIncomingBatch(
+            envelopes = envelopes,
+            channel = SyncChannelKind.RELAY,
+            source = ReceiveSource.BACKFILL,
+            emitEvent = emitEvent
+        )
+        return inserted.size
+    }
+
+    suspend fun handleIncomingBatch(
+        envelopes: List<SyncEnvelope>,
+        channel: SyncChannelKind,
+        source: ReceiveSource = ReceiveSource.BACKFILL,
+        downloadRemoteMedia: Boolean = true,
+        emitEvent: Boolean = true
+    ): List<ClipItem> {
+        val imported = mutableListOf<ClipItem>()
+        var newestInserted: ClipItem? = null
+        var needsReload = false
+
         for (envelope in envelopes) {
-            if (handleIncoming(envelope, SyncChannelKind.RELAY, reloadAfter = false) != null) insertedCount++
+            val result = processIncomingEnvelope(
+                envelope = envelope,
+                channel = channel,
+                downloadRemoteMedia = downloadRemoteMedia,
+                reloadAfter = false,
+                emitEvent = false,
+                source = source
+            )
+            val saved = result.item
+            if (saved != null) {
+                imported.add(saved)
+                needsReload = true
+                if (result.wasInserted) {
+                    if (newestInserted == null || !saved.createdAt.isBefore(newestInserted.createdAt)) {
+                        newestInserted = saved
+                    }
+                }
+            }
         }
-        if (insertedCount > 0) reloadItems()
-        return insertedCount
+
+        if (needsReload) {
+            reloadItems()
+        }
+        if (newestInserted != null) {
+            if (activePullBatchDepth.get() > 0) {
+                recordPullBatchCandidate(newestInserted, channel)
+            } else if (emitEvent) {
+                _events.tryEmit(SyncDiagnosticEvent.RemoteItemReceived(newestInserted, channel, source))
+            }
+        }
+        return imported
     }
 
     suspend fun handleIncoming(
         envelope: SyncEnvelope,
         channel: SyncChannelKind,
         downloadRemoteMedia: Boolean = true,
-        reloadAfter: Boolean = true
+        reloadAfter: Boolean = true,
+        source: ReceiveSource = ReceiveSource.REALTIME
     ): ClipItem? {
-        if (envelope.senderDeviceID == deviceID) return null
-        val expectedRoomID = runCatching { crypto.deriveRoomID() }.getOrNull() ?: return null
-        if (!envelope.roomID.equals(expectedRoomID, ignoreCase = true)) return null
+        return processIncomingEnvelope(
+            envelope = envelope,
+            channel = channel,
+            downloadRemoteMedia = downloadRemoteMedia,
+            reloadAfter = reloadAfter,
+            emitEvent = true,
+            source = source
+        ).item
+    }
+
+    private data class IncomingResult(val item: ClipItem?, val wasInserted: Boolean)
+
+    private fun recordPullBatchCandidate(item: ClipItem, channel: SyncChannelKind) {
+        synchronized(pullBatchLock) {
+            val current = pullBatchNewest
+            if (current == null || !item.createdAt.isBefore(current.first.createdAt)) {
+                pullBatchNewest = item to channel
+            }
+        }
+    }
+
+    private suspend fun processIncomingEnvelope(
+        envelope: SyncEnvelope,
+        channel: SyncChannelKind,
+        downloadRemoteMedia: Boolean,
+        reloadAfter: Boolean,
+        emitEvent: Boolean,
+        source: ReceiveSource
+    ): IncomingResult {
+        if (envelope.senderDeviceID == deviceID) return IncomingResult(null, false)
+        val expectedRoomID = runCatching { crypto.deriveRoomID() }.getOrNull() ?: return IncomingResult(null, false)
+        if (!envelope.roomID.equals(expectedRoomID, ignoreCase = true)) return IncomingResult(null, false)
 
         if (channel == SyncChannelKind.LAN && envelope.isLanPullRequest) {
             replyToLanPullRequest()
-            return null
+            return IncomingResult(null, false)
         }
         if (channel == SyncChannelKind.LAN) {
             lanActivityCounter.incrementAndGet()
             lastLanActivityMs.set(System.currentTimeMillis())
+        } else if (channel == SyncChannelKind.RELAY) {
+            val boundedSentMs = minOf(envelope.sentAt.toEpochMilli(), System.currentTimeMillis())
+            lastRelayCursorMs.updateAndGet { prev -> maxOf(prev, boundedSentMs) }
         }
 
         val msgKey = envelope.messageID.lowercase(Locale.US)
-        if (completedMessageIDs.containsKey(msgKey)) return null
+        if (completedMessageIDs.containsKey(msgKey)) return IncomingResult(null, false)
 
         val opened = try {
             crypto.open(envelope)
         } catch (_: Exception) {
             _keyMismatchWarning.value = true
             _events.tryEmit(SyncDiagnosticEvent.DecryptionFailed(envelope.senderDeviceID, channel))
-            return null
+            return IncomingResult(null, false)
         }
-        if (opened.originDeviceID == deviceID || !opened.canUseContent()) return null
+        if (opened.originDeviceID == deviceID || !opened.canUseContent()) return IncomingResult(null, false)
 
-        var sanitized = opened.copy(localMediaFileName = null)
+        // Clock-skew guard: clamp future remote timestamps to <= now + 5000ms.
+        val maxAllowedInstant = Instant.now().plusMillis(MAX_CLOCK_SKEW_MS)
+        val clampedCreatedAt = if (opened.createdAt.isAfter(maxAllowedInstant)) maxAllowedInstant else opened.createdAt
+        val clampedUpdatedAt = if (opened.updatedAt.isAfter(maxAllowedInstant)) maxAllowedInstant else opened.updatedAt
+
+        var sanitized = opened.copy(
+            localMediaFileName = null,
+            createdAt = clampedCreatedAt,
+            updatedAt = clampedUpdatedAt
+        )
         var freshlySavedFile: String? = null
+        var rawMediaPayload: ByteArray? = null
         if (sanitized.hasBinaryMedia && sanitized.payloadData != null) {
             val raw = sanitized.payloadData!!
-            if (!sanitized.matchesMediaHash(raw)) return null
+            if (!sanitized.matchesMediaHash(raw)) return IncomingResult(null, false)
+            rawMediaPayload = raw
             val ext = MediaFileStore.fileExtension(sanitized.kind, sanitized.mediaMimeType, sanitized.mediaFileName)
             val savedName = mediaStore.save(raw, UUID.randomUUID().toString(), ext)
             sanitized = sanitized.copy(localMediaFileName = savedName, mediaByteSize = raw.size, payloadData = null)
@@ -612,6 +898,8 @@ class SyncCoordinator(
         when (val outcome = store.upsert(sanitized)) {
             is UpsertOutcome.IgnoredDuplicate -> {
                 val existing = outcome.existing
+                suppressLocalEcho(existing)
+                rawMediaPayload?.let { suppressLocalEchoMedia(it, existing.contentHash) }
                 if (freshlySavedFile != null) {
                     if (existing.localMediaFileName == null && existing.kind == sanitized.kind &&
                         existing.contentHash.equals(sanitized.contentHash, ignoreCase = true)
@@ -621,27 +909,33 @@ class SyncCoordinator(
                             completedMessageIDs[msgKey] = true
                             if (reloadAfter) reloadItems()
                             _events.tryEmit(SyncDiagnosticEvent.MediaReady(attached.id, freshlySavedFile))
-                            return attached
+                            return IncomingResult(attached, false)
                         }
                     }
                     mediaStore.delete(freshlySavedFile)
                 }
                 markCompleteIfReady(existing)
-                return null
+                return IncomingResult(null, false)
             }
             is UpsertOutcome.Inserted, is UpsertOutcome.Updated -> {
                 val saved = if (outcome is UpsertOutcome.Inserted) outcome.item else (outcome as UpsertOutcome.Updated).item
+                suppressLocalEcho(saved)
+                rawMediaPayload?.let { suppressLocalEchoMedia(it, saved.contentHash) }
                 markCompleteIfReady(saved)
                 if (channel == SyncChannelKind.LAN) lanDeliveryCounter.incrementAndGet()
                 if (outcome is UpsertOutcome.Inserted) _keyMismatchWarning.value = false
                 if (reloadAfter) reloadItems()
                 if (outcome is UpsertOutcome.Inserted) {
-                    _events.tryEmit(SyncDiagnosticEvent.RemoteItemReceived(saved, channel))
+                    if (activePullBatchDepth.get() > 0) {
+                        recordPullBatchCandidate(saved, channel)
+                    } else if (emitEvent) {
+                        _events.tryEmit(SyncDiagnosticEvent.RemoteItemReceived(saved, channel, source))
+                    }
                     if (downloadRemoteMedia && saved.hasBinaryMedia && saved.localMediaFileName == null && saved.remoteBlobID != null) {
                         scheduleBlobDownload(saved, saved.remoteBlobID)
                     }
                 }
-                return saved
+                return IncomingResult(saved, outcome is UpsertOutcome.Inserted)
             }
         }
     }
@@ -685,6 +979,7 @@ class SyncCoordinator(
                 mediaStore.delete(savedName)
                 return null
             }
+            suppressLocalEchoMedia(plaintext, item.contentHash)
             reloadItems()
             _events.tryEmit(SyncDiagnosticEvent.MediaReady(item.id, savedName))
             mediaStore.fileFor(savedName)
@@ -719,5 +1014,23 @@ class SyncCoordinator(
 
     companion object {
         const val INLINE_RELAY_THRESHOLD_BYTES = 384 * 1024
+        const val ECHO_SUPPRESSION_TTL_MS = 30_000L
+        const val ECHO_SUPPRESSION_MAX_ENTRIES = 64
+        const val MAX_CLOCK_SKEW_MS = 5_000L
+        const val DEFAULT_RELAY_PULL_LIMIT = 8
+        const val MAX_LAN_PULL_REPLY_ITEMS = 5
+
+        private fun normalizeClipboardText(text: String): String =
+            text.replace("\r\n", "\n").replace("\r", "\n")
+
+        private fun normalizedTextKey(text: String): String =
+            "text:${sha256Hex(normalizeClipboardText(text).toByteArray(Charsets.UTF_8))}"
+
+        private fun mediaBytesKey(bytes: ByteArray): String = "media:${sha256Hex(bytes)}"
+
+        private fun sha256Hex(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            return digest.joinToString("") { "%02x".format(it) }
+        }
     }
 }

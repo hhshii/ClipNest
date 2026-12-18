@@ -23,6 +23,7 @@ struct BentoWidgetTile: View {
     let item: ClipItem
     let previewImage: UIImage?
     var isCurrent: Bool = false
+    var isLocalOrigin: Bool = false
     var isBeingPreviewed: Bool = false
     let activeCopyFeedback: ClipCopyFeedback?
     let onTap: () -> Void
@@ -98,6 +99,26 @@ struct BentoWidgetTile: View {
         return .secondary
     }
 
+    private var originBadgeForeground: Color {
+        if isLocalOrigin {
+            return footerForeground
+        }
+        if let parsedColor {
+            return parsedColor.prefersDarkForeground ? .black.opacity(0.84) : .white.opacity(0.94)
+        }
+        if isCodeTile {
+            return Color(red: 0.49, green: 0.83, blue: 0.99).opacity(0.92)
+        }
+        return Color.accentColor.opacity(colorScheme == .dark ? 0.92 : 0.88)
+    }
+
+    private var originDisplayName: String {
+        if isLocalOrigin {
+            return "本机"
+        }
+        return item.originDeviceName.isEmpty ? "其他设备" : item.originDeviceName
+    }
+
     var body: some View {
         let tileShape = RoundedRectangle(cornerRadius: ClipMetrics.widgetRadius)
 
@@ -134,12 +155,17 @@ struct BentoWidgetTile: View {
                     tileBody
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: item.kind == .color ? .bottomLeading : .topLeading)
 
-                    // Quiet bottom footer: device name + time + animated pin
+                    // Quiet bottom footer: device icon + origin label + time + animated pin
                     HStack(spacing: 5) {
-                        Text(item.originDeviceName)
-                            .font(.caption)
-                            .foregroundStyle(footerForeground)
-                            .lineLimit(1)
+                        HStack(spacing: 3.5) {
+                            Image(systemName: ClipFormatting.deviceSymbol(for: item.originDeviceName))
+                                .font(.caption2.weight(.semibold))
+                                .accessibilityHidden(true)
+                            Text(originDisplayName)
+                                .font(.caption.weight(isLocalOrigin ? .regular : .medium))
+                                .lineLimit(1)
+                        }
+                        .foregroundStyle(originBadgeForeground)
 
                         if hasTrailingAccessory {
                             Text("·")
@@ -422,7 +448,7 @@ struct BentoWidgetTile: View {
         if isCurrent { parts.append("当前剪贴板") }
         if item.isPinned { parts.append("已收藏") }
         parts.append(meta.previewText)
-        parts.append("来自 \(item.originDeviceName)")
+        parts.append(isLocalOrigin ? "本机" : "来自 \(originDisplayName)")
         if isCopied { parts.append(activeCopyFeedback?.title ?? "已复制") }
         return parts.joined(separator: "，")
     }

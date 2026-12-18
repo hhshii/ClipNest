@@ -76,8 +76,11 @@ struct TextBigBangSheet: View {
 
     @Namespace private var modePillNamespace
 
+    private static let maxRenderedTokens = 800
+
     @State private var displayMode: BigBangDisplayMode
     @State private var tokens: [TextToken] = []
+    @State private var isTokenListTruncated = false
     @State private var selectedIndices: Set<Int> = []
     @State private var copiedState = false
     @State private var selectionHapticTick = 0
@@ -120,8 +123,10 @@ struct TextBigBangSheet: View {
         }
 
         let initialMode: BigBangDisplayMode = isURL ? .urlStructure : .smartWord
+        let (initialTokens, truncated) = Self.buildTokens(for: raw, mode: initialMode)
         _displayMode = State(initialValue: initialMode)
-        _tokens = State(initialValue: Self.buildTokens(for: raw, mode: initialMode))
+        _tokens = State(initialValue: initialTokens)
+        _isTokenListTruncated = State(initialValue: truncated)
         _frameStore = State(initialValue: BigBangTokenFrameStore(initialMode: initialMode))
     }
 
@@ -319,7 +324,7 @@ struct TextBigBangSheet: View {
 
     private func switchDisplayMode(to newMode: BigBangDisplayMode) {
         guard newMode != displayMode else { return }
-        let nextTokens = Self.buildTokens(for: sourceText, mode: newMode)
+        let (nextTokens, truncated) = Self.buildTokens(for: sourceText, mode: newMode)
         frameStore.reset(for: newMode)
         dragAnchorIndex = nil
         dragLastIndex = nil
@@ -328,6 +333,7 @@ struct TextBigBangSheet: View {
             displayMode = newMode
             selectedIndices.removeAll()
             tokens = nextTokens
+            isTokenListTruncated = truncated
         }
         selectionHapticTick += 1
     }
@@ -490,24 +496,31 @@ struct TextBigBangSheet: View {
         }
     }
 
-    @ViewBuilder
     private var tokenCloudContent: some View {
         let mode = displayMode
-        if mode == .line {
-            VStack(alignment: .leading, spacing: 8) {
-                ForEach(tokens) { token in
-                    makeTokenChip(token, mode: mode, isFullWidth: true)
+        return VStack(alignment: .leading, spacing: 0) {
+            if mode == .line {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(tokens) { token in
+                        makeTokenChip(token, mode: mode, isFullWidth: true)
+                    }
                 }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        } else {
-            BigBangFlowLayout(horizontalSpacing: 7, verticalSpacing: 8) {
-                ForEach(tokens) { token in
-                    makeTokenChip(token, mode: mode, isFullWidth: false)
-                        .layoutValue(key: BigBangLineBreakKey.self, value: token.hasLineBreakAfter)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                BigBangFlowLayout(horizontalSpacing: 7, verticalSpacing: 8) {
+                    ForEach(tokens) { token in
+                        makeTokenChip(token, mode: mode, isFullWidth: false)
+                            .layoutValue(key: BigBangLineBreakKey.self, value: token.hasLineBreakAfter)
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            if isTokenListTruncated {
+                Text("文本较长，仅展示前 \(tokens.count) 个词块；点击底部「复制全文」仍可复制完整内容。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(.top, 10)
+            }
         }
     }
 
@@ -728,17 +741,22 @@ struct TextBigBangSheet: View {
         }
     }
 
-    private static func buildTokens(for text: String, mode: BigBangDisplayMode) -> [TextToken] {
+    private static func buildTokens(for text: String, mode: BigBangDisplayMode) -> ([TextToken], Bool) {
+        let allTokens: [TextToken]
         switch mode {
         case .urlStructure:
-            return TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: true)
+            allTokens = TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: true)
         case .smartWord:
-            return TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: false)
+            allTokens = TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: false)
         case .character:
-            return TextTokenizer.tokenize(text, mode: .character, preferURLBreakdown: false)
+            allTokens = TextTokenizer.tokenize(text, mode: .character, preferURLBreakdown: false)
         case .line:
-            return TextTokenizer.tokenize(text, mode: .line, preferURLBreakdown: false)
+            allTokens = TextTokenizer.tokenize(text, mode: .line, preferURLBreakdown: false)
         }
+        if allTokens.count > maxRenderedTokens {
+            return (Array(allTokens.prefix(maxRenderedTokens)), true)
+        }
+        return (allTokens, false)
     }
 }
 

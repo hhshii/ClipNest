@@ -1,10 +1,16 @@
 import ClipNestCore
 import SwiftUI
 
-/// Native iPadOS / wide-window sidebar for category filtering and live sync status.
+/// Native iPadOS / wide-window sidebar for category filtering, device filtering, and live sync status.
 struct IPadSidebarView: View {
     @Binding var selectedCategory: ClipFilterCategory
     let countProvider: (ClipFilterCategory) -> Int
+    @Binding var selectedDeviceFilter: IOSDeviceFilter
+    let knownDevices: [ClipDeviceSummary]
+    let localDeviceID: String
+    let localDeviceName: String
+    let totalItemCount: Int
+    let localItemCount: Int
     let syncPreferences: IOSSyncPreferences
     let runtimeStatus: SyncRuntimeStatus
     let iCloudDiagnostics: ICloudDiagnostics
@@ -17,6 +23,10 @@ struct IPadSidebarView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var copiedFingerprint = false
+
+    private var remoteDevices: [ClipDeviceSummary] {
+        knownDevices.filter { $0.deviceID != localDeviceID }
+    }
 
     var body: some View {
         List(selection: Binding<ClipFilterCategory?>(
@@ -70,6 +80,35 @@ struct IPadSidebarView: View {
                     }
                     .tag(category)
                     .accessibilityLabel("\(category.rawValue)，\(count) 条")
+                }
+            }
+
+            Section("设备") {
+                deviceFilterRow(
+                    filter: .all,
+                    title: "全部设备",
+                    systemImage: "square.stack.3d.up",
+                    count: totalItemCount,
+                    isRemote: false
+                )
+
+                deviceFilterRow(
+                    filter: .local,
+                    title: "本机",
+                    systemImage: ClipFormatting.deviceSymbol(for: localDeviceName),
+                    count: localItemCount,
+                    isRemote: false
+                )
+
+                ForEach(remoteDevices) { device in
+                    let label = device.deviceName.isEmpty ? "其他设备" : device.deviceName
+                    deviceFilterRow(
+                        filter: .device(id: device.deviceID, name: label),
+                        title: label,
+                        systemImage: ClipFormatting.deviceSymbol(for: label),
+                        count: device.itemCount,
+                        isRemote: true
+                    )
                 }
             }
 
@@ -165,6 +204,10 @@ struct IPadSidebarView: View {
             ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion),
             value: selectedCategory
         )
+        .animation(
+            ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion),
+            value: selectedDeviceFilter
+        )
         .task(id: copiedFingerprint) {
             guard copiedFingerprint else { return }
             try? await Task.sleep(for: .seconds(1.5))
@@ -173,5 +216,60 @@ struct IPadSidebarView: View {
                 copiedFingerprint = false
             }
         }
+    }
+
+    private func deviceFilterRow(
+        filter: IOSDeviceFilter,
+        title: String,
+        systemImage: String,
+        count: Int,
+        isRemote: Bool
+    ) -> some View {
+        let isSelected = selectedDeviceFilter == filter
+
+        return Button {
+            withAnimation(ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion)) {
+                selectedDeviceFilter = (isSelected && filter != .all) ? .all : filter
+            }
+        } label: {
+            HStack(spacing: 10) {
+                Label {
+                    Text(title)
+                        .foregroundStyle(isSelected ? Color.accentColor : .primary)
+                        .fontWeight(isSelected ? .semibold : .regular)
+                        .lineLimit(1)
+                } icon: {
+                    Image(systemName: systemImage)
+                        .foregroundStyle(isSelected || isRemote ? Color.accentColor : .secondary)
+                }
+                Spacer(minLength: 8)
+                Text("\(count)")
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    .contentTransition(.numericText())
+                    .animation(
+                        ClipMotion.adaptive(ClipMotion.fluid, reduceMotion: reduceMotion),
+                        value: count
+                    )
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.caption.weight(.bold))
+                        .foregroundStyle(Color.accentColor)
+                        .transition(ClipTransition.pop(reduceMotion: reduceMotion))
+                }
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .listRowBackground(
+            isSelected
+                ? RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.14))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                : nil
+        )
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityLabel("\(title)，\(count) 条")
     }
 }

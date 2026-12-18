@@ -9,9 +9,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/crypto"
 	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/relay"
 	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/store"
 )
 
@@ -336,5 +338,149 @@ func TestCoordinatorPassphraseRelayURLAndPullRecent(t *testing.T) {
 	pulled, err := coord.PullRecent(ctx)
 	if err != nil || len(pulled) != 1 || pulled[0].ID != remoteItem.ID {
 		t.Fatalf("PullRecent mismatch: pulled=%+v err=%v", pulled, err)
+	}
+}
+
+type optionsMockBlobClient struct {
+	mockBlobClient
+	lastOpts relay.FetchRecentOptions
+}
+
+func (b *optionsMockBlobClient) FetchRecentWithOptions(
+	_ context.Context,
+	_, _, _ string,
+	opts relay.FetchRecentOptions,
+) ([]model.SyncEnvelope, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastOpts = opts
+	return append([]model.SyncEnvelope(nil), b.published...), nil
+}
+
+func TestCoordinatorEchoSuppressionClockSkewBatchBackfillAndDevices(t *testing.T) {
+	key, _ := crypto.GenerateMasterKey()
+	p1, _ := crypto.NewInMemoryKeyProvider(key)
+	c1 := crypto.New(p1)
+
+	relayMock := newMockTransport(model.ChannelRelay, true)
+	blobMock := &optionsMockBlobClient{mockBlobClient: *newMockBlobClient()}
+	ms, _ := store.NewMediaFileStore(filepath.Join(t.TempDir(), "media"))
+	prefs := model.DefaultSyncPreferences()
+	prefs.IsLANEnabled = false
+	prefs.IsRelayEnabled = true
+
+	var mu sync.Mutex
+	var callbacks []struct {
+		id     string
+		source ReceiveSource
+	}
+
+	coord, err := New(Config{
+		DeviceID:       "win-local",
+		DeviceName:     "Windows Local",
+		Store:          store.NewMemoryClipStore(),
+		MediaStore:     ms,
+		Preferences:    &prefs,
+		Crypto:         c1,
+		RelayTransport: relayMock,
+		BlobClient:     blobMock,
+		DisableMDNS:    true,
+		OnRemoteItemReceivedWithSource: func(item model.ClipItem, _ model.SyncChannelKind, src ReceiveSource) {
+			mu.Lock()
+			callbacks = append(callbacks, struct {
+				id     string
+				source ReceiveSource
+			}{id: item.ID, source: src})
+			mu.Unlock()
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+
+	ctx := context.Background()
+
+	// 1. Clock-skew clamping on remote ingest + auto echo suppression
+	futureText := "hello from fast peer"
+	futureItem := model.NewClipItem(model.KindText, &futureText, nil, "mac-peer", "MacBook Pro")
+	futureTS := model.NewTimestamp(time.Now().UTC().Add(10 * time.Minute))
+	futureItem.CreatedAt = futureTS
+	futureItem.UpdatedAt = futureTS
+	envFuture, err := c1.Seal(futureItem, "mac-peer")
+	if err != nil {
+		t.Fatalf("Seal: %v", err)
+	}
+	saved := coord.HandleIncoming(ctx, envFuture, model.ChannelRelay, true)
+	if saved == nil {
+		t.Fatal("expected remote item saved")
+	}
+	if saved.CreatedAt.Time.After(time.Now().UTC().Add(6 * time.Second)) {
+		t.Fatalf("expected remote CreatedAt clamped to <= now+5s, got %v", saved.CreatedAt.Time)
+	}
+
+	// Re-capturing the remote text locally (even with whitespace/CRLF drift) must be suppressed and not broadcast!
+	rep, err := coord.CaptureLocalText(ctx, "  hello from fast peer\r\n", nil)
+	if err != nil {
+		t.Fatalf("CaptureLocalText echo: %v", err)
+	}
+	if !rep.Suppressed || relayMock.SentCount() != 0 {
+		t.Fatalf("expected local text echo suppressed without broadcast, suppressed=%v sent=%d", rep.Suppressed, relayMock.SentCount())
+	}
+
+	// 2. Explicit SuppressLocalEcho on media suppresses CaptureLocalMedia BEFORE saving file or broadcasting
+	imgBytes := []byte{0x89, 0x50, 0x4E, 0x47, 10, 20, 30, 40}
+	imgItem := model.NewClipItem(model.KindImage, nil, imgBytes, "iphone-peer", "iPhone")
+	coord.SuppressLocalEcho(imgItem)
+	mediaRep, err := coord.CaptureLocalImage(ctx, imgBytes, nil, "shot.png", "image/png", nil)
+	if err != nil {
+		t.Fatalf("CaptureLocalImage echo: %v", err)
+	}
+	if !mediaRep.Suppressed || relayMock.SentCount() != 0 {
+		t.Fatalf("expected local media echo suppressed without broadcast, suppressed=%v sent=%d", mediaRep.Suppressed, relayMock.SentCount())
+	}
+
+	// 3. PullRecent routes through HandleIncomingBatch as ReceiveSourceBackfill and notifies AT MOST ONCE for newest item
+	mu.Lock()
+	callbacks = nil
+	mu.Unlock()
+
+	base := time.Now().UTC().Truncate(time.Second).Add(-2 * time.Minute)
+	var newestID string
+	for i := 0; i < 4; i++ {
+		txt := "backfill item " + string(rune('A'+i))
+		it := model.NewClipItem(model.KindText, &txt, nil, "iphone-peer", "iPhone 16")
+		it.CreatedAt = model.NewTimestamp(base.Add(time.Duration(i*10) * time.Second))
+		it.UpdatedAt = it.CreatedAt
+		if i == 3 {
+			newestID = it.ID
+		}
+		env, err := c1.Seal(it, "iphone-peer")
+		if err != nil {
+			t.Fatalf("Seal backfill %d: %v", i, err)
+		}
+		_ = blobMock.PublishEnvelope(ctx, env, "")
+	}
+
+	pulled, err := coord.PullRecent(ctx)
+	if err != nil || len(pulled) != 4 {
+		t.Fatalf("expected 4 pulled items, got %d err=%v", len(pulled), err)
+	}
+	if blobMock.lastOpts.Limit != relay.DefaultPullRecentLimit {
+		t.Fatalf("expected default pull limit %d, got %d", relay.DefaultPullRecentLimit, blobMock.lastOpts.Limit)
+	}
+	mu.Lock()
+	if len(callbacks) != 1 || callbacks[0].id != newestID || callbacks[0].source != ReceiveSourceBackfill {
+		t.Fatalf("expected exactly 1 backfill callback for newest item %s, got %+v", newestID, callbacks)
+	}
+	mu.Unlock()
+
+	// 4. RecentItemsFiltered & KnownDevices
+	filtered, err := coord.RecentItemsFiltered(20, "", false, "iphone-peer")
+	if err != nil || len(filtered) != 4 {
+		t.Fatalf("expected 4 items for iphone-peer, got %d err=%v", len(filtered), err)
+	}
+	devices, err := coord.KnownDevices()
+	if err != nil || len(devices) != 2 {
+		t.Fatalf("expected 2 known devices, got %+v err=%v", devices, err)
 	}
 }

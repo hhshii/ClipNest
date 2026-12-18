@@ -133,23 +133,52 @@ public struct RelayBlobClient: Sendable {
         }
     }
 
-    /// Fetches hot-cached recent encrypted envelopes over HTTP GET (used by Widgets & App Intents for instant pull).
-    public func fetchRecentEnvelopes(
+    /// Builds the `/recent` query URL with optional `since` (epoch ms) and `limit` bounds.
+    public func makeRecentEnvelopesURL(
         roomID: String,
         deviceID: String,
-        roomAuthToken overrideToken: String? = nil
-    ) async throws -> [SyncEnvelope] {
+        since: Date? = nil,
+        limit: Int? = 8
+    ) throws -> URL {
         guard var components = URLComponents(url: httpBaseURL, resolvingAgainstBaseURL: false) else {
             throw RelayBlobError.invalidBaseURL
         }
         components.path = "/recent"
-        components.queryItems = [
+        var queryItems = [
             URLQueryItem(name: "room", value: roomID),
             URLQueryItem(name: "device", value: deviceID),
         ]
+        if let since {
+            let sinceMs = Int64((since.timeIntervalSince1970 * 1000.0).rounded())
+            if sinceMs > 0 {
+                queryItems.append(URLQueryItem(name: "since", value: String(sinceMs)))
+            }
+        }
+        if let limit, limit > 0 {
+            queryItems.append(URLQueryItem(name: "limit", value: String(limit)))
+        }
+        components.queryItems = queryItems
         guard let url = components.url else {
             throw RelayBlobError.invalidBaseURL
         }
+        return url
+    }
+
+    /// Fetches hot-cached recent encrypted envelopes over HTTP GET (used by manual pull, Widgets & App Intents).
+    /// Returned envelopes are marked `isBackfill = true`.
+    public func fetchRecentEnvelopes(
+        roomID: String,
+        deviceID: String,
+        roomAuthToken overrideToken: String? = nil,
+        since: Date? = nil,
+        limit: Int? = 8
+    ) async throws -> [SyncEnvelope] {
+        let url = try makeRecentEnvelopesURL(
+            roomID: roomID,
+            deviceID: deviceID,
+            since: since,
+            limit: limit
+        )
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -171,6 +200,10 @@ public struct RelayBlobClient: Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         let decoded = try decoder.decode(RecentResponse.self, from: data)
-        return decoded.envelopes
+        return decoded.envelopes.map { envelope in
+            var tagged = envelope
+            tagged.isBackfill = true
+            return tagged
+        }
     }
 }

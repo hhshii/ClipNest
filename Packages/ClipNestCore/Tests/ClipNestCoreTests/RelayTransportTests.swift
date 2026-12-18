@@ -228,16 +228,17 @@ struct RelayTransportTests {
     @Test("Sends periodic ping keepalives, handles pong without yielding, and auto-reconnects after disconnect")
     func keepaliveAndAutoReconnectIntegration() async throws {
         let server = LocalTestWebSocketServer()
+        let baseNow = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
         let firstEnvelope = SyncEnvelope(
             roomID: "0123456789abcdef0123456789abcdef",
             senderDeviceID: "peer-1",
-            sentAt: Date(timeIntervalSince1970: 1_750_000_000),
+            sentAt: baseNow,
             ciphertext: Data("first".utf8)
         )
         let secondEnvelope = SyncEnvelope(
             roomID: "0123456789abcdef0123456789abcdef",
             senderDeviceID: "peer-1",
-            sentAt: Date(timeIntervalSince1970: 1_750_000_005),
+            sentAt: baseNow.addingTimeInterval(5),
             ciphertext: Data("after-reconnect".utf8)
         )
 
@@ -324,6 +325,71 @@ struct RelayTransportTests {
         #expect(await server.acceptedConnectionCount == countBeforeWait)
         #expect(await relay.isAvailable() == false)
 
+        await readerTask.value
+        session.invalidateAndCancel()
+        await server.stop()
+    }
+
+    @Test("Tags replayed historical WS envelopes as backfill and tracks per-room lastSeenSentAt high-water mark")
+    func tagsReplayedEnvelopesAsBackfillAndTracksHighWaterMark() async throws {
+        let server = LocalTestWebSocketServer()
+        let historicalTime = Date(timeIntervalSince1970: 1_750_000_000)
+        let replayedEnvelope = SyncEnvelope(
+            roomID: "0123456789abcdef0123456789abcdef",
+            senderDeviceID: "peer-1",
+            sentAt: historicalTime,
+            ciphertext: Data("historical-replay".utf8)
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let replayedBytes = try encoder.encode(replayedEnvelope)
+
+        await server.setOnConnect { ordinal, connection in
+            if ordinal == 1 {
+                await server.sendData(replayedBytes, on: connection)
+            }
+        }
+
+        let port = try await server.start()
+        defer {
+            Task { await server.stop() }
+        }
+
+        let session = URLSession(configuration: .ephemeral)
+        let relay = RelayTransport(
+            baseURL: URL(string: "ws://127.0.0.1:\(port)")!,
+            roomID: "0123456789abcdef0123456789abcdef",
+            deviceID: "client-replay",
+            session: session,
+            pingInterval: .seconds(10)
+        )
+
+        let stream = await relay.incomingStream()
+        try await relay.start()
+
+        actor Box {
+            var items: [SyncEnvelope] = []
+            func append(_ env: SyncEnvelope) { items.append(env) }
+        }
+        let box = Box()
+        let readerTask = Task {
+            for await env in stream {
+                await box.append(env)
+            }
+        }
+
+        for _ in 0..<50 {
+            if await box.items.count >= 1 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+
+        let received = await box.items
+        #expect(received.count == 1)
+        #expect(received.first?.messageID == replayedEnvelope.messageID)
+        #expect(received.first?.isBackfill == true)
+        #expect(await relay.lastSeenSentAt == historicalTime)
+
+        await relay.stop()
         await readerTask.value
         session.invalidateAndCancel()
         await server.stop()

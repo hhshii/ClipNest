@@ -42,6 +42,7 @@ struct KeyboardClipListView: View {
     @State private var selectedCategory: CategoryFilter = .all
     @State private var showQuickSearchBar = false
     @State private var activeSearchTag: QuickSearchTag?
+    @State private var selectedDeviceID: String?
     @State private var backspaceRepeatTask: Task<Void, Never>?
 
     private let columns = [
@@ -49,8 +50,24 @@ struct KeyboardClipListView: View {
         GridItem(.flexible(), spacing: 8),
     ]
 
+    private var remoteDevices: [ClipDeviceSummary] {
+        session.knownDevices.filter { $0.deviceID != session.localDeviceID }
+    }
+
+    private var hasMultipleDevices: Bool {
+        session.knownDevices.count > 1
+    }
+
+    private var hasActiveQuickFilter: Bool {
+        activeSearchTag != nil || selectedDeviceID != nil
+    }
+
     private var filteredItems: [ClipItem] {
         session.items.filter { item in
+            if let selectedDeviceID, item.originDeviceID != selectedDeviceID {
+                return false
+            }
+
             switch selectedCategory {
             case .all:
                 break
@@ -128,15 +145,16 @@ struct KeyboardClipListView: View {
                     showQuickSearchBar.toggle()
                     if !showQuickSearchBar {
                         activeSearchTag = nil
+                        selectedDeviceID = nil
                     }
                 }
             } label: {
-                Image(systemName: activeSearchTag == nil ? "magnifyingglass" : "line.3.horizontal.decrease.circle.fill")
+                Image(systemName: hasActiveQuickFilter ? "line.3.horizontal.decrease.circle.fill" : "magnifyingglass")
                     .font(.caption.weight(.semibold))
-                    .foregroundStyle(showQuickSearchBar || activeSearchTag != nil ? Color.white : .primary)
+                    .foregroundStyle(showQuickSearchBar || hasActiveQuickFilter ? Color.white : .primary)
                     .frame(width: 28, height: 28)
                     .background(
-                        showQuickSearchBar || activeSearchTag != nil
+                        showQuickSearchBar || hasActiveQuickFilter
                             ? Color.accentColor
                             : pillFillColor,
                         in: Circle()
@@ -203,6 +221,54 @@ struct KeyboardClipListView: View {
 
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
+                    if hasMultipleDevices {
+                        ForEach(remoteDevices) { device in
+                            let isSelected = selectedDeviceID == device.deviceID
+                            let label = device.deviceName.isEmpty ? "其他设备" : device.deviceName
+                            Button {
+                                selectedDeviceID = isSelected ? nil : device.deviceID
+                            } label: {
+                                HStack(spacing: 3.5) {
+                                    Image(systemName: KeyboardDeviceFormatting.symbol(for: label))
+                                        .font(.system(size: 9, weight: .semibold))
+                                    Text(label)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .foregroundStyle(isSelected ? Color.white : Color.accentColor)
+                                .padding(.horizontal, 9)
+                                .frame(height: 24)
+                                .background(
+                                    isSelected
+                                        ? Color.accentColor
+                                        : Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.11),
+                                    in: Capsule()
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        let localSelected = selectedDeviceID == session.localDeviceID
+                        Button {
+                            selectedDeviceID = localSelected ? nil : session.localDeviceID
+                        } label: {
+                            HStack(spacing: 3.5) {
+                                Image(systemName: KeyboardDeviceFormatting.symbol(for: UIDevice.current.name))
+                                    .font(.system(size: 9, weight: .semibold))
+                                Text("本机")
+                                    .font(.caption2.weight(.medium))
+                            }
+                            .foregroundStyle(localSelected ? Color.white : .primary)
+                            .padding(.horizontal, 9)
+                            .frame(height: 24)
+                            .background(
+                                localSelected ? Color.accentColor : pillFillColor,
+                                in: Capsule()
+                            )
+                        }
+                        .buttonStyle(.plain)
+                    }
+
                     ForEach(QuickSearchTag.allCases) { tag in
                         let isSelected = activeSearchTag == tag
                         Button {
@@ -223,9 +289,10 @@ struct KeyboardClipListView: View {
                 }
             }
 
-            if activeSearchTag != nil {
+            if hasActiveQuickFilter {
                 Button("清除") {
                     activeSearchTag = nil
+                    selectedDeviceID = nil
                 }
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(Color.accentColor)
@@ -264,7 +331,7 @@ struct KeyboardClipListView: View {
                     Image(systemName: "doc.on.clipboard")
                         .font(.subheadline)
                         .foregroundStyle(.tertiary)
-                    Text(selectedCategory == .all && activeSearchTag == nil ? "暂无剪贴板记录" : "当前筛选下暂无记录")
+                    Text(selectedCategory == .all && !hasActiveQuickFilter ? "暂无剪贴板记录" : "当前筛选下暂无记录")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -275,6 +342,7 @@ struct KeyboardClipListView: View {
                         ForEach(filteredItems) { item in
                             KeyboardClipCard(
                                 item: item,
+                                isLocalOrigin: item.originDeviceID == session.localDeviceID,
                                 cardFill: cardFillColor,
                                 borderColor: cardBorderColor,
                                 onTap: { session.handlePrimaryTap(on: item) },
@@ -461,10 +529,24 @@ struct KeyboardClipListView: View {
     }
 }
 
+// MARK: - Device Symbol Helper
+
+private enum KeyboardDeviceFormatting {
+    static func symbol(for deviceName: String) -> String {
+        let lower = deviceName.lowercased()
+        if lower.contains("ipad") { return "ipad" }
+        if lower.contains("iphone") { return "iphone" }
+        if lower.contains("macbook") { return "laptopcomputer" }
+        if lower.contains("mac") || lower.contains("imac") { return "desktopcomputer" }
+        return "laptopcomputer.and.iphone"
+    }
+}
+
 // MARK: - Compact Clip Card
 
 private struct KeyboardClipCard: View {
     let item: ClipItem
+    let isLocalOrigin: Bool
     let cardFill: Color
     let borderColor: Color
     let onTap: () -> Void
@@ -472,6 +554,25 @@ private struct KeyboardClipCard: View {
 
     private var hasUsableText: Bool {
         !(item.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+    }
+
+    private var originLabel: String {
+        if isLocalOrigin { return "本机" }
+        return item.originDeviceName.isEmpty ? "其他设备" : item.originDeviceName
+    }
+
+    private var originSymbol: String {
+        KeyboardDeviceFormatting.symbol(for: item.originDeviceName)
+    }
+
+    private var urlHost: String? {
+        guard item.kind == .url,
+              let raw = item.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let host = URL(string: raw)?.host,
+              !host.isEmpty else {
+            return nil
+        }
+        return host.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
     }
 
     var body: some View {
@@ -525,28 +626,28 @@ private struct KeyboardClipCard: View {
 
     @ViewBuilder
     private var leadingBadge: some View {
-        if item.kind == .color, let hex = item.text, let color = parseHexColor(hex) {
-            HStack(spacing: 4) {
+        HStack(spacing: 4) {
+            if item.kind == .color, let hex = item.text, let color = parseHexColor(hex) {
                 Circle()
                     .fill(color)
                     .overlay {
                         Circle().strokeBorder(.primary.opacity(0.2), lineWidth: 0.5)
                     }
                     .frame(width: 11, height: 11)
-                Text("颜色")
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-            }
-        } else {
-            HStack(spacing: 4) {
+            } else {
                 Image(systemName: kindSymbol)
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(kindTint)
-                Text(headerSubtitle)
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
+
+            Image(systemName: originSymbol)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(isLocalOrigin ? Color.secondary : Color.accentColor)
+
+            Text(originLabel)
+                .font(.caption2.weight(.medium))
+                .foregroundStyle(isLocalOrigin ? Color.secondary : Color.accentColor.opacity(0.9))
+                .lineLimit(1)
         }
     }
 
@@ -566,6 +667,17 @@ private struct KeyboardClipCard: View {
                     .lineLimit(2)
                     .multilineTextAlignment(.leading)
             }
+        } else if item.kind == .url, let host = urlHost {
+            VStack(alignment: .leading, spacing: 1) {
+                Text(host)
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(item.previewSnippet(maxLength: 70))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
         } else {
             Text(item.previewSnippet(maxLength: 90))
                 .font(item.kind == .color ? .caption.monospaced() : .caption)
@@ -573,16 +685,6 @@ private struct KeyboardClipCard: View {
                 .lineLimit(2)
                 .multilineTextAlignment(.leading)
         }
-    }
-
-    private var headerSubtitle: String {
-        if item.kind == .url,
-           let raw = item.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-           let host = URL(string: raw)?.host,
-           !host.isEmpty {
-            return host.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
-        }
-        return item.originDeviceName
     }
 
     private var kindSymbol: String {

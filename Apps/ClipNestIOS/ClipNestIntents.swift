@@ -62,6 +62,31 @@ enum ClipNestIntentHelper {
         return false
     }
 
+    static func isAutoWriteRemoteEnabled() -> Bool {
+        let shared = sharedDefaults()
+        if let val = shared.object(forKey: "clipnest.sync.autowrite.remote") as? Bool {
+            return val
+        }
+        if let val = UserDefaults.standard.object(forKey: "clipnest.sync.autowrite.remote") as? Bool {
+            return val
+        }
+        return true
+    }
+
+    @MainActor
+    static func hasUnhandledLocalPasteboardChange() -> Bool {
+        let currentCount = UIPasteboard.general.changeCount
+        if let persisted = lastHandledPasteboardChangeCount() {
+            if persisted > currentCount {
+                markPasteboardChangeCountHandled(currentCount)
+                return false
+            }
+            guard currentCount > 0 else { return false }
+            return currentCount != persisted
+        }
+        return currentCount > 0
+    }
+
     static func relayBlobClient(roomAuthToken: String? = nil) -> RelayBlobClient? {
         guard isRelayEnabled() else { return nil }
         let shared = sharedDefaults()
@@ -119,9 +144,9 @@ enum ClipNestIntentHelper {
         guard item.canUseContent() else { return false }
         let pasteboard = UIPasteboard.general
         if let text = item.text {
-            pasteboard.string = text
+            pasteboard.setItems([[UIPasteboard.typeAutomatic: text]], options: [.localOnly: true])
         } else if let image {
-            pasteboard.image = image
+            pasteboard.setItems([[UIPasteboard.typeAutomatic: image]], options: [.localOnly: true])
         } else {
             return false
         }
@@ -360,17 +385,19 @@ struct PullLatestClipIntent: AppIntent {
             return .result(dialog: "同步通道尚未启用或配置。")
         }
 
-        var envelopes: [SyncEnvelope] = []
+        var relayEnvelopes: [SyncEnvelope] = []
         if let blobClient {
-            envelopes += (try? await blobClient.fetchRecentEnvelopes(
+            relayEnvelopes = (try? await blobClient.fetchRecentEnvelopes(
                 roomID: creds.roomID,
                 deviceID: deviceID,
-                roomAuthToken: creds.roomAuthToken
+                roomAuthToken: creds.roomAuthToken,
+                limit: 8
             )) ?? []
         }
-        if cloudEnabled {
-            envelopes += CloudKitTransport.readEnvelopesFromKVS(limit: 20)
-        }
+        let kvsEnvelopes: [SyncEnvelope] = cloudEnabled
+            ? CloudKitTransport.readEnvelopesFromKVS(limit: 8)
+            : []
+
         let coordinator = SyncCoordinator(
             deviceID: deviceID,
             deviceName: await MainActor.run { UIDevice.current.name },
@@ -379,12 +406,25 @@ struct PullLatestClipIntent: AppIntent {
             crypto: crypto,
             blobClient: blobClient
         )
-        var importedIDs: Set<UUID> = []
 
-        for envelope in envelopes {
-            if let item = await coordinator.handleIncoming(envelope: envelope, via: .relay, downloadRemoteMedia: false) {
-                importedIDs.insert(item.id)
-            }
+        var importedIDs: Set<UUID> = []
+        if !relayEnvelopes.isEmpty {
+            let imported = await coordinator.handleIncomingBatch(
+                relayEnvelopes,
+                via: .relay,
+                downloadRemoteMedia: false,
+                source: .backfill
+            )
+            importedIDs.formUnion(imported.map(\.id))
+        }
+        if !kvsEnvelopes.isEmpty {
+            let imported = await coordinator.handleIncomingBatch(
+                kvsEnvelopes,
+                via: .cloudKit,
+                downloadRemoteMedia: false,
+                source: .backfill
+            )
+            importedIDs.formUnion(imported.map(\.id))
         }
 
         let items = (try? await store.list()) ?? []
@@ -394,26 +434,40 @@ struct PullLatestClipIntent: AppIntent {
             return .result(dialog: "暂未收到其他设备的新剪贴板内容。")
         }
 
-        if newest.text != nil, await ClipNestIntentHelper.writeToPasteboard(newest) {
-            WidgetCenter.shared.reloadAllTimelines()
-            await MainActor.run {
-                NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)
-            }
-            return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的文本，可直接粘贴。")
-        }
+        let hasUnhandledLocal = await ClipNestIntentHelper.hasUnhandledLocalPasteboardChange()
+        let canAutoWrite = ClipNestIntentHelper.isAutoWriteRemoteEnabled() && !hasUnhandledLocal
 
-        if newest.kind == .image,
-           let url = await coordinator.ensureLocalMediaURL(for: newest),
-           let data = try? Data(contentsOf: url),
-           let image = UIImage(data: data),
-           await ClipNestIntentHelper.writeToPasteboard(newest, image: image) {
-            WidgetCenter.shared.reloadAllTimelines()
-            return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的图片，可直接粘贴。")
+        if canAutoWrite {
+            if newest.text != nil, await ClipNestIntentHelper.writeToPasteboard(newest) {
+                WidgetCenter.shared.reloadAllTimelines()
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)
+                }
+                return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的文本，可直接粘贴。")
+            }
+
+            if newest.kind == .image,
+               let url = await coordinator.ensureLocalMediaURL(for: newest),
+               let data = try? Data(contentsOf: url),
+               let image = UIImage(data: data),
+               await ClipNestIntentHelper.writeToPasteboard(newest, image: image) {
+                WidgetCenter.shared.reloadAllTimelines()
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)
+                }
+                return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的图片，可直接粘贴。")
+            }
         }
 
         WidgetCenter.shared.reloadAllTimelines()
+        await MainActor.run {
+            NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)
+        }
         guard newest.canUseContent() else {
             return .result(dialog: "最新收到的剪贴板内容已过期。")
+        }
+        if !canAutoWrite {
+            return .result(dialog: "已拉取来自 \(newest.originDeviceName) 的新内容（已保留本机剪贴板）。")
         }
         return .result(dialog: "已收到来自 \(newest.originDeviceName) 的媒体，打开剪存即可查看。")
     }

@@ -148,6 +148,8 @@ public actor CloudKitTransport: SyncTransport {
     private var customZoneEnsured = false
     private var testSyncEngineConfigured = false
     private var seenMessageIDs: Set<UUID> = []
+    private var streamedMessageIDs: Set<UUID> = []
+    private var hasIncomingStreamConsumer = false
     private var kvsObserver: NSObjectProtocol?
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
@@ -239,6 +241,7 @@ public actor CloudKitTransport: SyncTransport {
     public func resetChangeToken() async {
         Self.clearStoredChangeToken(containerIdentifier: containerIdentifier, defaults: changeTokenDefaults)
         seenMessageIDs.removeAll()
+        streamedMessageIDs.removeAll()
         fetchedEnvelopesByID.removeAll()
         knownRecordTimestamps.removeAll()
         serverRecordOverrides.removeAll()
@@ -404,6 +407,8 @@ public actor CloudKitTransport: SyncTransport {
             NotificationCenter.default.removeObserver(observer)
             kvsObserver = nil
         }
+        hasIncomingStreamConsumer = false
+        streamedMessageIDs.removeAll()
         continuation?.finish()
         continuation = nil
         stream = nil
@@ -491,8 +496,9 @@ public actor CloudKitTransport: SyncTransport {
     }
 
     /// Zero-schema instant pull via `NSUbiquitousKeyValueStore`.
+    /// Selects up to `limit` newest envelopes and returns them oldest-first marked as backfill.
     public static func readEnvelopesFromKVS(
-        limit: Int = 20,
+        limit: Int = 8,
         keyValueStore: NSUbiquitousKeyValueStore = .default
     ) -> [SyncEnvelope] {
         _ = keyValueStore.synchronize()
@@ -502,12 +508,16 @@ public actor CloudKitTransport: SyncTransport {
         var envelopes: [SyncEnvelope] = []
         for (key, value) in dict where key.hasPrefix(kvsKeyPrefix) {
             guard let data = value as? Data,
-                  let env = try? dec.decode(SyncEnvelope.self, from: data) else {
+                  var env = try? dec.decode(SyncEnvelope.self, from: data) else {
                 continue
             }
+            env.isBackfill = true
             envelopes.append(env)
         }
-        return Array(envelopes.sorted { $0.sentAt > $1.sentAt }.prefix(limit))
+        let newestBounded = envelopes
+            .sorted { $0.sentAt > $1.sentAt }
+            .prefix(max(0, limit))
+        return newestBounded.sorted { $0.sentAt < $1.sentAt }
     }
 
     /// Returns `true` when `userInfo` contains a valid CloudKit remote notification payload.
@@ -570,7 +580,7 @@ public actor CloudKitTransport: SyncTransport {
     public func handleRemoteNotification() async -> Bool {
         guard isStarted else { return false }
         do {
-            let report = try await pullRecentWithReport(limit: 20, userInitiated: false)
+            let report = try await pullRecentWithReport(limit: 8, userInitiated: false)
             return report.cloudKitCount > 0 || report.newKVSCount > 0
         } catch {
             iCloudLogger.warning("Remote notification pull failed: \(error.localizedDescription, privacy: .public)")
@@ -587,7 +597,16 @@ public actor CloudKitTransport: SyncTransport {
 
     private func readKVSEnvelopes(limit: Int) -> [SyncEnvelope] {
         if let reader = kvsEnvelopeReader {
-            return Array(reader(limit).sorted { $0.sentAt > $1.sentAt }.prefix(max(0, limit)))
+            let newestBounded = reader(limit)
+                .sorted { $0.sentAt > $1.sentAt }
+                .prefix(max(0, limit))
+            return newestBounded
+                .sorted { $0.sentAt < $1.sentAt }
+                .map { envelope in
+                    var tagged = envelope
+                    tagged.isBackfill = true
+                    return tagged
+                }
         }
         return Self.readEnvelopesFromKVS(limit: limit, keyValueStore: kvs)
     }
@@ -595,14 +614,21 @@ public actor CloudKitTransport: SyncTransport {
     @discardableResult
     private func deliverKVSEnvelopes(_ envelopes: [SyncEnvelope], emitAll: Bool) -> Int {
         var newCount = 0
-        for env in envelopes.sorted(by: { $0.sentAt < $1.sentAt }) {
+        for var env in envelopes.sorted(by: { $0.sentAt < $1.sentAt }) {
+            env.isBackfill = true
             cacheFetchedEnvelope(env)
             if emitAll {
                 seenMessageIDs.insert(env.messageID)
-                continuation?.yield(env)
+                if hasIncomingStreamConsumer {
+                    continuation?.yield(env)
+                    streamedMessageIDs.insert(env.messageID)
+                }
                 newCount += 1
             } else if seenMessageIDs.insert(env.messageID).inserted {
-                continuation?.yield(env)
+                if hasIncomingStreamConsumer {
+                    continuation?.yield(env)
+                    streamedMessageIDs.insert(env.messageID)
+                }
                 newCount += 1
             }
         }
@@ -697,7 +723,7 @@ public actor CloudKitTransport: SyncTransport {
 
     /// Actively pulls recent changes via `CKSyncEngine.fetchChanges()` and flushes any pending sends.
     /// Concurrent pull requests are coalesced so periodic polling and user-triggered pulls never stampede CloudKit.
-    public func pullRecentWithReport(limit: Int = 20, userInitiated: Bool = false) async throws -> ICloudPullReport {
+    public func pullRecentWithReport(limit: Int = 8, userInitiated: Bool = false) async throws -> ICloudPullReport {
         guard isStarted else {
             lastPullTime = Date()
             lastPullResult = "失败：iCloud 通道未启动（\(accountStatusText)）"
@@ -732,7 +758,8 @@ public actor CloudKitTransport: SyncTransport {
 
         // Always pull zero-schema iCloud KVS envelopes first so TestFlight/Production works
         // even if CloudKit Production schema has not been deployed yet.
-        let kvsEnvelopes = readKVSEnvelopes(limit: max(limit, Self.maxKVSEnvelopes))
+        let effectiveLimit = max(0, limit)
+        let kvsEnvelopes = readKVSEnvelopes(limit: min(effectiveLimit, Self.maxKVSEnvelopes))
         let newKVSCount = deliverKVSEnvelopes(kvsEnvelopes, emitAll: false)
 
         if !cloudKitAvailable {
@@ -776,15 +803,23 @@ public actor CloudKitTransport: SyncTransport {
             ckErrorText = accountStatusText
         }
 
-        let result = Array(
-            fetchedEnvelopesByID.values
-                .sorted { $0.sentAt > $1.sentAt }
-                .prefix(max(0, limit))
-        )
+        // Exclude envelopes already yielded to `incomingStream` so callers passing `report.envelopes`
+        // to `handleIncomingBatch` never double-process records already delivered via the stream.
+        let result = fetchedEnvelopesByID.values
+            .filter { !streamedMessageIDs.contains($0.messageID) }
+            .sorted { $0.sentAt > $1.sentAt }
+            .prefix(effectiveLimit)
+            .sorted { $0.sentAt < $1.sentAt }
+            .map { envelope in
+                var tagged = envelope
+                tagged.isBackfill = true
+                return tagged
+            }
 
         // When CloudKit Production rejects schema creation (CKError 15) but KVS is active,
         // treat KVS as healthy primary sync and suppress scary CKError 15 banner.
         let effectiveCloudKitError: String? = (ckServerRejected && kvsSyncOK) ? nil : ckErrorText
+        let deliveredCount = max(result.count, newKVSCount + fetchedCount)
 
         lastPullTime = Date()
         if let effectiveCloudKitError {
@@ -792,7 +827,7 @@ public actor CloudKitTransport: SyncTransport {
         } else if ckServerRejected {
             lastPullResult = "iCloud KVS \(kvsEnvelopes.count) 条（CloudKit 生产 Schema 待部署）"
         } else if fetchedCount > 0 || !kvsEnvelopes.isEmpty {
-            lastPullResult = "iCloud 拉取 \(result.count) 条（KVS \(kvsEnvelopes.count) / CK \(fetchedCount)）"
+            lastPullResult = "iCloud 拉取 \(deliveredCount) 条（KVS \(kvsEnvelopes.count) / CK \(fetchedCount)）"
         } else {
             lastPullResult = "iCloud 已最新"
         }
@@ -882,12 +917,13 @@ public actor CloudKitTransport: SyncTransport {
 
     /// Convenience wrapper returning only envelopes.
     @discardableResult
-    public func pullRecent(limit: Int = 20, userInitiated: Bool = false) async throws -> [SyncEnvelope] {
+    public func pullRecent(limit: Int = 8, userInitiated: Bool = false) async throws -> [SyncEnvelope] {
         try await pullRecentWithReport(limit: limit, userInitiated: userInitiated).envelopes
     }
 
     public func incomingStream() async -> AsyncStream<SyncEnvelope> {
         ensureStream()
+        hasIncomingStreamConsumer = true
         return stream!
     }
 
@@ -1050,6 +1086,7 @@ public actor CloudKitTransport: SyncTransport {
             cloudKitAvailable = false
             customZoneEnsured = false
             seenMessageIDs.removeAll()
+            streamedMessageIDs.removeAll()
             fetchedEnvelopesByID.removeAll()
             knownRecordTimestamps.removeAll()
             pendingOutgoingEnvelopes.removeAll()
@@ -1063,6 +1100,7 @@ public actor CloudKitTransport: SyncTransport {
             cloudKitCircuitOpenedAt = nil
             customZoneEnsured = false
             seenMessageIDs.removeAll()
+            streamedMessageIDs.removeAll()
             fetchedEnvelopesByID.removeAll()
             knownRecordTimestamps.removeAll()
             pendingOutgoingEnvelopes.removeAll()
@@ -1086,6 +1124,7 @@ public actor CloudKitTransport: SyncTransport {
         for deletion in changes.deletions where deletion.zoneID == Self.customZoneID {
             customZoneEnsured = false
             seenMessageIDs.removeAll()
+            streamedMessageIDs.removeAll()
             fetchedEnvelopesByID.removeAll()
             knownRecordTimestamps.removeAll()
             syncEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: Self.customZoneID))])
@@ -1098,7 +1137,8 @@ public actor CloudKitTransport: SyncTransport {
         for modification in changes.modifications {
             let record = modification.record
             guard record.recordType == Self.recordType else { continue }
-            if let envelope = Self.decodeEnvelope(from: record) {
+            if var envelope = Self.decodeEnvelope(from: record) {
+                envelope.isBackfill = true
                 knownRecordTimestamps[record.recordID] = envelope.sentAt
                 cacheFetchedEnvelope(envelope)
                 newlyFetched.append(envelope)
@@ -1113,13 +1153,17 @@ public actor CloudKitTransport: SyncTransport {
             if let uuid = UUID(uuidString: deletion.recordID.recordName) {
                 fetchedEnvelopesByID.removeValue(forKey: uuid)
                 seenMessageIDs.remove(uuid)
+                streamedMessageIDs.remove(uuid)
             }
         }
 
         let ordered = newlyFetched.sorted { $0.sentAt < $1.sentAt }
         for env in ordered {
             if seenMessageIDs.insert(env.messageID).inserted {
-                continuation?.yield(env)
+                if hasIncomingStreamConsumer {
+                    continuation?.yield(env)
+                    streamedMessageIDs.insert(env.messageID)
+                }
             }
         }
 

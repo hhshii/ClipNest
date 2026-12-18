@@ -319,3 +319,131 @@ func TestReconnectDelayBackoff(t *testing.T) {
 		t.Fatalf("attempt 10 = %v, want 30s", got)
 	}
 }
+
+func TestFetchRecentWithOptionsAndWSReconnectSinceReplayLimit(t *testing.T) {
+	const authToken = "acaa56c603c20619b06037676ae9cebe91eaccd562d3ec3596cf885f91e218c5"
+	const roomID = "914ce3599ea78fc6841b6a413e07241fc79de080fadd4b3c"
+
+	var mu sync.Mutex
+	var gotRecentQuery url.Values
+	var wsQueries []url.Values
+
+	upgrader := websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }}
+	oldSentAt := model.NewTimestamp(time.Now().UTC().Add(-10 * time.Second))
+	replayedEnv := model.SyncEnvelope{
+		Version:        model.CurrentEnvelopeVersion,
+		MessageID:      model.NewUUID(),
+		RoomID:         roomID,
+		SenderDeviceID: "mac-1",
+		SentAt:         oldSentAt,
+		Ciphertext:     []byte{1, 2, 3},
+	}
+
+	var connNum atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/recent" {
+			mu.Lock()
+			gotRecentQuery = r.URL.Query()
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "envelopes": []model.SyncEnvelope{replayedEnv}})
+			return
+		}
+		if r.URL.Path == "/ws" {
+			mu.Lock()
+			wsQueries = append(wsQueries, r.URL.Query())
+			mu.Unlock()
+			conn, err := upgrader.Upgrade(w, r, nil)
+			if err != nil {
+				return
+			}
+			defer conn.Close()
+			n := connNum.Add(1)
+			if n == 1 {
+				// Send an older replayed envelope and then close to trigger reconnect.
+				raw, _ := json.Marshal(replayedEnv)
+				_ = conn.WriteMessage(websocket.BinaryMessage, raw)
+				time.Sleep(25 * time.Millisecond)
+				_ = conn.Close()
+				return
+			}
+			for {
+				if _, _, err := conn.ReadMessage(); err != nil {
+					return
+				}
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	// 1. Verify FetchRecentWithOptions sends since (ms) and limit
+	client, err := NewClient(srv.URL, authToken, nil)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	since := time.UnixMilli(1700000123456).UTC()
+	envs, err := client.FetchRecentWithOptions(context.Background(), roomID, "win-1", "", FetchRecentOptions{
+		Since: &since,
+		Limit: 8,
+	})
+	if err != nil || len(envs) != 1 {
+		t.Fatalf("FetchRecentWithOptions failed: len=%d err=%v", len(envs), err)
+	}
+	mu.Lock()
+	q := gotRecentQuery
+	mu.Unlock()
+	if q.Get("since") != "1700000123456" || q.Get("limit") != "8" {
+		t.Fatalf("expected since=1700000123456 & limit=8, got %v", q)
+	}
+
+	// 2. Verify WS dial passes replay_limit=5, tags old replayed frame as IsBackfill=true,
+	//    and reconnect passes since=<lastSeenSentAtMs> & replay_limit=5.
+	tr, err := NewTransport(TransportConfig{
+		BaseURL:               srv.URL,
+		RoomID:                roomID,
+		DeviceID:              "win-1",
+		RoomAuthToken:         authToken,
+		PingInterval:          -1,
+		InitialReconnectDelay: 20 * time.Millisecond,
+		MaxReconnectDelay:     50 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("NewTransport: %v", err)
+	}
+	if err := tr.Start(context.Background()); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	defer tr.Stop()
+
+	select {
+	case got := <-tr.Incoming():
+		if !got.IsBackfill {
+			t.Fatalf("expected replayed older WS envelope to be marked IsBackfill=true, got %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for replayed WS envelope")
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(wsQueries)
+		mu.Unlock()
+		if n >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(wsQueries) < 2 {
+		t.Fatalf("expected at least 2 WS dials, got %d", len(wsQueries))
+	}
+	if wsQueries[0].Get("replay_limit") != "5" {
+		t.Fatalf("expected initial replay_limit=5, got %v", wsQueries[0])
+	}
+	if wsQueries[1].Get("replay_limit") != "5" || wsQueries[1].Get("since") == "" {
+		t.Fatalf("expected reconnect replay_limit=5 and non-empty since, got %v", wsQueries[1])
+	}
+}

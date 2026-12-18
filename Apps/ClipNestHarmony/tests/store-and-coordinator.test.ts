@@ -2,13 +2,17 @@ import { describe, expect, test } from 'bun:test';
 import {
   bytesEqual,
   ClipItem,
+  computeClipHash,
   createClipItem,
   E2EECrypto,
+  EchoSuppressionCache,
   hexToBytes,
   InMemoryClipStore,
   InMemoryKeyProvider,
   InMemoryMediaStorage,
+  ReceiveSource,
   RelayBlobTransport,
+  RelayFetchOptions,
   SyncChannelKind,
   SyncCoordinator,
   SyncDiagnosticEvent,
@@ -67,6 +71,7 @@ class MockTransport implements SyncTransport {
 class MockRelayBlobServer implements RelayBlobTransport {
   readonly blobs = new Map<string, Uint8Array>();
   readonly published: SyncEnvelope[] = [];
+  readonly fetchCalls: Array<{ roomID: string; deviceID: string; options?: RelayFetchOptions }> = [];
 
   async uploadEncryptedBlob(
     ciphertext: Uint8Array,
@@ -95,10 +100,21 @@ class MockRelayBlobServer implements RelayBlobTransport {
 
   async fetchRecentEnvelopes(
     roomID: string,
-    _deviceID: string,
-    _roomAuthToken: string
+    deviceID: string,
+    _roomAuthToken: string,
+    options?: RelayFetchOptions
   ): Promise<SyncEnvelope[]> {
-    return this.published.filter((env) => env.roomID === roomID);
+    this.fetchCalls.push({ roomID, deviceID, options });
+    let matching = this.published.filter(
+      (env) =>
+        env.roomID === roomID &&
+        env.senderDeviceID !== deviceID &&
+        (options?.since === undefined || env.sentAt.getTime() > options.since)
+    );
+    if (options?.limit !== undefined && matching.length > options.limit) {
+      matching = matching.slice(matching.length - options.limit);
+    }
+    return matching;
   }
 }
 
@@ -178,6 +194,119 @@ describe('InMemoryClipStore deduplication, expiry, secret filter & sorting', () 
       first.id,
       second.id,
     ]);
+  });
+
+  test('dedups cross-device within 30s preserving earliest creator, preserves origin on UUID update, and lists/filters devices', async () => {
+    const store = new InMemoryClipStore([], 50);
+    const t0 = new Date('2026-04-01T12:00:00Z');
+    const tPlus5s = new Date(t0.getTime() + 5_000);
+    const tPlus10s = new Date(t0.getTime() + 10_000);
+    const tPlus15s = new Date(t0.getTime() + 15_000);
+    const tPlus45s = new Date(t0.getTime() + 45_000);
+
+    // 1. Out-of-order arrival: later echo from dev-b arrives first, then middle item, then earlier creator dev-a within 30s
+    const echoFromB = createClipItem({
+      kind: 'text',
+      text: 'Shared text',
+      originDeviceID: 'dev-b',
+      originDeviceName: 'Phone B',
+      createdAt: tPlus10s,
+    });
+    expect((await store.upsert(echoFromB, tPlus15s)).kind).toBe('inserted');
+
+    const intervening = createClipItem({
+      kind: 'text',
+      text: 'Another clip',
+      originDeviceID: 'dev-c',
+      originDeviceName: 'iPad C',
+      createdAt: tPlus15s,
+    });
+    expect((await store.upsert(intervening, tPlus15s)).kind).toBe('inserted');
+
+    // Earlier creator dev-a arrives within 30s window -> deduplicated, adopts dev-a as canonical creator!
+    const creatorFromA = createClipItem({
+      kind: 'text',
+      text: 'Shared text',
+      originDeviceID: 'dev-a',
+      originDeviceName: 'Mac A',
+      createdAt: t0,
+    });
+    const dedupOutcome = await store.upsert(creatorFromA, tPlus15s);
+    expect(dedupOutcome.kind).toBe('ignoredDuplicate');
+    expect(dedupOutcome.item.originDeviceID).toBe('dev-a');
+    expect(dedupOutcome.item.originDeviceName).toBe('Mac A');
+    expect(dedupOutcome.item.createdAt.getTime()).toBe(t0.getTime());
+
+    // Equal createdAt tie-breaks by smaller originDeviceID
+    const tieHigh = createClipItem({
+      kind: 'text',
+      text: 'Tie test',
+      originDeviceID: 'dev-z',
+      originDeviceName: 'Device Z',
+      createdAt: tPlus5s,
+    });
+    expect((await store.upsert(tieHigh, tPlus15s)).kind).toBe('inserted');
+    const tieLow = createClipItem({
+      kind: 'text',
+      text: 'Tie test',
+      originDeviceID: 'dev-a',
+      originDeviceName: 'Mac A',
+      createdAt: tPlus5s,
+    });
+    const tieOutcome = await store.upsert(tieLow, tPlus15s);
+    expect(tieOutcome.kind).toBe('ignoredDuplicate');
+    expect(tieOutcome.item.originDeviceID).toBe('dev-a');
+
+    // Same-UUID update preserves original non-empty originDeviceID / originDeviceName
+    const updatedIntervening = createClipItem({
+      id: intervening.id,
+      kind: 'text',
+      text: 'Another clip',
+      originDeviceID: 'dev-hijack',
+      originDeviceName: 'Hijacker',
+      isPinned: true,
+      createdAt: intervening.createdAt,
+      updatedAt: tPlus45s,
+    });
+    const updateOutcome = await store.upsert(updatedIntervening, tPlus45s);
+    expect(updateOutcome.kind).toBe('updated');
+    expect(updateOutcome.item.originDeviceID).toBe('dev-c');
+    expect(updateOutcome.item.originDeviceName).toBe('iPad C');
+    expect(updateOutcome.item.isPinned).toBe(true);
+
+    // listDevices() summarizes counts and lastSeenAt
+    const devices = await store.listDevices(tPlus45s);
+    expect(devices.length).toBe(2);
+    expect(devices[0].deviceID).toBe('dev-c');
+    expect(devices[0].itemCount).toBe(1);
+    expect(devices[1].deviceID).toBe('dev-a');
+    expect(devices[1].itemCount).toBe(2);
+
+    // list(..., originDeviceID) filters cleanly
+    const onlyA = await store.list(undefined, undefined, false, tPlus45s, 'dev-a');
+    expect(onlyA.length).toBe(2);
+    expect(onlyA.every((it) => it.originDeviceID === 'dev-a')).toBe(true);
+  });
+});
+
+describe('EchoSuppressionCache kind-agnostic multi-entry TTL', () => {
+  test('matches URL/color/CRLF text without deleting on first read and expires after TTL', () => {
+    const cache = new EchoSuppressionCache(30_000, 4);
+    const urlText = 'https://clipnest.app/test';
+    const urlHash = computeClipHash('url', urlText);
+
+    cache.recordText(urlText, undefined, 1_000);
+    // Matches by URL contentHash AND by normalized text across CRLF variants, multiple times!
+    expect(cache.hasHash(urlHash, 2_000)).toBe(true);
+    expect(cache.hasHash(urlHash, 3_000)).toBe(true);
+    expect(cache.hasText(urlText, 4_000)).toBe(true);
+
+    cache.recordText('line1\r\nline2', undefined, 5_000);
+    expect(cache.hasText('line1\nline2', 6_000)).toBe(true);
+
+    // Expires after 30s TTL
+    expect(cache.hasText(urlText, 31_000)).toBe(false);
+    expect(cache.hasHash(urlHash, 31_000)).toBe(false);
   });
 });
 
@@ -471,6 +600,101 @@ describe('SyncCoordinator E2EE routing, channel toggles & large media blobs', ()
     expect((await storeB.list()).length).toBe(1);
     const savedBytes = await mediaB.read(attached!.localMediaFileName!);
     expect(bytesEqual(savedBytes!, realImage)).toBe(true);
+
+    await coordB.stop();
+  });
+
+  test('batches pullRecentFromRelay with limit=8 & since cursor, fires callback once as backfill, guards echo & clock skew', async () => {
+    const crypto = makeCrypto();
+    const blobServer = new MockRelayBlobServer();
+    const storeB = new InMemoryClipStore();
+    const relayB = new MockTransport('relay', true);
+
+    const callbacks: Array<{ item: ClipItem; channel: SyncChannelKind; source?: ReceiveSource }> = [];
+    const coordB = new SyncCoordinator({
+      deviceID: 'harmony-b',
+      deviceName: 'Mate 70 Pro',
+      store: storeB,
+      crypto,
+      relayTransport: relayB,
+      blobClient: blobServer,
+      lanEnabled: false,
+      relayEnabled: true,
+      onRemoteItemReceived: (item, channel, source) => {
+        callbacks.push({ item, channel, source });
+      },
+    });
+    await coordB.start();
+
+    const nowMs = Date.now();
+    // Publish 10 envelopes from mac-a (including one with far-future clock skew!)
+    for (let i = 1; i <= 10; i++) {
+      const createdAt =
+        i === 10 ? new Date(nowMs + 60 * 60 * 1000) : new Date(nowMs - (10 - i) * 1000);
+      const item = createClipItem({
+        kind: 'text',
+        text: `Batch item #${i}`,
+        originDeviceID: 'mac-a',
+        originDeviceName: 'MacBook Pro',
+        createdAt,
+      });
+      const env = await crypto.seal(item, 'mac-a');
+      env.sentAt = new Date(nowMs - (10 - i) * 1000);
+      await blobServer.publishEnvelope(env, '');
+    }
+
+    // 1. First pull requests limit=8 and no since cursor
+    const pulled = await coordB.pullRecentFromRelay();
+    expect(blobServer.fetchCalls.length).toBe(1);
+    expect(blobServer.fetchCalls[0].options?.limit).toBe(8);
+    expect(blobServer.fetchCalls[0].options?.since).toBeUndefined();
+    expect(pulled.length).toBe(8);
+
+    // Callback fired AT MOST ONCE for the single newest item (#10) with source='backfill'
+    expect(callbacks.length).toBe(1);
+    expect(callbacks[0].item.text).toBe('Batch item #10');
+    expect(callbacks[0].source).toBe('backfill');
+
+    // Clock-skew guard clamped #10's createdAt to <= now + 5000ms
+    expect(callbacks[0].item.createdAt.getTime()).toBeLessThanOrEqual(Date.now() + 5_500);
+
+    // 2. Echo suppression: capturing remote-accepted item locally must NOT insert or broadcast!
+    const echoReport = await coordB.captureLocalText('Batch item #10');
+    expect(echoReport.realtimeChannelsUsed.length).toBe(0);
+    expect(relayB.sent.length).toBe(0);
+    const storedItem10 = (await storeB.list()).find((it) => it.text === 'Batch item #10');
+    expect(storedItem10?.originDeviceID).toBe('mac-a');
+
+    // 3. Explicit suppressLocalEcho on local history copy prevents re-capture & broadcast
+    const localItem = createClipItem({
+      kind: 'url',
+      text: 'https://example.com/original',
+      originDeviceID: 'mac-a',
+      originDeviceName: 'MacBook Pro',
+    });
+    coordB.suppressLocalEcho(localItem);
+    const suppressedUrl = await coordB.captureLocalText('https://example.com/original');
+    expect(suppressedUrl.realtimeChannelsUsed.length).toBe(0);
+    expect(relayB.sent.length).toBe(0);
+
+    // 4. Subsequent pull sends since cursor + limit=8
+    await coordB.pullRecentFromRelay();
+    expect(blobServer.fetchCalls.length).toBe(2);
+    expect(blobServer.fetchCalls[1].options?.since).toBeDefined();
+    expect(blobServer.fetchCalls[1].options?.limit).toBe(8);
+
+    // 5. Real-time handleIncoming passes source='realtime'
+    const realtimeItem = createClipItem({
+      kind: 'text',
+      text: 'Live realtime clip',
+      originDeviceID: 'mac-a',
+      originDeviceName: 'MacBook Pro',
+    });
+    const realtimeEnv = await crypto.seal(realtimeItem, 'mac-a');
+    await coordB.handleIncoming(realtimeEnv, 'relay');
+    expect(callbacks.length).toBe(2);
+    expect(callbacks[1].item.text).toBe('Live realtime clip');
+    expect(callbacks[1].source).toBe('realtime');
 
     await coordB.stop();
   });

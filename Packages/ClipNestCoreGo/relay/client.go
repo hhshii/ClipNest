@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -114,13 +115,38 @@ func (c *Client) PublishEnvelope(ctx context.Context, envelope model.SyncEnvelop
 	return nil
 }
 
+// DefaultPullRecentLimit is the default cap for GET /recent pull requests.
+const DefaultPullRecentLimit = 8
+
+// FetchRecentOptions configures optional cursor and cap query parameters for GET /recent.
+type FetchRecentOptions struct {
+	Since *time.Time
+	Limit int
+}
+
 // FetchRecent retrieves hot-cached recent encrypted envelopes via HTTP GET /recent?room=...&device=...
 func (c *Client) FetchRecent(ctx context.Context, roomID, deviceID string, overrideToken string) ([]model.SyncEnvelope, error) {
+	return c.FetchRecentWithOptions(ctx, roomID, deviceID, overrideToken, FetchRecentOptions{})
+}
+
+// FetchRecentWithOptions retrieves hot-cached recent encrypted envelopes with optional `since` (ms) and `limit`.
+func (c *Client) FetchRecentWithOptions(
+	ctx context.Context,
+	roomID, deviceID string,
+	overrideToken string,
+	opts FetchRecentOptions,
+) ([]model.SyncEnvelope, error) {
 	endpoint := c.HTTPBase()
 	endpoint.Path = "/recent"
 	q := url.Values{}
 	q.Set("room", strings.TrimSpace(roomID))
 	q.Set("device", strings.TrimSpace(deviceID))
+	if opts.Since != nil && !opts.Since.IsZero() {
+		q.Set("since", strconv.FormatInt(opts.Since.UTC().UnixMilli(), 10))
+	}
+	if opts.Limit > 0 {
+		q.Set("limit", strconv.Itoa(opts.Limit))
+	}
 	endpoint.RawQuery = q.Encode()
 
 	reqCtx, cancel := withDefaultTimeout(ctx, 15*time.Second)

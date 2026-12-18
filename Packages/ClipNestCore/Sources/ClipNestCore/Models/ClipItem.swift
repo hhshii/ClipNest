@@ -10,6 +10,79 @@ public enum ClipContentKind: String, Codable, Hashable, Sendable, CaseIterable {
     case file
 }
 
+public struct ClipDeviceSummary: Identifiable, Codable, Equatable, Hashable, Sendable {
+    public var id: String { deviceID }
+    public let deviceID: String
+    public let deviceName: String
+    public let itemCount: Int
+    public let lastSeenAt: Date
+
+    public init(
+        deviceID: String,
+        deviceName: String,
+        itemCount: Int,
+        lastSeenAt: Date
+    ) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.itemCount = itemCount
+        self.lastSeenAt = lastSeenAt
+    }
+
+    static func summarize(from items: [ClipItem], now: Date = Date()) -> [ClipDeviceSummary] {
+        struct Accumulator {
+            var deviceName: String
+            var itemCount: Int
+            var lastSeenAt: Date
+            var latestUpdatedAt: Date
+        }
+        var grouped: [String: Accumulator] = [:]
+        for item in items {
+            guard !item.isDeleted,
+                  !(item.expiresAt.map { $0 <= now } ?? false),
+                  !item.originDeviceID.isEmpty else {
+                continue
+            }
+            if var acc = grouped[item.originDeviceID] {
+                acc.itemCount += 1
+                if item.createdAt > acc.lastSeenAt
+                    || (item.createdAt == acc.lastSeenAt && item.updatedAt > acc.latestUpdatedAt) {
+                    acc.lastSeenAt = item.createdAt
+                    acc.latestUpdatedAt = item.updatedAt
+                    if !item.originDeviceName.isEmpty {
+                        acc.deviceName = item.originDeviceName
+                    }
+                } else if acc.deviceName.isEmpty && !item.originDeviceName.isEmpty {
+                    acc.deviceName = item.originDeviceName
+                }
+                grouped[item.originDeviceID] = acc
+            } else {
+                grouped[item.originDeviceID] = Accumulator(
+                    deviceName: item.originDeviceName,
+                    itemCount: 1,
+                    lastSeenAt: item.createdAt,
+                    latestUpdatedAt: item.updatedAt
+                )
+            }
+        }
+        return grouped
+            .map { deviceID, acc in
+                ClipDeviceSummary(
+                    deviceID: deviceID,
+                    deviceName: acc.deviceName,
+                    itemCount: acc.itemCount,
+                    lastSeenAt: acc.lastSeenAt
+                )
+            }
+            .sorted { lhs, rhs in
+                if lhs.lastSeenAt != rhs.lastSeenAt {
+                    return lhs.lastSeenAt > rhs.lastSeenAt
+                }
+                return lhs.deviceID < rhs.deviceID
+            }
+    }
+}
+
 public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     public static let syncKeyPrefix = "clipnest-key:"
     public static let pairingURIPrefix = "clipnest-pair://"
@@ -106,7 +179,10 @@ public struct ClipItem: Identifiable, Codable, Hashable, Sendable {
     }
 
     func matchesMediaHash(_ data: Data) -> Bool {
-        Self.computeHash(kind: kind, text: text, payloadData: data) == contentHash
+        if Self.computeHash(kind: kind, text: text, payloadData: data) == contentHash {
+            return true
+        }
+        return kind == .image && text != nil && Self.computeHash(kind: kind, text: nil, payloadData: data) == contentHash
     }
 
     public static func computeHash(kind: ClipContentKind, text: String?, payloadData: Data?) -> String {

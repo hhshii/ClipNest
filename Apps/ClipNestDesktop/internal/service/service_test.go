@@ -3,17 +3,23 @@ package service
 import (
 	"context"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/clipboard"
 	"github.com/hhshii/ClipNest/Apps/ClipNestDesktop/internal/config"
+	corecrypto "github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/crypto"
 	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/model"
+	"github.com/hhshii/ClipNest/Packages/ClipNestCoreGo/relay"
 )
 
 type fakeMonitor struct {
+	mu        sync.Mutex
 	paused    bool
 	onCopy    clipboard.Handler
 	lastWrite clipboard.WriteRequest
+	writes    []clipboard.WriteRequest
 	readText  string
 }
 
@@ -22,13 +28,30 @@ func (f *fakeMonitor) Stop()                                {}
 func (f *fakeMonitor) SetPaused(p bool)                     { f.paused = p }
 func (f *fakeMonitor) IsPaused() bool                       { return f.paused }
 func (f *fakeMonitor) Write(req clipboard.WriteRequest) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.lastWrite = req
+	f.writes = append(f.writes, req)
 	if req.Kind == clipboard.KindText {
 		f.readText = req.Text
 	}
 	return nil
 }
-func (f *fakeMonitor) ReadText() (string, error) { return f.readText, nil }
+func (f *fakeMonitor) ReadText() (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.readText, nil
+}
+func (f *fakeMonitor) WriteCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.writes)
+}
+func (f *fakeMonitor) ResetWrites() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.writes = nil
+}
 
 type stubTransport struct {
 	ch        model.SyncChannelKind
@@ -160,5 +183,173 @@ func TestServiceCoreGoIntegrationAndVectors(t *testing.T) {
 	}
 	if paused := svc.SetMonitoringPaused(true); !paused.OK || !mon.IsPaused() {
 		t.Fatalf("SetMonitoringPaused failed: %+v", paused)
+	}
+}
+
+type stubBlobClient struct {
+	mu        sync.Mutex
+	envelopes []model.SyncEnvelope
+	lastOpts  relay.FetchRecentOptions
+}
+
+func (b *stubBlobClient) PublishEnvelope(_ context.Context, env model.SyncEnvelope, _ string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.envelopes = append(b.envelopes, env)
+	return nil
+}
+
+func (b *stubBlobClient) FetchRecent(_ context.Context, _, _, _ string) ([]model.SyncEnvelope, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]model.SyncEnvelope(nil), b.envelopes...), nil
+}
+
+func (b *stubBlobClient) FetchRecentWithOptions(_ context.Context, _, _, _ string, opts relay.FetchRecentOptions) ([]model.SyncEnvelope, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastOpts = opts
+	return append([]model.SyncEnvelope(nil), b.envelopes...), nil
+}
+
+func (b *stubBlobClient) UploadBlob(_ context.Context, _, _ string, _ []byte, _ string) error {
+	return nil
+}
+
+func (b *stubBlobClient) DownloadBlob(_ context.Context, _, _ string, _ string) ([]byte, error) {
+	return nil, nil
+}
+
+func TestServiceBackfillSafetyManualPullEchoSuppressionAndDeviceFilter(t *testing.T) {
+	dir := t.TempDir()
+	cfgStore, err := config.NewStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mon := &fakeMonitor{}
+	relayStub := newStubTransport(model.ChannelRelay, true)
+	lanStub := newStubTransport(model.ChannelLAN, false)
+	blobStub := &stubBlobClient{}
+
+	svc, err := New(cfgStore, mon, PlatformHooks{}, Options{
+		DisableMDNS:    true,
+		LANTransport:   lanStub,
+		RelayTransport: relayStub,
+		BlobClient:     blobStub,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer svc.Shutdown()
+
+	if res := svc.SetChannelEnabled("relay", true); !res.OK {
+		t.Fatalf("enable relay: %+v", res)
+	}
+
+	// Capture one fresh local clip first
+	mon.onCopy(clipboard.Event{Kind: clipboard.KindText, Text: "fresh local clip"})
+	sentBefore := len(relayStub.sent)
+	mon.ResetWrites()
+
+	// Build a peer crypto sharing the same master key
+	peerCrypto := corecrypto.New(cfgStore)
+
+	// 1. Automatic WS backfill burst of 4 stale items (> 2m old) must NOT overwrite clipboard
+	staleBase := time.Now().UTC().Truncate(time.Second).Add(-10 * time.Minute)
+	for i := 0; i < 4; i++ {
+		txt := "stale backfill " + string(rune('1'+i))
+		it := model.NewClipItem(model.KindText, &txt, nil, "mac-peer", "MacBook Pro")
+		it.CreatedAt = model.NewTimestamp(staleBase.Add(time.Duration(i*5) * time.Second))
+		it.UpdatedAt = it.CreatedAt
+		env, err := peerCrypto.Seal(it, "mac-peer")
+		if err != nil {
+			t.Fatal(err)
+		}
+		env.IsBackfill = true
+		relayStub.incoming <- env
+	}
+
+	// Wait for coalesced backfill batch to land in store
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(svc.GetState().Items) >= 5 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(svc.GetState().Items) != 5 {
+		t.Fatalf("expected 5 total items after stale backfill, got %d", len(svc.GetState().Items))
+	}
+	if mon.WriteCount() != 0 {
+		t.Fatalf("stale automatic backfill must NOT overwrite clipboard, got %d writes", mon.WriteCount())
+	}
+
+	// 2. Manual PullRecent fetches a multi-item batch as backfill, writes AT MOST ONCE (newest), and shows 1 consolidated message
+	pullBase := time.Now().UTC().Truncate(time.Second).Add(-5 * time.Minute)
+	for i := 0; i < 3; i++ {
+		txt := "manual pull " + string(rune('A'+i))
+		it := model.NewClipItem(model.KindText, &txt, nil, "iphone-peer", "iPhone 16 Pro")
+		it.CreatedAt = model.NewTimestamp(pullBase.Add(time.Duration(i*5) * time.Second))
+		it.UpdatedAt = it.CreatedAt
+		env, err := peerCrypto.Seal(it, "iphone-peer")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = blobStub.PublishEnvelope(context.Background(), env, "")
+	}
+
+	pullRes := svc.PullRecent()
+	if !pullRes.OK {
+		t.Fatalf("PullRecent failed: %+v", pullRes)
+	}
+	if !strings.Contains(pullRes.Message, "3") {
+		t.Fatalf("expected consolidated pull message mentioning 3 items, got %q", pullRes.Message)
+	}
+	if mon.WriteCount() != 1 || mon.lastWrite.Text != "manual pull C" {
+		t.Fatalf("expected exactly 1 clipboard write for newest pulled item 'manual pull C', got count=%d last=%q", mon.WriteCount(), mon.lastWrite.Text)
+	}
+
+	// 3. CopyItem on a remote history item suppresses echo: re-capturing does NOT re-push or clobber origin
+	var remoteID string
+	for _, it := range pullRes.State.Items {
+		if it.OriginDeviceID == "mac-peer" {
+			remoteID = it.ID
+			break
+		}
+	}
+	if remoteID == "" {
+		t.Fatal("expected mac-peer item in state")
+	}
+	cpRes := svc.CopyItem(remoteID)
+	if !cpRes.OK {
+		t.Fatalf("CopyItem failed: %+v", cpRes)
+	}
+	copiedText := mon.lastWrite.Text
+	// Simulate OS clipboard echoing the copied history text back
+	mon.onCopy(clipboard.Event{Kind: clipboard.KindText, Text: copiedText})
+	if len(relayStub.sent) != sentBefore {
+		t.Fatalf("CopyItem echo must NOT re-push to relay: before=%d after=%d", sentBefore, len(relayStub.sent))
+	}
+	for _, it := range svc.GetState().Items {
+		if it.ID == remoteID && it.OriginDeviceID != "mac-peer" {
+			t.Fatalf("CopyItem echo clobbered originDeviceID: %+v", it)
+		}
+	}
+
+	// 4. Devices summary & originDeviceID filtering
+	st := svc.GetState()
+	if len(st.Devices) != 3 {
+		t.Fatalf("expected 3 devices in AppStateDTO, got %+v", st.Devices)
+	}
+	macOnly := svc.GetItems("", false, "mac-peer")
+	if len(macOnly) != 4 {
+		t.Fatalf("expected 4 mac-peer items, got %d", len(macOnly))
+	}
+	filteredState := svc.GetStateFiltered("iphone-peer")
+	if len(filteredState.Items) != 3 {
+		t.Fatalf("expected 3 iphone-peer items in filtered state, got %d", len(filteredState.Items))
 	}
 }

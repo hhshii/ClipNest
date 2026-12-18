@@ -2,6 +2,8 @@ package coordinator
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"strings"
@@ -19,6 +21,28 @@ const (
 	// InlineRelayThresholdBytes matches Swift SyncCoordinator.inlineRelayThresholdBytes (384 KiB).
 	// Binary payloads larger than 384 KiB are encrypted with blobKey + AAD and uploaded to Relay blob storage.
 	InlineRelayThresholdBytes = 384 * 1024
+
+	// DefaultEchoSuppressionTTL is how long recently received/copied content is suppressed
+	// from being re-captured and broadcast back as a local clip.
+	DefaultEchoSuppressionTTL = 30 * time.Second
+
+	// maxEchoSuppressionEntries bounds the in-memory echo suppression cache.
+	maxEchoSuppressionEntries = 128
+
+	// maxFutureClockSkew caps incoming remote timestamps to prevent fast peer clocks
+	// from pinning pulled clips above local captures.
+	maxFutureClockSkew = 5 * time.Second
+
+	// backfillCoalesceWindow groups back-to-back WS replay frames into one batch.
+	backfillCoalesceWindow = 25 * time.Millisecond
+)
+
+// ReceiveSource distinguishes live realtime pushes from pulled/replayed backfill items.
+type ReceiveSource string
+
+const (
+	ReceiveSourceRealtime ReceiveSource = "realtime"
+	ReceiveSourceBackfill ReceiveSource = "backfill"
 )
 
 // Transport is the shared interface implemented by relay.Transport, lan.Transport, and test mocks.
@@ -37,6 +61,11 @@ type BlobClient interface {
 	FetchRecent(ctx context.Context, roomID, deviceID string, overrideToken string) ([]model.SyncEnvelope, error)
 	UploadBlob(ctx context.Context, roomID, blobID string, ciphertext []byte, overrideToken string) error
 	DownloadBlob(ctx context.Context, roomID, blobID string, overrideToken string) ([]byte, error)
+}
+
+// RecentOptionsBlobClient is an optional extension of BlobClient supporting `since` and `limit`.
+type RecentOptionsBlobClient interface {
+	FetchRecentWithOptions(ctx context.Context, roomID, deviceID string, overrideToken string, opts relay.FetchRecentOptions) ([]model.SyncEnvelope, error)
 }
 
 // DiagnosticKind classifies coordinator diagnostic callbacks.
@@ -75,6 +104,7 @@ type DeliveryReport struct {
 	Item                 model.ClipItem
 	RealtimeChannelUsed  *model.SyncChannelKind
 	RealtimeChannelsUsed []model.SyncChannelKind
+	Suppressed           bool
 }
 
 // Config configures a SyncCoordinator.
@@ -100,9 +130,10 @@ type Config struct {
 	DisableMDNS       bool
 	HTTPClient        *http.Client
 
-	OnRemoteItemReceived func(model.ClipItem, model.SyncChannelKind)
-	OnDiagnosticEvent    func(DiagnosticEvent)
-	OnStatusChanged      func(RuntimeStatus)
+	OnRemoteItemReceived           func(model.ClipItem, model.SyncChannelKind)
+	OnRemoteItemReceivedWithSource func(model.ClipItem, model.SyncChannelKind, ReceiveSource)
+	OnDiagnosticEvent              func(DiagnosticEvent)
+	OnStatusChanged                func(RuntimeStatus)
 }
 
 type inFlightDownload struct {
@@ -144,11 +175,16 @@ type SyncCoordinator struct {
 	blobClient     BlobClient
 
 	inFlightDownloads map[string]*inFlightDownload
+	lastRelaySeenAt   time.Time
 
-	cbMu                 sync.RWMutex
-	onRemoteItemReceived func(model.ClipItem, model.SyncChannelKind)
-	onDiagnosticEvent    func(DiagnosticEvent)
-	onStatusChanged      func(RuntimeStatus)
+	echoMu    sync.Mutex
+	echoCache map[string]time.Time
+
+	cbMu                           sync.RWMutex
+	onRemoteItemReceived           func(model.ClipItem, model.SyncChannelKind)
+	onRemoteItemReceivedWithSource func(model.ClipItem, model.SyncChannelKind, ReceiveSource)
+	onDiagnosticEvent              func(DiagnosticEvent)
+	onStatusChanged                func(RuntimeStatus)
 }
 
 // New creates a SyncCoordinator.
@@ -200,10 +236,12 @@ func New(cfg Config) (*SyncCoordinator, error) {
 		lanSecureListener:    cfg.LANSecureListener,
 		disableMDNS:          cfg.DisableMDNS,
 		httpClient:           cfg.HTTPClient,
-		inFlightDownloads:    make(map[string]*inFlightDownload),
-		onRemoteItemReceived: cfg.OnRemoteItemReceived,
-		onDiagnosticEvent:    cfg.OnDiagnosticEvent,
-		onStatusChanged:      cfg.OnStatusChanged,
+		inFlightDownloads:              make(map[string]*inFlightDownload),
+		echoCache:                      make(map[string]time.Time),
+		onRemoteItemReceived:           cfg.OnRemoteItemReceived,
+		onRemoteItemReceivedWithSource: cfg.OnRemoteItemReceivedWithSource,
+		onDiagnosticEvent:              cfg.OnDiagnosticEvent,
+		onStatusChanged:                cfg.OnStatusChanged,
 	}
 	return sc, nil
 }
@@ -219,6 +257,129 @@ func (c *SyncCoordinator) SetOnRemoteItemReceived(fn func(model.ClipItem, model.
 	c.cbMu.Lock()
 	c.onRemoteItemReceived = fn
 	c.cbMu.Unlock()
+}
+
+// SetOnRemoteItemReceivedWithSource registers a source-aware callback distinguishing
+// realtime remote pushes from backfill batches.
+func (c *SyncCoordinator) SetOnRemoteItemReceivedWithSource(fn func(model.ClipItem, model.SyncChannelKind, ReceiveSource)) {
+	c.cbMu.Lock()
+	c.onRemoteItemReceivedWithSource = fn
+	c.cbMu.Unlock()
+}
+
+// SuppressLocalEcho marks a ClipItem's content hash, normalized text, and raw media payload hash
+// in the bounded 30s echo-suppression cache so local clipboard writeback does not re-capture or re-push it.
+func (c *SyncCoordinator) SuppressLocalEcho(item model.ClipItem) {
+	var normText string
+	if item.Text != nil {
+		normText = *item.Text
+	}
+	var rawHash string
+	if len(item.PayloadData) > 0 {
+		rawHash = sha256Hex(item.PayloadData)
+	} else if item.LocalMediaFileName != nil && c.mediaStore != nil {
+		if data, err := c.mediaStore.LoadData(*item.LocalMediaFileName); err == nil && len(data) > 0 {
+			rawHash = sha256Hex(data)
+		}
+	}
+	c.SuppressLocalEchoHash(item.ContentHash, normText, rawHash)
+}
+
+// SuppressLocalEchoHash inserts explicit contentHash, normalizedText, and/or rawPayloadHash keys
+// into the bounded 30s echo-suppression cache.
+func (c *SyncCoordinator) SuppressLocalEchoHash(contentHash, normalizedText, rawPayloadHash string) {
+	c.suppressLocalEchoWithTTL(contentHash, normalizedText, rawPayloadHash, DefaultEchoSuppressionTTL)
+}
+
+func (c *SyncCoordinator) suppressLocalEchoWithTTL(contentHash, normalizedText, rawPayloadHash string, ttl time.Duration) {
+	if ttl <= 0 {
+		ttl = DefaultEchoSuppressionTTL
+	}
+	now := time.Now().UTC()
+	exp := now.Add(ttl)
+
+	var keys []string
+	if h := strings.TrimSpace(contentHash); h != "" {
+		keys = append(keys, "ch:"+h)
+	}
+	if nt := normalizeTextForEcho(normalizedText); nt != "" {
+		keys = append(keys, "txt:"+sha256Hex([]byte(nt)))
+	}
+	if rh := strings.TrimSpace(rawPayloadHash); rh != "" {
+		keys = append(keys, "raw:"+rh)
+	}
+	if len(keys) == 0 {
+		return
+	}
+
+	c.echoMu.Lock()
+	defer c.echoMu.Unlock()
+	c.pruneEchoCacheLocked(now)
+	for _, k := range keys {
+		if _, exists := c.echoCache[k]; !exists && len(c.echoCache) >= maxEchoSuppressionEntries {
+			c.evictOldestEchoLocked()
+		}
+		c.echoCache[k] = exp
+	}
+}
+
+func (c *SyncCoordinator) isEchoSuppressed(contentHash string, textCandidates []string, rawPayloadHash string) bool {
+	now := time.Now().UTC()
+	c.echoMu.Lock()
+	defer c.echoMu.Unlock()
+	c.pruneEchoCacheLocked(now)
+
+	if h := strings.TrimSpace(contentHash); h != "" {
+		if exp, ok := c.echoCache["ch:"+h]; ok && exp.After(now) {
+			return true
+		}
+	}
+	for _, tc := range textCandidates {
+		if nt := normalizeTextForEcho(tc); nt != "" {
+			if exp, ok := c.echoCache["txt:"+sha256Hex([]byte(nt))]; ok && exp.After(now) {
+				return true
+			}
+		}
+	}
+	if rh := strings.TrimSpace(rawPayloadHash); rh != "" {
+		if exp, ok := c.echoCache["raw:"+rh]; ok && exp.After(now) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *SyncCoordinator) pruneEchoCacheLocked(now time.Time) {
+	for k, exp := range c.echoCache {
+		if !exp.After(now) {
+			delete(c.echoCache, k)
+		}
+	}
+}
+
+func (c *SyncCoordinator) evictOldestEchoLocked() {
+	var oldestKey string
+	var oldestExp time.Time
+	first := true
+	for k, exp := range c.echoCache {
+		if first || exp.Before(oldestExp) {
+			oldestKey = k
+			oldestExp = exp
+			first = false
+		}
+	}
+	if !first {
+		delete(c.echoCache, oldestKey)
+	}
+}
+
+func normalizeTextForEcho(s string) string {
+	return strings.TrimSpace(strings.ReplaceAll(s, "\r\n", "\n"))
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // SetOnDiagnosticEvent registers a callback for sync diagnostic events.
@@ -582,11 +743,18 @@ func (c *SyncCoordinator) startRelay(parentCtx context.Context) error {
 			c.mu.Unlock()
 			return err
 		}
+		var initialSince *time.Time
+		if !c.lastRelaySeenAt.IsZero() {
+			ts := c.lastRelaySeenAt
+			initialSince = &ts
+		}
 		rt, err := relay.NewTransport(relay.TransportConfig{
 			BaseURL:       relayURL,
 			RoomID:        creds.RoomID,
 			DeviceID:      c.deviceID,
 			RoomAuthToken: creds.RoomAuthToken,
+			ReplayLimit:   relay.DefaultReconnectReplayLimit,
+			InitialSince:  initialSince,
 			OnStateChange: func(_ bool) {
 				c.notifyStatus()
 			},
@@ -655,7 +823,51 @@ func (c *SyncCoordinator) consumeIncoming(ctx context.Context, t Transport) {
 			if !ok {
 				return
 			}
-			c.HandleIncoming(ctx, env, kind, true)
+			if !env.IsBackfill {
+				c.HandleIncoming(ctx, env, kind, true)
+				continue
+			}
+
+			// Coalesce bursty backfill frames (e.g. Relay WS reconnect replay) into a single batch
+			// so HandleIncomingBatch notifies the host callback at most once.
+			batch := []model.SyncEnvelope{env}
+			var pendingRealtime *model.SyncEnvelope
+			timer := time.NewTimer(backfillCoalesceWindow)
+		drainLoop:
+			for len(batch) < 32 {
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					return
+				case nextEnv, ok := <-ch:
+					if !ok {
+						timer.Stop()
+						c.HandleIncomingBatch(ctx, batch, kind, true, ReceiveSourceBackfill)
+						return
+					}
+					if nextEnv.IsBackfill {
+						batch = append(batch, nextEnv)
+						if !timer.Stop() {
+							select {
+							case <-timer.C:
+							default:
+							}
+						}
+						timer.Reset(backfillCoalesceWindow)
+					} else {
+						timer.Stop()
+						e := nextEnv
+						pendingRealtime = &e
+						break drainLoop
+					}
+				case <-timer.C:
+					break drainLoop
+				}
+			}
+			c.HandleIncomingBatch(ctx, batch, kind, true, ReceiveSourceBackfill)
+			if pendingRealtime != nil {
+				c.HandleIncoming(ctx, *pendingRealtime, kind, true)
+			}
 		}
 	}
 }
@@ -690,6 +902,16 @@ func (c *SyncCoordinator) CaptureLocalText(ctx context.Context, text string, exp
 	item := model.NewClipItem(classification.Kind, &txtCopy, nil, c.deviceID, c.deviceName)
 	item.Tags = classification.Tags
 	item.ExpiresAt = expTS
+
+	// Check echo suppression before inserting or broadcasting (also check pre-cleaned text
+	// in case URL tracking param cleanup altered finalText relative to the remote item).
+	textCandidates := []string{finalText}
+	if text != finalText {
+		textCandidates = append(textCandidates, text)
+	}
+	if c.isEchoSuppressed(item.ContentHash, textCandidates, "") {
+		return DeliveryReport{Item: item, Suppressed: true}, nil
+	}
 	return c.CaptureLocalItem(ctx, item)
 }
 
@@ -772,6 +994,15 @@ func (c *SyncCoordinator) CaptureLocalMedia(
 
 	if !item.CanUseContent(time.Now().UTC()) {
 		return DeliveryReport{Item: item}, nil
+	}
+
+	// Check echo suppression BEFORE writing local media file, inserting into store, or broadcasting.
+	rawHash := ""
+	if len(data) > 0 {
+		rawHash = sha256Hex(data)
+	}
+	if c.isEchoSuppressed(item.ContentHash, nil, rawHash) {
+		return DeliveryReport{Item: item, Suppressed: true}, nil
 	}
 
 	var savedLocalName string
@@ -938,6 +1169,17 @@ func (c *SyncCoordinator) CaptureLocalItem(ctx context.Context, item model.ClipI
 	if !item.CanUseContent(time.Now().UTC()) {
 		return DeliveryReport{Item: item}, nil
 	}
+	var textCandidates []string
+	if item.Text != nil {
+		textCandidates = []string{*item.Text}
+	}
+	var rawHash string
+	if len(item.PayloadData) > 0 {
+		rawHash = sha256Hex(item.PayloadData)
+	}
+	if c.isEchoSuppressed(item.ContentHash, textCandidates, rawHash) {
+		return DeliveryReport{Item: item, Suppressed: true}, nil
+	}
 	outcome, err := c.store.Upsert(item)
 	if err != nil {
 		return DeliveryReport{}, err
@@ -1027,15 +1269,70 @@ func (c *SyncCoordinator) HandleIncoming(
 	channel model.SyncChannelKind,
 	downloadRemoteMedia bool,
 ) *model.ClipItem {
+	source := ReceiveSourceRealtime
+	if envelope.IsBackfill {
+		source = ReceiveSourceBackfill
+	}
+	saved, inserted := c.processIncomingOne(ctx, envelope, channel, downloadRemoteMedia)
+	if saved == nil {
+		return nil
+	}
+	if inserted {
+		c.emitRemoteItem(*saved, channel, source)
+	}
+	return saved
+}
+
+// HandleIncomingBatch processes a slice of remote SyncEnvelopes in batch and notifies
+// the remote-item callback AT MOST ONCE for the single newest newly inserted item.
+func (c *SyncCoordinator) HandleIncomingBatch(
+	ctx context.Context,
+	envelopes []model.SyncEnvelope,
+	channel model.SyncChannelKind,
+	downloadRemoteMedia bool,
+	source ReceiveSource,
+) []model.ClipItem {
+	if source == "" {
+		source = ReceiveSourceBackfill
+	}
+	var accepted []model.ClipItem
+	var newestInserted *model.ClipItem
+
+	for _, env := range envelopes {
+		saved, inserted := c.processIncomingOne(ctx, env, channel, downloadRemoteMedia)
+		if saved == nil {
+			continue
+		}
+		accepted = append(accepted, *saved)
+		if inserted {
+			if newestInserted == nil || saved.CreatedAt.Time.After(newestInserted.CreatedAt.Time) {
+				cp := saved.Clone()
+				newestInserted = &cp
+			}
+		}
+	}
+
+	if newestInserted != nil {
+		c.emitRemoteItem(*newestInserted, channel, source)
+	}
+	return accepted
+}
+
+func (c *SyncCoordinator) processIncomingOne(
+	ctx context.Context,
+	envelope model.SyncEnvelope,
+	channel model.SyncChannelKind,
+	downloadRemoteMedia bool,
+) (*model.ClipItem, bool) {
 	// Drop self-originated echoes.
 	if envelope.SenderDeviceID == c.deviceID {
-		return nil
+		return nil, false
 	}
 
 	// Silently drop envelopes for other rooms.
 	expectedRoomID, err := c.crypto.DeriveRoomID()
 	if err != nil || !strings.EqualFold(envelope.RoomID, expectedRoomID) {
-		return nil
+		return nil, false
 	}
 
 	item, err := c.crypto.Open(envelope)
@@ -1045,22 +1342,38 @@ func (c *SyncCoordinator) HandleIncoming(
 			SenderDeviceID: envelope.SenderDeviceID,
 			Channel:        channel,
 		})
-		return nil
+		return nil, false
+	}
+
+	if channel == model.ChannelRelay && !envelope.SentAt.Time.IsZero() {
+		c.recordRelaySeenAt(envelope.SentAt.Time)
 	}
 
 	now := time.Now().UTC()
 	if item.OriginDeviceID == c.deviceID || !item.CanUseContent(now) {
-		return nil
+		return nil, false
+	}
+
+	// Clock-skew guard: clamp future peer timestamps to <= now + 5s so a fast peer clock
+	// cannot pin pulled/replayed items above newer local captures.
+	maxAllowed := now.Add(maxFutureClockSkew)
+	if item.CreatedAt.Time.After(maxAllowed) {
+		item.CreatedAt = model.NewTimestamp(maxAllowed)
+	}
+	if item.UpdatedAt.Time.After(maxAllowed) {
+		item.UpdatedAt = model.NewTimestamp(maxAllowed)
 	}
 
 	// Strip remote localMediaFileName to prevent path injection.
 	item.LocalMediaFileName = nil
 
+	var rawPayloadHash string
 	var freshlySavedFile string
 	if item.HasBinaryMedia() && len(item.PayloadData) > 0 {
 		if !item.MatchesMediaHash(item.PayloadData) {
-			return nil
+			return nil, false
 		}
+		rawPayloadHash = sha256Hex(item.PayloadData)
 		if c.mediaStore != nil {
 			saved, err := c.saveDetachedMedia(item.PayloadData, item)
 			if err == nil {
@@ -1078,13 +1391,21 @@ func (c *SyncCoordinator) HandleIncoming(
 		if freshlySavedFile != "" && c.mediaStore != nil {
 			c.mediaStore.Delete(freshlySavedFile)
 		}
-		return nil
+		return nil, false
+	}
+
+	var normText string
+	if item.Text != nil {
+		normText = *item.Text
 	}
 
 	switch outcome.Status {
 	case store.UpsertIgnoredDuplicate:
 		existing := outcome.Item
 		sameContent := existing.Kind == item.Kind && existing.ContentHash == item.ContentHash
+		if sameContent {
+			c.SuppressLocalEchoHash(existing.ContentHash, normText, rawPayloadHash)
+		}
 		if freshlySavedFile != "" {
 			if sameContent && existing.LocalMediaFileName == nil && item.MediaByteSize != nil {
 				updated, err := c.store.AttachLocalMedia(existing, freshlySavedFile, *item.MediaByteSize)
@@ -1094,7 +1415,7 @@ func (c *SyncCoordinator) HandleIncoming(
 						ItemID:        updated.ID,
 						LocalFileName: freshlySavedFile,
 					})
-					return updated
+					return updated, false
 				}
 			}
 			if c.mediaStore != nil {
@@ -1102,30 +1423,57 @@ func (c *SyncCoordinator) HandleIncoming(
 			}
 		}
 		if sameContent && existing.CanUseContent(time.Now().UTC()) {
-			return &existing
+			return &existing, false
 		}
-		return nil
+		return nil, false
 
 	case store.UpsertInserted:
 		saved := outcome.Item
-		c.emitRemoteItem(saved, channel)
+		c.SuppressLocalEchoHash(saved.ContentHash, normText, rawPayloadHash)
 		if downloadRemoteMedia && saved.HasBinaryMedia() && saved.LocalMediaFileName == nil && saved.RemoteBlobID != nil {
 			blobID := *saved.RemoteBlobID
 			go func() {
 				_, _ = c.ensureCoalescedBlobDownload(ctx, saved, blobID)
 			}()
 		}
-		return &saved
+		return &saved, true
 
 	case store.UpsertUpdated:
 		saved := outcome.Item
-		return &saved
+		c.SuppressLocalEchoHash(saved.ContentHash, normText, rawPayloadHash)
+		return &saved, false
 	}
-	return nil
+	return nil, false
 }
 
-// PullRecent fetches recent cached envelopes via Relay HTTP GET /recent and processes them through HandleIncoming.
+func (c *SyncCoordinator) recordRelaySeenAt(ts time.Time) {
+	utc := ts.UTC()
+	c.mu.Lock()
+	if utc.After(c.lastRelaySeenAt) {
+		c.lastRelaySeenAt = utc
+	}
+	relayT := c.relayTransport
+	c.mu.Unlock()
+	if rt, ok := relayT.(*relay.Transport); ok && rt != nil {
+		rt.SetLastSeenSince(utc)
+	}
+}
+
+// PullRecent fetches recent cached envelopes via Relay HTTP GET /recent (default limit=8)
+// and processes them as ReceiveSourceBackfill via HandleIncomingBatch.
 func (c *SyncCoordinator) PullRecent(ctx context.Context) ([]model.ClipItem, error) {
+	return c.PullRecentWithOptions(ctx, relay.FetchRecentOptions{
+		Limit: relay.DefaultPullRecentLimit,
+	})
+}
+
+// PullRecentWithOptions fetches recent cached envelopes with optional `since` (ms) and `limit`
+// and routes them as ReceiveSourceBackfill via HandleIncomingBatch.
+func (c *SyncCoordinator) PullRecentWithOptions(ctx context.Context, opts relay.FetchRecentOptions) ([]model.ClipItem, error) {
+	if opts.Limit <= 0 {
+		opts.Limit = relay.DefaultPullRecentLimit
+	}
+
 	c.mu.Lock()
 	blobC := c.blobClient
 	relayURL := c.prefs.RelayBaseURLString
@@ -1145,17 +1493,17 @@ func (c *SyncCoordinator) PullRecent(ctx context.Context) ([]model.ClipItem, err
 		}
 		blobC = client
 	}
-	envelopes, err := blobC.FetchRecent(ctx, creds.RoomID, c.deviceID, creds.RoomAuthToken)
+
+	var envelopes []model.SyncEnvelope
+	if optClient, ok := blobC.(RecentOptionsBlobClient); ok {
+		envelopes, err = optClient.FetchRecentWithOptions(ctx, creds.RoomID, c.deviceID, creds.RoomAuthToken, opts)
+	} else {
+		envelopes, err = blobC.FetchRecent(ctx, creds.RoomID, c.deviceID, creds.RoomAuthToken)
+	}
 	if err != nil {
 		return nil, err
 	}
-	var accepted []model.ClipItem
-	for _, env := range envelopes {
-		if item := c.HandleIncoming(ctx, env, model.ChannelRelay, true); item != nil {
-			accepted = append(accepted, *item)
-		}
-	}
-	return accepted, nil
+	return c.HandleIncomingBatch(ctx, envelopes, model.ChannelRelay, true, ReceiveSourceBackfill), nil
 }
 
 // EnsureLocalMediaPath resolves or downloads-and-decrypts the local file path for a media ClipItem.
@@ -1181,6 +1529,16 @@ func (c *SyncCoordinator) EnsureLocalMediaPath(ctx context.Context, item model.C
 // RecentItems lists stored clipboard items matching optional limit, search query, and pinned filter.
 func (c *SyncCoordinator) RecentItems(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error) {
 	return c.store.List(limit, query, pinnedOnly)
+}
+
+// RecentItemsFiltered lists stored clipboard items with an optional originDeviceID filter.
+func (c *SyncCoordinator) RecentItemsFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error) {
+	return c.store.ListFiltered(limit, query, pinnedOnly, originDeviceID)
+}
+
+// KnownDevices returns distinct active origin devices present in ClipStore, sorted by LastSeenAt DESC.
+func (c *SyncCoordinator) KnownDevices() ([]store.DeviceSummary, error) {
+	return c.store.ListDevices()
 }
 
 // TogglePin toggles the pinned status of an item in ClipStore.
@@ -1286,6 +1644,7 @@ func (c *SyncCoordinator) downloadAndAttachBlob(ctx context.Context, item model.
 		}
 		return "", errors.New("clipnest/coordinator: item removed before blob attach")
 	}
+	c.SuppressLocalEchoHash(item.ContentHash, "", sha256Hex(plaintext))
 	c.emitDiagnostic(DiagnosticEvent{Kind: DiagMediaReady, ItemID: item.ID, LocalFileName: savedName})
 	return c.mediaStore.ValidatedPath(savedName)
 }
@@ -1310,10 +1669,14 @@ func (c *SyncCoordinator) persistPrefs(prefs model.SyncPreferences) error {
 	return c.prefsStore.Save(prefs)
 }
 
-func (c *SyncCoordinator) emitRemoteItem(item model.ClipItem, ch model.SyncChannelKind) {
+func (c *SyncCoordinator) emitRemoteItem(item model.ClipItem, ch model.SyncChannelKind, source ReceiveSource) {
 	c.cbMu.RLock()
 	fn := c.onRemoteItemReceived
+	fnWithSource := c.onRemoteItemReceivedWithSource
 	c.cbMu.RUnlock()
+	if fnWithSource != nil {
+		fnWithSource(item, ch, source)
+	}
 	if fn != nil {
 		fn(item, ch)
 	}

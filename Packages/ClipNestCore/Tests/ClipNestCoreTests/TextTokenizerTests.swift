@@ -92,4 +92,42 @@ struct TextTokenizerTests {
         let picked = TextTokenizer.assemble(tokens: tokens, selectedIndices: [0, 2], originalText: text, mode: .line)
         #expect(picked == "git fetch origin\ngit push --force-with-lease")
     }
+
+    @Test("Handles long alphanumeric identifiers, apostrophes, combining marks, and emoji adjacent to protected spans without crashing")
+    func handlesAdjacentProtectedSpansSafely() {
+        let edgeCases = [
+            "don't12345",
+            "aaaaaaaaa12345",
+            "screenshot20261218",
+            "cafe\u{0301}12345",
+            "superlongidentifier12345suffix",
+            "abcdefghij1234klmnop",
+            "订单号123456已发货",
+            "👨‍👩‍👧‍👦12345👨‍👩‍👧‍👦",
+            "hello\r\n1234\r\nworld",
+            "resumé/path/to/file.swift",
+            "color#ff00aabbcc结束",
+            "https://example.com/a?x=1中文紧跟",
+        ]
+
+        for sample in edgeCases {
+            for mode in TextTokenizationMode.allCases {
+                let tokens = TextTokenizer.tokenize(sample, mode: mode)
+                #expect(!tokens.isEmpty)
+                for idx in tokens.indices {
+                    #expect(tokens[idx].range.lowerBound < tokens[idx].range.upperBound)
+                    if idx + 1 < tokens.count {
+                        #expect(tokens[idx].range.upperBound <= tokens[idx + 1].range.lowerBound)
+                    }
+                }
+                let all = TextTokenizer.assemble(
+                    tokens: tokens,
+                    selectedIndices: Set(tokens.indices),
+                    originalText: sample,
+                    mode: mode
+                )
+                #expect(!all.isEmpty)
+            }
+        }
+    }
 }

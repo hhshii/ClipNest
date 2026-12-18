@@ -276,6 +276,7 @@ type SyncEnvelope struct {
 	SenderDeviceID string    `json:"senderDeviceID"`
 	SentAt         Timestamp `json:"sentAt"`
 	Ciphertext     []byte    `json:"ciphertext"`
+	IsBackfill     bool      `json:"isBackfill,omitempty"`
 }
 
 // SyncPreferences stores user-configurable sync channel toggles and settings.

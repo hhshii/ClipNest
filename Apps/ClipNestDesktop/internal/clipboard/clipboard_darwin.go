@@ -144,11 +144,14 @@ func (m *mygoMonitor) Write(req WriteRequest) error {
 	case KindImage:
 		if len(req.ImagePNG) > 0 {
 			m.guard.MarkWritten(KindImage, req.ImagePNG)
+			if req.FilePath != "" {
+				m.guard.MarkWrittenFile(KindImage, req.FilePath)
+			}
 			reps := []transfer.Representation{transfer.Bytes(transfer.PNG, req.ImagePNG)}
 			return mygo.Clipboard.Write(transfer.New(transfer.NewItem(reps...)), opts)
 		}
 		if req.FilePath != "" {
-			m.guard.MarkWritten(KindImage, []byte(req.FilePath))
+			m.guard.MarkWrittenFile(KindImage, req.FilePath)
 			data, err := transfer.FileData(req.FilePath)
 			if err != nil {
 				return err
@@ -159,7 +162,7 @@ func (m *mygoMonitor) Write(req WriteRequest) error {
 
 	case KindVideo, KindFile:
 		if req.FilePath != "" {
-			m.guard.MarkWritten(req.Kind, []byte(req.FilePath))
+			m.guard.MarkWrittenFile(req.Kind, req.FilePath)
 			data, err := transfer.FileData(req.FilePath)
 			if err != nil {
 				return err

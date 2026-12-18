@@ -1,4 +1,5 @@
 import { ClipItem } from '../core/ClipItem';
+import { ClipDeviceSummary } from '../core/ClipStore';
 import { ChannelState } from '../core/SyncCoordinator';
 import { createDefaultPreferences, HarmonySyncPreferences } from '../core/SyncSettings';
 import { ChannelPill } from '../components/ChannelPill';
@@ -31,6 +32,8 @@ struct Index {
   private unsubscribe?: () => void;
 
   @State filteredItems: ClipItem[] = [];
+  @State devices: ClipDeviceSummary[] = [];
+  @State selectedDeviceID: string = '';
   @State selectedCategory: ClipFilterCategory = 'all';
   @State searchQuery: string = '';
   @State roomFingerprint: string = '--------';
@@ -49,6 +52,8 @@ struct Index {
       this.viewModel = vm;
       this.unsubscribe = vm.subscribe((snap: ViewStateSnapshot) => {
         this.filteredItems = snap.filteredItems;
+        this.devices = snap.devices;
+        this.selectedDeviceID = snap.selectedDeviceID;
         this.selectedCategory = snap.selectedCategory;
         this.searchQuery = snap.searchQuery;
         this.roomFingerprint = snap.roomFingerprint;
@@ -279,6 +284,49 @@ struct Index {
           .scrollable(ScrollDirection.Horizontal)
           .scrollBar(BarState.Off)
           .width('100%')
+
+          if (this.devices.length > 1) {
+            Scroll() {
+              Row({ space: 8 }) {
+                Text('全部设备')
+                  .fontSize(12)
+                  .fontWeight(
+                    this.selectedDeviceID.length === 0 ? FontWeight.Bold : FontWeight.Medium
+                  )
+                  .fontColor(this.selectedDeviceID.length === 0 ? '#FFFFFF' : '#475569')
+                  .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                  .backgroundColor(this.selectedDeviceID.length === 0 ? '#0F172A' : '#FFFFFF')
+                  .borderRadius(999)
+                  .onClick(() => {
+                    this.viewModel?.setSelectedDeviceID('');
+                  })
+
+                ForEach(this.devices, (dev: ClipDeviceSummary) => {
+                  Text(
+                    `${dev.deviceID === this.preferences.deviceID ? '本机' : dev.deviceName} (${dev.itemCount})`
+                  )
+                    .fontSize(12)
+                    .fontWeight(
+                      this.selectedDeviceID === dev.deviceID ? FontWeight.Bold : FontWeight.Medium
+                    )
+                    .fontColor(this.selectedDeviceID === dev.deviceID ? '#FFFFFF' : '#475569')
+                    .padding({ left: 12, right: 12, top: 5, bottom: 5 })
+                    .backgroundColor(
+                      this.selectedDeviceID === dev.deviceID ? '#0F172A' : '#FFFFFF'
+                    )
+                    .borderRadius(999)
+                    .onClick(() => {
+                      this.viewModel?.setSelectedDeviceID(
+                        this.selectedDeviceID === dev.deviceID ? '' : dev.deviceID
+                      );
+                    })
+                }, (dev: ClipDeviceSummary) => `${dev.deviceID}_${dev.itemCount}`)
+              }
+            }
+            .scrollable(ScrollDirection.Horizontal)
+            .scrollBar(BarState.Off)
+            .width('100%')
+          }
         }
         .padding({ left: 16, right: 16, bottom: 8 })
         .width('100%')

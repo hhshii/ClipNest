@@ -6,6 +6,7 @@ struct ContentView: View {
     private struct TileGeometryID: Hashable {
         let itemID: UUID
         let category: ClipFilterCategory
+        let deviceFilter: IOSDeviceFilter
         let isRegular: Bool
     }
 
@@ -42,15 +43,25 @@ struct ContentView: View {
         viewModel.items.count > 1 || viewModel.selectedCategory != .all
     }
 
-    private var currentFirstItemID: ClipItem.ID? {
-        guard viewModel.selectedCategory == .all,
-              viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return nil
-        }
-        return visibleHomeItems.first?.id
+    private var showsDeviceFilterStrip: Bool {
+        viewModel.knownDevices.count > 1 || viewModel.selectedDeviceFilter != .all
     }
 
-    private var groupedHomeSections: [ClipTimeSection] {
+    private var currentLocalHighlightedItemID: ClipItem.ID? {
+        if let hash = viewModel.currentLocalPasteboardHash {
+            return visibleHomeItems.first(where: { $0.contentHash == hash })?.id
+        }
+        guard viewModel.selectedCategory == .all,
+              viewModel.selectedDeviceFilter == .all,
+              viewModel.searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let newest = visibleHomeItems.first,
+              viewModel.isLocalOrigin(newest) else {
+            return nil
+        }
+        return newest.id
+    }
+
+    private var homeSections: [ClipTimeSection] {
         viewModel.cachedHomeSections
     }
 
@@ -65,6 +76,9 @@ struct ContentView: View {
     private var emptyStateID: String {
         if !viewModel.searchText.isEmpty {
             return "search"
+        }
+        if viewModel.selectedDeviceFilter != .all {
+            return "device-\(viewModel.selectedDeviceFilter.id)-\(viewModel.selectedCategory.rawValue)"
         }
         if viewModel.selectedCategory != .all {
             return "category-\(viewModel.selectedCategory.rawValue)"
@@ -198,13 +212,27 @@ struct ContentView: View {
                         .transition(ClipTransition.slideDown(reduceMotion: reduceMotion))
                     }
 
+                    // Horizontal scrollable device origin filter strip when multiple devices exist
+                    if showsDeviceFilterStrip {
+                        DeviceFilterStrip(
+                            selectedFilter: viewModel.selectedDeviceFilter,
+                            localDeviceName: viewModel.localDeviceName,
+                            totalCount: viewModel.totalDeviceItemCount,
+                            localCount: viewModel.localDeviceItemCount,
+                            remoteDevices: viewModel.remoteDevices,
+                            onSelect: { viewModel.selectDeviceFilter($0) }
+                        )
+                        .transition(ClipTransition.slideDown(reduceMotion: reduceMotion))
+                    }
+
                     if visibleHomeItems.isEmpty {
                         emptyStateView
                             .frame(maxWidth: .infinity)
                             .padding(.horizontal, 16)
                             .transition(ClipTransition.softScale(reduceMotion: reduceMotion))
                     } else {
-                        ForEach(groupedHomeSections) { section in
+                        let currentItemID = currentLocalHighlightedItemID
+                        ForEach(homeSections) { section in
                             VStack(alignment: .leading, spacing: 10) {
                                 timeSectionHeader(title: section.bucket.rawValue, count: section.items.count)
                                     .padding(.horizontal, 20)
@@ -214,7 +242,7 @@ struct ContentView: View {
                                     ForEach(section.items) { item in
                                         widgetTile(
                                             for: item,
-                                            isCurrent: item.id == currentFirstItemID,
+                                            isCurrent: item.id == currentItemID,
                                             isRegular: false
                                         )
                                         .transition(ClipTransition.card(reduceMotion: reduceMotion))
@@ -238,6 +266,7 @@ struct ContentView: View {
                 .animation(gridReorderAnimation, value: viewModel.visibleHomeItemIDs)
                 .animation(fluidAnimation, value: viewModel.keyMismatchWarning)
                 .animation(fluidAnimation, value: showsCategoryBar)
+                .animation(fluidAnimation, value: showsDeviceFilterStrip)
                 .animation(fluidAnimation, value: visibleHomeItems.isEmpty)
                 .animation(fluidAnimation, value: hiddenArchiveCount > 0)
             }
@@ -256,6 +285,8 @@ struct ContentView: View {
             .navigationDestination(isPresented: $showingArchive) {
                 ClipArchiveView(
                     items: viewModel.cachedFilteredItems,
+                    localDeviceID: viewModel.localDeviceID,
+                    currentLocalPasteboardHash: viewModel.currentLocalPasteboardHash,
                     copyFeedback: viewModel.copyFeedback,
                     previewingItemID: viewModel.previewTarget?.item.id,
                     thumbnailSlotProvider: { thumbnailSlotIfNeeded(for: $0) },
@@ -400,6 +431,15 @@ struct ContentView: View {
                     set: { viewModel.selectCategory($0) }
                 ),
                 countProvider: { viewModel.count(for: $0) },
+                selectedDeviceFilter: Binding(
+                    get: { viewModel.selectedDeviceFilter },
+                    set: { viewModel.selectDeviceFilter($0) }
+                ),
+                knownDevices: viewModel.knownDevices,
+                localDeviceID: viewModel.localDeviceID,
+                localDeviceName: viewModel.localDeviceName,
+                totalItemCount: viewModel.totalDeviceItemCount,
+                localItemCount: viewModel.localDeviceItemCount,
                 syncPreferences: viewModel.syncPreferences,
                 runtimeStatus: viewModel.runtimeStatus,
                 iCloudDiagnostics: viewModel.iCloudDiagnostics,
@@ -417,6 +457,8 @@ struct ContentView: View {
                     .navigationDestination(isPresented: $showingArchive) {
                         ClipArchiveView(
                             items: viewModel.cachedFilteredItems,
+                            localDeviceID: viewModel.localDeviceID,
+                            currentLocalPasteboardHash: viewModel.currentLocalPasteboardHash,
                             copyFeedback: viewModel.copyFeedback,
                             previewingItemID: viewModel.previewTarget?.item.id,
                             thumbnailSlotProvider: { thumbnailSlotIfNeeded(for: $0) },
@@ -451,7 +493,8 @@ struct ContentView: View {
                         .padding(.top, 36)
                         .transition(ClipTransition.softScale(reduceMotion: reduceMotion))
                 } else {
-                    ForEach(groupedHomeSections) { section in
+                    let currentItemID = currentLocalHighlightedItemID
+                    ForEach(homeSections) { section in
                         VStack(alignment: .leading, spacing: 12) {
                             timeSectionHeader(title: section.bucket.rawValue, count: section.items.count)
                                 .padding(.horizontal, 4)
@@ -460,7 +503,7 @@ struct ContentView: View {
                                 ForEach(section.items) { item in
                                     widgetTile(
                                         for: item,
-                                        isCurrent: item.id == currentFirstItemID,
+                                        isCurrent: item.id == currentItemID,
                                         isRegular: true
                                     )
                                     .transition(ClipTransition.card(reduceMotion: reduceMotion))
@@ -517,6 +560,7 @@ struct ContentView: View {
             item: item,
             thumbnailSlot: thumbnailSlotIfNeeded(for: item),
             isCurrent: isCurrent,
+            isLocalOrigin: viewModel.isLocalOrigin(item),
             isBeingPreviewed: isPreviewing,
             activeCopyFeedback: activeFeedback,
             onTap: { viewModel.handleTap(on: item) },
@@ -536,6 +580,7 @@ struct ContentView: View {
                     id: TileGeometryID(
                         itemID: item.id,
                         category: viewModel.selectedCategory,
+                        deviceFilter: viewModel.selectedDeviceFilter,
                         isRegular: isRegular
                     ),
                     in: tileReorderNamespace
@@ -673,12 +718,21 @@ struct ContentView: View {
     }
 
     private var sectionHeaderTitle: String {
+        let categoryTitle: String
         switch viewModel.selectedCategory {
-        case .all: return "全部记录"
-        case .pinned: return "置顶收藏"
-        case .text: return "文本"
-        case .link: return "链接"
-        case .media: return "图片与视频"
+        case .all: categoryTitle = "全部记录"
+        case .pinned: categoryTitle = "置顶收藏"
+        case .text: categoryTitle = "文本"
+        case .link: categoryTitle = "链接"
+        case .media: categoryTitle = "图片与视频"
+        }
+        switch viewModel.selectedDeviceFilter {
+        case .all:
+            return categoryTitle
+        case .local:
+            return viewModel.selectedCategory == .all ? "本机" : "本机 · \(categoryTitle)"
+        case .device(_, let name):
+            return viewModel.selectedCategory == .all ? name : "\(name) · \(categoryTitle)"
         }
     }
 
@@ -691,6 +745,22 @@ struct ContentView: View {
                         systemImage: "magnifyingglass",
                         description: Text("没有找到包含「\(viewModel.searchText)」的剪贴板内容。")
                     )
+                } else if viewModel.selectedDeviceFilter != .all {
+                    ContentUnavailableView {
+                        Label(
+                            "暂无来自「\(viewModel.selectedDeviceFilter.displayName)」的记录",
+                            systemImage: viewModel.selectedDeviceFilter == .local
+                                ? ClipFormatting.deviceSymbol(for: viewModel.localDeviceName)
+                                : ClipFormatting.deviceSymbol(for: viewModel.selectedDeviceFilter.displayName)
+                        )
+                    } description: {
+                        Text("当前筛选条件下没有内容，可切回全部设备查看。")
+                    } actions: {
+                        Button("查看全部设备") {
+                            viewModel.selectDeviceFilter(.all)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
                 } else if viewModel.selectedCategory != .all {
                     ContentUnavailableView(
                         "暂无\(viewModel.selectedCategory.rawValue)记录",
@@ -721,6 +791,7 @@ private struct ObservedBentoWidgetTile: View {
     let item: ClipItem
     let thumbnailSlot: ThumbnailSlot?
     var isCurrent: Bool = false
+    var isLocalOrigin: Bool = false
     var isBeingPreviewed: Bool = false
     let activeCopyFeedback: ClipCopyFeedback?
     let onTap: () -> Void
@@ -733,6 +804,7 @@ private struct ObservedBentoWidgetTile: View {
             item: item,
             previewImage: thumbnailSlot?.image,
             isCurrent: isCurrent,
+            isLocalOrigin: isLocalOrigin,
             isBeingPreviewed: isBeingPreviewed,
             activeCopyFeedback: activeCopyFeedback,
             onTap: onTap,
@@ -747,6 +819,8 @@ private struct ObservedBentoWidgetTile: View {
 
 private struct ClipArchiveView: View {
     let items: [ClipItem]
+    let localDeviceID: String
+    let currentLocalPasteboardHash: String?
     let copyFeedback: ClipCopyFeedback?
     let previewingItemID: UUID?
     let thumbnailSlotProvider: (ClipItem) -> ThumbnailSlot?
@@ -846,9 +920,12 @@ private struct ClipArchiveView: View {
 
     @ViewBuilder
     private func archiveTile(for item: ClipItem) -> some View {
+        let isCurrent = currentLocalPasteboardHash.map { item.contentHash == $0 } ?? false
         let tile = ObservedBentoWidgetTile(
             item: item,
             thumbnailSlot: thumbnailSlotProvider(item),
+            isCurrent: isCurrent,
+            isLocalOrigin: item.originDeviceID == localDeviceID,
             isBeingPreviewed: previewingItemID == item.id,
             activeCopyFeedback: copyFeedback?.itemID == item.id ? copyFeedback : nil,
             onTap: { onTap(item) },

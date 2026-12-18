@@ -1,9 +1,11 @@
+import CryptoKit
 import Foundation
 
 public enum SyncDiagnosticEvent: Equatable, Sendable {
     case decryptionFailed(senderDeviceID: String, channel: SyncChannelKind)
     case mediaReady(itemID: UUID, localFileName: String)
     case mediaTransferFailed(itemID: UUID, reason: String)
+    case ocrCompleted(itemID: UUID)
 }
 
 public enum LANLinkKind: String, Equatable, Hashable, Sendable, CaseIterable {
@@ -141,17 +143,39 @@ public actor SyncCoordinator {
     private let cloudKitTransport: (any SyncTransport)?
     private let blobClient: RelayBlobClient?
     private var onRemoteItemReceived: (@Sendable (ClipItem, SyncChannelKind) async -> Void)?
+    private var onRemoteItemReceivedWithSource: (@Sendable (ClipItem, SyncChannelKind, SyncReceiveSource) async -> Void)?
     private var onDiagnosticEvent: (@Sendable (SyncDiagnosticEvent) async -> Void)?
 
     private var listenerTasks: [Task<Void, Never>] = []
     private var inFlightBlobDownloads: [UUID: (token: UUID, contentHash: String, blobID: String, task: Task<URL?, Never>)] = [:]
+    private var inFlightOCRTasks: [UUID: Task<Void, Never>] = [:]
+    private var ocrRecognizer: @Sendable (Data) async -> String? = { data in
+        await ImageOCRService.recognizeText(from: data)
+    }
+    private var inFlightMessageIDs: Set<UUID> = []
     private var hlcClock: HybridLogicalClock
     private var isStopped = false
     private var lanDeliveryCounter: Int = 0
     private var lastLANDeliveryInstant: ContinuousClock.Instant?
     private var lanActivityCounter: Int = 0
     private var lastLANActivityInstant: ContinuousClock.Instant?
-    private var lastLANPullReplyInstant: ContinuousClock.Instant?
+    private var lastLANPullReplyByPeer: [String: ContinuousClock.Instant] = [:]
+
+    /// Bounded TTL echo suppression cache preventing locally re-observed remote writes or user re-copies
+    /// from looping back into the store or network transports.
+    private static let defaultEchoSuppressionTTL: TimeInterval = 30
+    private static let maxEchoSuppressionEntries = 128
+    private static let maxLANPullReplyItems = 5
+    private static let maxFutureClockSkewSeconds: TimeInterval = 5.0
+
+    private struct EchoSuppressionRecord {
+        let keys: [String]
+        let itemID: UUID?
+        let expiresAt: Date
+    }
+
+    private var echoSuppressionRecords: [EchoSuppressionRecord] = []
+    private var echoSuppressionIndex: [String: (expiresAt: Date, itemID: UUID?)] = [:]
 
     /// Bounded fast-path deduplication cache for multi-channel fan-out (LAN + Relay + iCloud).
     /// Keyed by `SyncEnvelope.messageID` -> optional `expiresAt` so duplicate echoes arriving on
@@ -189,8 +213,187 @@ public actor SyncCoordinator {
         self.onRemoteItemReceived = handler
     }
 
+    public func setOnRemoteItemReceivedWithSource(
+        _ handler: (@Sendable (ClipItem, SyncChannelKind, SyncReceiveSource) async -> Void)?
+    ) {
+        self.onRemoteItemReceivedWithSource = handler
+    }
+
     public func setOnDiagnosticEvent(_ handler: (@Sendable (SyncDiagnosticEvent) async -> Void)?) {
         self.onDiagnosticEvent = handler
+    }
+
+    func setOCRRecognizer(_ recognizer: @escaping @Sendable (Data) async -> String?) {
+        self.ocrRecognizer = recognizer
+    }
+
+    var inFlightOCRTaskCount: Int {
+        inFlightOCRTasks.count
+    }
+
+    private func notifyRemoteItemReceived(
+        _ item: ClipItem,
+        channel: SyncChannelKind,
+        source: SyncReceiveSource
+    ) async {
+        if let onRemoteItemReceivedWithSource {
+            await onRemoteItemReceivedWithSource(item, channel, source)
+        }
+        if let onRemoteItemReceived {
+            await onRemoteItemReceived(item, channel)
+        }
+    }
+
+    /// Registers a `ClipItem` in the bounded echo-suppression cache so re-capturing its content from
+    /// the local system pasteboard within `ttl` seconds does not duplicate or re-broadcast it.
+    public func suppressLocalEcho(for item: ClipItem, ttl: TimeInterval = 30) {
+        var rawHash: String?
+        if let rawData = item.payloadData {
+            rawHash = Self.sha256Hex(rawData)
+        } else if item.hasBinaryMedia,
+                  let localName = item.localMediaFileName,
+                  let diskData = mediaStore.loadData(fileName: localName) {
+            rawHash = Self.sha256Hex(diskData)
+        }
+        recordEchoSuppression(
+            contentHash: item.contentHash,
+            text: item.text,
+            rawPayloadHash: rawHash,
+            itemID: item.id,
+            ttl: ttl
+        )
+    }
+
+    /// Registers raw hashes / normalized text in the bounded echo-suppression cache.
+    public func suppressLocalEcho(
+        contentHash: String,
+        normalizedText: String? = nil,
+        rawPayloadHash: String? = nil,
+        ttl: TimeInterval = 30
+    ) {
+        recordEchoSuppression(
+            contentHash: contentHash,
+            text: normalizedText,
+            rawPayloadHash: rawPayloadHash,
+            itemID: nil,
+            ttl: ttl
+        )
+    }
+
+    private static func sha256Hex(_ data: Data) -> String {
+        ClipItem.hexString(from: SHA256.hash(data: data))
+    }
+
+    private static func normalizedTextKey(_ text: String?) -> String? {
+        guard let text else { return nil }
+        let normalized = text
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !normalized.isEmpty else { return nil }
+        return "nt:\(sha256Hex(Data(normalized.utf8)))"
+    }
+
+    private static func contentHashKey(_ hash: String?) -> String? {
+        guard let hash, !hash.isEmpty else { return nil }
+        return "ch:\(hash)"
+    }
+
+    private static func rawPayloadKey(_ hash: String?) -> String? {
+        guard let hash, !hash.isEmpty else { return nil }
+        return "raw:\(hash.lowercased())"
+    }
+
+    private func pruneExpiredEchoSuppression(now: Date) {
+        guard !echoSuppressionRecords.isEmpty else { return }
+        let before = echoSuppressionRecords.count
+        echoSuppressionRecords.removeAll { $0.expiresAt <= now }
+        if echoSuppressionRecords.count != before {
+            rebuildEchoSuppressionIndex()
+        }
+    }
+
+    private func rebuildEchoSuppressionIndex() {
+        echoSuppressionIndex.removeAll(keepingCapacity: true)
+        for record in echoSuppressionRecords {
+            for key in record.keys {
+                if let existing = echoSuppressionIndex[key], existing.expiresAt > record.expiresAt {
+                    continue
+                }
+                echoSuppressionIndex[key] = (record.expiresAt, record.itemID)
+            }
+        }
+    }
+
+    private func recordEchoSuppression(
+        contentHash: String?,
+        text: String?,
+        rawPayloadHash: String?,
+        itemID: UUID?,
+        ttl: TimeInterval
+    ) {
+        let clampedTTL = max(0, ttl)
+        guard clampedTTL > 0 else { return }
+        var keys: [String] = []
+        if let ch = Self.contentHashKey(contentHash) { keys.append(ch) }
+        if let nt = Self.normalizedTextKey(text) { keys.append(nt) }
+        if let raw = Self.rawPayloadKey(rawPayloadHash) { keys.append(raw) }
+        guard !keys.isEmpty else { return }
+
+        let now = Date()
+        if echoSuppressionRecords.count >= Self.maxEchoSuppressionEntries {
+            pruneExpiredEchoSuppression(now: now)
+        }
+        let expiresAt = now.addingTimeInterval(clampedTTL)
+        let record = EchoSuppressionRecord(keys: keys, itemID: itemID, expiresAt: expiresAt)
+        echoSuppressionRecords.append(record)
+        for key in keys {
+            if let existing = echoSuppressionIndex[key], existing.expiresAt > expiresAt {
+                continue
+            }
+            echoSuppressionIndex[key] = (expiresAt, itemID)
+        }
+        if echoSuppressionRecords.count > Self.maxEchoSuppressionEntries {
+            let overflow = echoSuppressionRecords.count - Self.maxEchoSuppressionEntries
+            echoSuppressionRecords.removeFirst(overflow)
+            rebuildEchoSuppressionIndex()
+        }
+    }
+
+    private func lookupSuppressedEcho(
+        contentHash: String?,
+        text: String?,
+        rawPayloadHash: String?
+    ) async -> (suppressed: Bool, existing: ClipItem?) {
+        guard !echoSuppressionIndex.isEmpty else { return (false, nil) }
+        let now = Date()
+        let candidateKeys = [
+            Self.contentHashKey(contentHash),
+            Self.normalizedTextKey(text),
+            Self.rawPayloadKey(rawPayloadHash),
+        ].compactMap { $0 }
+
+        var matchedEntry: (expiresAt: Date, itemID: UUID?)?
+        var sawExpired = false
+        for key in candidateKeys {
+            if let entry = echoSuppressionIndex[key] {
+                if entry.expiresAt > now {
+                    matchedEntry = entry
+                    break
+                } else {
+                    sawExpired = true
+                }
+            }
+        }
+        if sawExpired && matchedEntry == nil {
+            pruneExpiredEchoSuppression(now: now)
+        }
+        guard let matchedEntry else { return (false, nil) }
+        if let itemID = matchedEntry.itemID,
+           let existing = try? await store.item(id: itemID, includeDeleted: false) {
+            return (true, existing)
+        }
+        return (true, nil)
     }
 
     public func runtimeStatus() async -> SyncRuntimeStatus {
@@ -253,9 +456,16 @@ public actor SyncCoordinator {
             download.task.cancel()
         }
         inFlightBlobDownloads.removeAll()
+        for ocrTask in inFlightOCRTasks.values {
+            ocrTask.cancel()
+        }
+        inFlightOCRTasks.removeAll()
         completedMessageIDs.removeAll(keepingCapacity: true)
         completedMessageOrder.removeAll(keepingCapacity: true)
-        lastLANPullReplyInstant = nil
+        inFlightMessageIDs.removeAll(keepingCapacity: true)
+        echoSuppressionRecords.removeAll(keepingCapacity: true)
+        echoSuppressionIndex.removeAll(keepingCapacity: true)
+        lastLANPullReplyByPeer.removeAll(keepingCapacity: true)
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
         for transport in allTransports {
             await transport.stop()
@@ -332,20 +542,15 @@ public actor SyncCoordinator {
         expiresAt: Date? = nil
     ) async throws -> SyncDeliveryReport {
         let itemID = UUID()
-        let recognizedText: String?
-        if kind == .image {
-            let rawOCR = await ImageOCRService.recognizeText(from: data)
-            recognizedText = rawOCR.flatMap { ClipItem.isExcludedSecretText($0) ? nil : $0 }
-        } else {
-            recognizedText = nil
-        }
-        let hash = ClipItem.computeHash(kind: kind, text: recognizedText, payloadData: data)
+        let rawPayloadHash = Self.sha256Hex(data)
+        let hash = ClipItem.computeHash(kind: kind, text: nil, payloadData: data)
 
         // Store metadata-only item locally (raw binary lives in AppGroup/Media/ for speed & low RAM).
+        // OCR runs asynchronously after upsert so images are saved and pushed without waiting for Vision.
         var item = ClipItem(
             id: itemID,
             kind: kind,
-            text: recognizedText,
+            text: nil,
             payloadData: nil,
             thumbnailData: thumbnailData,
             mediaFileName: fileName,
@@ -357,6 +562,12 @@ public actor SyncCoordinator {
             tags: tags,
             expiresAt: expiresAt
         )
+
+        // Fast echo check on contentHash + raw media payload hash BEFORE touching disk.
+        let echo = await lookupSuppressedEcho(contentHash: hash, text: nil, rawPayloadHash: rawPayloadHash)
+        if echo.suppressed {
+            return SyncDeliveryReport(item: echo.existing ?? item, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
 
         guard item.canUseContent() else {
             return SyncDeliveryReport(item: item, realtimeChannelUsed: nil, archivedToCloudKit: false)
@@ -382,6 +593,10 @@ public actor SyncCoordinator {
         if case .ignoredDuplicate(let existing) = outcome {
             mediaStore.delete(fileName: savedLocalName)
             return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
+
+        if kind == .image && !isStopped {
+            startBackgroundOCR(for: storedItem, imageData: data)
         }
 
         // Dispatch LAN, Relay, and iCloud concurrently so a slow peer on one transport never blocks another.
@@ -510,6 +725,14 @@ public actor SyncCoordinator {
         guard item.canUseContent() else {
             return SyncDeliveryReport(item: item, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
+        let echo = await lookupSuppressedEcho(
+            contentHash: item.contentHash,
+            text: item.text,
+            rawPayloadHash: item.payloadData.map(Self.sha256Hex)
+        )
+        if echo.suppressed {
+            return SyncDeliveryReport(item: echo.existing ?? item, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
         var stampedItem = item
         if let existingHLC = stampedItem.hlcTimestamp {
             _ = hlcClock.receive(existingHLC, now: max(Date(), stampedItem.updatedAt))
@@ -626,6 +849,7 @@ public actor SyncCoordinator {
         tombstone.hlcTimestamp = freshHLC
 
         cancelMediaDownload(for: id)
+        cancelBackgroundOCR(for: id)
         if let localMedia = existing?.localMediaFileName {
             mediaStore.delete(fileName: localMedia)
         }
@@ -672,6 +896,7 @@ public actor SyncCoordinator {
         let item: ClipItem
         let freshlySavedFileName: String?
         let previousLocalMediaFileName: String?
+        let rawPayloadHash: String?
     }
 
     private func prepareIncoming(
@@ -688,6 +913,13 @@ public actor SyncCoordinator {
             return nil
         }
 
+        // Clock-skew guard: prevent a peer with a fast clock from pinning pulled bursts above local clips.
+        let now = Date()
+        let maxAllowedCreatedAt = now.addingTimeInterval(Self.maxFutureClockSkewSeconds)
+        if item.createdAt > maxAllowedCreatedAt {
+            item.createdAt = maxAllowedCreatedAt
+        }
+
         if let remoteHLC = item.hlcTimestamp {
             _ = hlcClock.receive(remoteHLC)
         }
@@ -702,7 +934,8 @@ public actor SyncCoordinator {
                 messageID: envelope.messageID,
                 item: item,
                 freshlySavedFileName: nil,
-                previousLocalMediaFileName: previousMedia
+                previousLocalMediaFileName: previousMedia,
+                rawPayloadHash: nil
             )
         }
 
@@ -710,8 +943,10 @@ public actor SyncCoordinator {
         item.localMediaFileName = nil
 
         var freshlySavedFileName: String?
+        var rawPayloadHash: String?
         if item.hasBinaryMedia, let rawData = item.payloadData {
             guard item.matchesMediaHash(rawData), item.canUseContent() else { return nil }
+            rawPayloadHash = Self.sha256Hex(rawData)
             if let savedName = try? saveDetachedMedia(rawData, for: item) {
                 item.localMediaFileName = savedName
                 item.mediaByteSize = rawData.count
@@ -727,7 +962,8 @@ public actor SyncCoordinator {
             messageID: envelope.messageID,
             item: item,
             freshlySavedFileName: freshlySavedFileName,
-            previousLocalMediaFileName: nil
+            previousLocalMediaFileName: nil,
+            rawPayloadHash: rawPayloadHash
         )
     }
 
@@ -763,6 +999,7 @@ public actor SyncCoordinator {
             guard !isStopped else { return (nil, false) }
             if saved.isDeleted {
                 cancelMediaDownload(for: saved.id)
+                cancelBackgroundOCR(for: saved.id)
                 if let previousMedia = entry.previousLocalMediaFileName {
                     mediaStore.delete(fileName: previousMedia)
                 }
@@ -775,6 +1012,13 @@ public actor SyncCoordinator {
             }
             guard saved.canUseContent() else { return (nil, false) }
             recordCompletedMessageIfReady(entry.messageID, item: saved)
+            recordEchoSuppression(
+                contentHash: saved.contentHash,
+                text: saved.text,
+                rawPayloadHash: entry.rawPayloadHash,
+                itemID: saved.id,
+                ttl: Self.defaultEchoSuppressionTTL
+            )
             if channel == .lan {
                 lanDeliveryCounter += 1
                 lastLANDeliveryInstant = ContinuousClock.now
@@ -790,7 +1034,8 @@ public actor SyncCoordinator {
     public func handleIncoming(
         envelope: SyncEnvelope,
         via channel: SyncChannelKind,
-        downloadRemoteMedia: Bool = true
+        downloadRemoteMedia: Bool = true,
+        source: SyncReceiveSource? = nil
     ) async -> ClipItem? {
         guard !isStopped, envelope.senderDeviceID != deviceID,
               let expectedRoomID = try? crypto.deriveRoomID() else { return nil }
@@ -798,13 +1043,16 @@ public actor SyncCoordinator {
         guard envelope.roomID.lowercased() == expectedLower else { return nil }
 
         if channel == .lan && envelope.isLANPullRequest {
-            await replyToLANPullRequest()
+            await replyToLANPullRequest(toPeerDeviceID: envelope.senderDeviceID)
             return nil
         }
         if channel == .lan {
             lanActivityCounter += 1
             lastLANActivityInstant = ContinuousClock.now
         }
+
+        guard inFlightMessageIDs.insert(envelope.messageID).inserted else { return nil }
+        defer { inFlightMessageIDs.remove(envelope.messageID) }
 
         guard let entry = await prepareIncoming(envelope, expectedRoomLower: expectedLower, via: channel) else { return nil }
         guard let outcome = try? await store.upsert(entry.item) else {
@@ -819,7 +1067,8 @@ public actor SyncCoordinator {
             returnDuplicate: true
         )
         if finalized.shouldNotify, let saved = finalized.item {
-            await onRemoteItemReceived?(saved, channel)
+            let effectiveSource = source ?? (envelope.isBackfill == true ? .backfill : .realtime)
+            await notifyRemoteItemReceived(saved, channel: channel, source: effectiveSource)
         }
         return finalized.item
     }
@@ -829,20 +1078,36 @@ public actor SyncCoordinator {
     public func handleIncomingBatch(
         _ envelopes: [SyncEnvelope],
         via channel: SyncChannelKind,
-        downloadRemoteMedia: Bool = true
+        downloadRemoteMedia: Bool = true,
+        source: SyncReceiveSource = .backfill
     ) async -> [ClipItem] {
         guard !isStopped, !envelopes.isEmpty,
               let expectedRoomLower = (try? crypto.deriveRoomID())?.lowercased() else { return [] }
 
-        var prepared: [PreparedIncoming] = []
-        prepared.reserveCapacity(envelopes.count)
-        var seenInBatch: Set<UUID> = []
-
+        var claimedIDs: [UUID] = []
+        claimedIDs.reserveCapacity(envelopes.count)
+        var dedupedEnvelopes: [SyncEnvelope] = []
+        dedupedEnvelopes.reserveCapacity(envelopes.count)
         for envelope in envelopes {
-            guard !isStopped else { return [] }
             guard !(channel == .lan && envelope.isLANPullRequest),
-                  seenInBatch.insert(envelope.messageID).inserted,
-                  let entry = await prepareIncoming(envelope, expectedRoomLower: expectedRoomLower, via: channel) else {
+                  inFlightMessageIDs.insert(envelope.messageID).inserted else {
+                continue
+            }
+            claimedIDs.append(envelope.messageID)
+            dedupedEnvelopes.append(envelope)
+        }
+        defer {
+            for id in claimedIDs {
+                inFlightMessageIDs.remove(id)
+            }
+        }
+
+        var prepared: [PreparedIncoming] = []
+        prepared.reserveCapacity(dedupedEnvelopes.count)
+
+        for envelope in dedupedEnvelopes {
+            guard !isStopped else { return [] }
+            guard let entry = await prepareIncoming(envelope, expectedRoomLower: expectedRoomLower, via: channel) else {
                 continue
             }
             prepared.append(entry)
@@ -859,7 +1124,8 @@ public actor SyncCoordinator {
 
         var imported: [ClipItem] = []
         imported.reserveCapacity(prepared.count)
-        var newestNotified: ClipItem?
+        var newestActiveNotified: ClipItem?
+        var newestDeletedNotified: ClipItem?
 
         for (entry, outcome) in zip(prepared, outcomes) {
             let finalized = await finalizeIncoming(
@@ -871,13 +1137,21 @@ public actor SyncCoordinator {
             )
             if let item = finalized.item {
                 imported.append(item)
-                if finalized.shouldNotify && (newestNotified == nil || item.createdAt > newestNotified!.createdAt) {
-                    newestNotified = item
+                if finalized.shouldNotify {
+                    if item.isDeleted {
+                        if newestDeletedNotified == nil || item.createdAt > newestDeletedNotified!.createdAt {
+                            newestDeletedNotified = item
+                        }
+                    } else {
+                        if newestActiveNotified == nil || item.createdAt > newestActiveNotified!.createdAt {
+                            newestActiveNotified = item
+                        }
+                    }
                 }
             }
         }
-        if let newestNotified, !isStopped {
-            await onRemoteItemReceived?(newestNotified, channel)
+        if let toNotify = newestActiveNotified ?? newestDeletedNotified, !isStopped {
+            await notifyRemoteItemReceived(toNotify, channel: channel, source: source)
         }
         return imported
     }
@@ -954,30 +1228,34 @@ public actor SyncCoordinator {
         try? await lan.send(request)
     }
 
-    private func replyToLANPullRequest() async {
+    private func replyToLANPullRequest(toPeerDeviceID requestingPeerID: String? = nil) async {
         guard !isStopped,
               let lan = lanTransport,
               await lan.isAvailable() else {
             return
         }
+        let peerKey = requestingPeerID ?? ""
         let nowInstant = ContinuousClock.now
-        if let last = lastLANPullReplyInstant, nowInstant - last < .milliseconds(200) {
+        if let last = lastLANPullReplyByPeer[peerKey], nowInstant - last < .milliseconds(200) {
             return
         }
-        lastLANPullReplyInstant = nowInstant
+        lastLANPullReplyByPeer[peerKey] = nowInstant
 
+        // Fetch full active list so pinned items never starve recent unpinned clips;
+        // pick top 5 newest by createdAt and send oldest-first sealed as backfill.
         let now = Date()
-        let recent = ((try? await store.list(limit: 12, query: nil, pinnedOnly: false)) ?? [])
+        let recentOldestFirst = ((try? await store.list(limit: nil, query: nil, pinnedOnly: false, originDeviceID: nil)) ?? [])
             .filter { $0.canUseContent(at: now) }
             .sorted { $0.createdAt > $1.createdAt }
-            .prefix(8)
+            .prefix(Self.maxLANPullReplyItems)
+            .sorted { $0.createdAt < $1.createdAt }
 
         let activeMediaStore = mediaStore
         let activeCrypto = crypto
         let sender = deviceID
         var envelopes: [SyncEnvelope] = []
-        envelopes.reserveCapacity(recent.count)
-        for item in recent {
+        envelopes.reserveCapacity(recentOldestFirst.count)
+        for item in recentOldestFirst {
             guard !isStopped else { return }
             var wireItem = item
             wireItem.localMediaFileName = nil
@@ -987,13 +1265,18 @@ public actor SyncCoordinator {
                     wireItem.payloadData = rawData
                 }
             }
-            if let envelope = try? activeCrypto.seal(item: wireItem, senderDeviceID: sender) {
+            if let envelope = try? activeCrypto.seal(item: wireItem, senderDeviceID: sender, isBackfill: true) {
                 envelopes.append(envelope)
             }
         }
+        let concreteLAN = lan as? LANTransport
         for envelope in envelopes {
             guard !isStopped else { return }
-            try? await lan.send(envelope)
+            if let concreteLAN, let requestingPeerID, !requestingPeerID.isEmpty {
+                try? await concreteLAN.send(envelope, toPeerDeviceID: requestingPeerID)
+            } else {
+                try? await lan.send(envelope)
+            }
         }
     }
 
@@ -1017,6 +1300,50 @@ public actor SyncCoordinator {
 
     public func cancelMediaDownload(for itemID: UUID) {
         inFlightBlobDownloads.removeValue(forKey: itemID)?.task.cancel()
+    }
+
+    private func cancelBackgroundOCR(for itemID: UUID) {
+        inFlightOCRTasks.removeValue(forKey: itemID)?.cancel()
+    }
+
+    private func startBackgroundOCR(for item: ClipItem, imageData: Data) {
+        guard item.kind == .image, !isStopped, item.canUseContent() else { return }
+        let itemID = item.id
+        let expectedHash = item.contentHash
+        let recognizer = ocrRecognizer
+        inFlightOCRTasks[itemID]?.cancel()
+        let task = Task<Void, Never> { [weak self] in
+            let rawOCR = await recognizer(imageData)
+            guard let self else { return }
+            await self.completeBackgroundOCR(
+                item: item,
+                expectedContentHash: expectedHash,
+                recognizedText: rawOCR
+            )
+        }
+        inFlightOCRTasks[itemID] = task
+    }
+
+    private func completeBackgroundOCR(
+        item: ClipItem,
+        expectedContentHash: String,
+        recognizedText rawOCR: String?
+    ) async {
+        defer { inFlightOCRTasks.removeValue(forKey: item.id) }
+        guard !isStopped, !Task.isCancelled, item.canUseContent() else { return }
+        guard let rawOCR else { return }
+        let trimmed = rawOCR.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !ClipItem.isExcludedSecretText(rawOCR) else { return }
+        guard let updated = try? await store.attachLocalOCRText(
+            id: item.id,
+            expectedContentHash: expectedContentHash,
+            recognizedText: rawOCR
+        ) else {
+            return
+        }
+        inFlightOCRTasks.removeValue(forKey: item.id)
+        guard !isStopped, !Task.isCancelled, updated.canUseContent() else { return }
+        await onDiagnosticEvent?(.ocrCompleted(itemID: item.id))
     }
 
     @discardableResult
@@ -1092,6 +1419,13 @@ public actor SyncCoordinator {
             }
 
             guard !isStopped, !Task.isCancelled, item.canUseContent(), updated.canUseContent() else { return nil }
+            recordEchoSuppression(
+                contentHash: updated.contentHash,
+                text: updated.text,
+                rawPayloadHash: Self.sha256Hex(plaintext),
+                itemID: updated.id,
+                ttl: Self.defaultEchoSuppressionTTL
+            )
             await onDiagnosticEvent?(.mediaReady(itemID: item.id, localFileName: savedName))
             return updated.canUseContent() ? mediaStore.fileURL(for: savedName) : nil
         } catch {
@@ -1103,14 +1437,23 @@ public actor SyncCoordinator {
     }
 
     public func pruneOrphanMediaFiles() async {
-        guard let items = try? await store.list(limit: nil, query: nil, pinnedOnly: false) else {
+        guard let items = try? await store.list(limit: nil, query: nil, pinnedOnly: false, originDeviceID: nil) else {
             return
         }
         let referenced = Set(items.compactMap(\.localMediaFileName))
         mediaStore.pruneOrphans(keeping: referenced)
     }
 
-    public func recentItems(limit: Int = 50, query: String? = nil, pinnedOnly: Bool = false) async throws -> [ClipItem] {
-        try await store.list(limit: limit, query: query, pinnedOnly: pinnedOnly)
+    public func recentItems(
+        limit: Int = 50,
+        query: String? = nil,
+        pinnedOnly: Bool = false,
+        originDeviceID: String? = nil
+    ) async throws -> [ClipItem] {
+        try await store.list(limit: limit, query: query, pinnedOnly: pinnedOnly, originDeviceID: originDeviceID)
+    }
+
+    public func knownDevices() async throws -> [ClipDeviceSummary] {
+        try await store.listDevices()
     }
 }

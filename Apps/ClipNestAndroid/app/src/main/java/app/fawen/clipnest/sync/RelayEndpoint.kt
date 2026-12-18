@@ -26,7 +26,12 @@ object RelayEndpoint {
         val effectivePort: Int
             get() = port ?: if (isSecure) 443 else 80
 
-        fun toWebSocketUrl(roomID: String, deviceID: String): String {
+        fun toWebSocketUrl(
+            roomID: String,
+            deviceID: String,
+            sinceMs: Long? = null,
+            replayLimit: Int? = null
+        ): String {
             val wsScheme = if (isSecure) "wss" else "ws"
             val httpScheme = if (isSecure) "https" else "http"
             val builder = HttpUrl.Builder()
@@ -35,6 +40,12 @@ object RelayEndpoint {
                 .addPathSegment("ws")
                 .addQueryParameter("room", roomID.trim())
                 .addQueryParameter("device", deviceID.trim())
+            if (sinceMs != null && sinceMs >= 0L) {
+                builder.addQueryParameter("since", sinceMs.toString())
+            }
+            if (replayLimit != null && replayLimit >= 1) {
+                builder.addQueryParameter("replay_limit", replayLimit.toString())
+            }
             if (port != null) {
                 builder.port(port)
             }

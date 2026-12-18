@@ -435,15 +435,13 @@ func (m *windowsMonitor) Write(req WriteRequest) error {
 			}
 		}
 		if req.FilePath != "" {
+			m.guard.MarkWrittenFile(KindImage, req.FilePath)
 			_ = setHDROPLocked([]string{req.FilePath})
 		}
 
 	case KindVideo, KindFile:
 		if req.FilePath != "" {
-			if data, err := EventFromFile(req.FilePath); err {
-				_ = data
-			}
-			m.guard.MarkWritten(req.Kind, []byte(req.FilePath))
+			m.guard.MarkWrittenFile(req.Kind, req.FilePath)
 			if err := setHDROPLocked([]string{req.FilePath}); err != nil {
 				return err
 			}

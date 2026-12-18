@@ -115,13 +115,21 @@ class RelayBlobClient private constructor(
     suspend fun fetchRecentEnvelopes(
         roomID: String,
         deviceID: String,
-        roomAuthToken: String? = null
+        roomAuthToken: String? = null,
+        sinceMs: Long? = null,
+        limit: Int? = null
     ): List<SyncEnvelope> = withContext(Dispatchers.IO) {
-        val url = httpBaseUrl.newBuilder()
+        val urlBuilder = httpBaseUrl.newBuilder()
             .addPathSegment("recent")
             .addQueryParameter("room", roomID)
             .addQueryParameter("device", deviceID)
-            .build()
+        if (sinceMs != null && sinceMs >= 0L) {
+            urlBuilder.addQueryParameter("since", sinceMs.toString())
+        }
+        if (limit != null && limit >= 1) {
+            urlBuilder.addQueryParameter("limit", limit.toString())
+        }
+        val url = urlBuilder.build()
         val request = Request.Builder()
             .url(url)
             .get()

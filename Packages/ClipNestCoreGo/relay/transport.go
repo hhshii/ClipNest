@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,6 +24,7 @@ const (
 	DefaultInitialReconnectDelay = 1 * time.Second
 	DefaultMaxReconnectDelay     = 30 * time.Second
 	DefaultDialTimeout           = 15 * time.Second
+	DefaultReconnectReplayLimit  = 5
 )
 
 var (
@@ -90,6 +92,8 @@ type TransportConfig struct {
 	InitialReconnectDelay time.Duration
 	MaxReconnectDelay     time.Duration
 	DialTimeout           time.Duration
+	ReplayLimit           int
+	InitialSince          *time.Time
 	Dialer                *websocket.Dialer
 	OnStateChange         func(connected bool)
 }
@@ -101,20 +105,22 @@ type Transport struct {
 	pingInterval          time.Duration
 	initialReconnectDelay time.Duration
 	maxReconnectDelay     time.Duration
+	replayLimit           int
 	dialer                *websocket.Dialer
 	onStateChange         func(connected bool)
 
-	mu              sync.Mutex
-	writeMu         sync.Mutex
-	conn            *websocket.Conn
-	running         bool
-	connected       bool
-	cancel          context.CancelFunc
-	doneCh          chan struct{}
-	incoming        chan model.SyncEnvelope
-	pongCount       atomic.Int64
-	reconnectCount  atomic.Int64
-	lastPongUnixSec atomic.Int64
+	mu               sync.Mutex
+	writeMu          sync.Mutex
+	conn             *websocket.Conn
+	running          bool
+	connected        bool
+	cancel           context.CancelFunc
+	doneCh           chan struct{}
+	incoming         chan model.SyncEnvelope
+	pongCount        atomic.Int64
+	reconnectCount   atomic.Int64
+	lastPongUnixSec  atomic.Int64
+	lastSeenSentAtMs atomic.Int64
 }
 
 // NewTransport validates config and returns a ready-to-start Relay WebSocket Transport.
@@ -143,6 +149,10 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 	if dialTimeout <= 0 {
 		dialTimeout = DefaultDialTimeout
 	}
+	replayLimit := cfg.ReplayLimit
+	if replayLimit <= 0 {
+		replayLimit = DefaultReconnectReplayLimit
+	}
 	dialer := cfg.Dialer
 	if dialer == nil {
 		dialer = &websocket.Dialer{
@@ -150,16 +160,21 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 			HandshakeTimeout: dialTimeout,
 		}
 	}
-	return &Transport{
+	tr := &Transport{
 		wsURL:                 wsURL,
 		roomAuthToken:         strings.TrimSpace(cfg.RoomAuthToken),
 		pingInterval:          pingInterval,
 		initialReconnectDelay: initialDelay,
 		maxReconnectDelay:     maxDelay,
+		replayLimit:           replayLimit,
 		dialer:                dialer,
 		onStateChange:         cfg.OnStateChange,
 		incoming:              make(chan model.SyncEnvelope, 64),
-	}, nil
+	}
+	if cfg.InitialSince != nil && !cfg.InitialSince.IsZero() {
+		tr.lastSeenSentAtMs.Store(cfg.InitialSince.UTC().UnixMilli())
+	}
+	return tr, nil
 }
 
 // Channel returns model.ChannelRelay.
@@ -171,6 +186,51 @@ func (t *Transport) Channel() model.SyncChannelKind {
 func (t *Transport) WebSocketEndpoint() *url.URL {
 	cp := *t.wsURL
 	return &cp
+}
+
+// LastSeenSince returns the high-water envelope timestamp used for WS reconnect `since` cursors.
+func (t *Transport) LastSeenSince() time.Time {
+	ms := t.lastSeenSentAtMs.Load()
+	if ms <= 0 {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms).UTC()
+}
+
+// SetLastSeenSince updates the high-water cursor used for subsequent WS dial `since` queries.
+func (t *Transport) SetLastSeenSince(ts time.Time) {
+	if ts.IsZero() {
+		return
+	}
+	t.advanceLastSeenMs(ts.UTC().UnixMilli())
+}
+
+func (t *Transport) advanceLastSeenMs(ms int64) {
+	if ms <= 0 {
+		return
+	}
+	for {
+		cur := t.lastSeenSentAtMs.Load()
+		if ms <= cur {
+			return
+		}
+		if t.lastSeenSentAtMs.CompareAndSwap(cur, ms) {
+			return
+		}
+	}
+}
+
+func (t *Transport) buildDialURL() string {
+	u := *t.wsURL
+	q := u.Query()
+	if t.replayLimit > 0 {
+		q.Set("replay_limit", strconv.Itoa(t.replayLimit))
+	}
+	if sinceMs := t.lastSeenSentAtMs.Load(); sinceMs > 0 {
+		q.Set("since", strconv.FormatInt(sinceMs, 10))
+	}
+	u.RawQuery = q.Encode()
+	return u.String()
 }
 
 // IsAvailable reports whether the WebSocket is currently connected.
@@ -354,7 +414,8 @@ func (t *Transport) supervisor(ctx context.Context, doneCh chan struct{}) {
 		}
 		firstConnect = false
 
-		conn, resp, err := t.dialer.DialContext(ctx, t.wsURL.String(), t.makeHeaders())
+		dialURL := t.buildDialURL()
+		conn, resp, err := t.dialer.DialContext(ctx, dialURL, t.makeHeaders())
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
@@ -362,6 +423,7 @@ func (t *Transport) supervisor(ctx context.Context, doneCh chan struct{}) {
 			continue
 		}
 
+		connectedAt := time.Now().UTC()
 		t.setConnected(conn)
 
 		var unansweredPings atomic.Int32
@@ -393,8 +455,15 @@ func (t *Transport) supervisor(ctx context.Context, doneCh chan struct{}) {
 			switch frame.Kind {
 			case FrameEnvelope:
 				attempt = 0
+				env := frame.Envelope
+				if !env.SentAt.Time.IsZero() {
+					t.advanceLastSeenMs(env.SentAt.Time.UTC().UnixMilli())
+					if !env.IsBackfill && env.SentAt.Time.Before(connectedAt.Add(-2*time.Second)) {
+						env.IsBackfill = true
+					}
+				}
 				select {
-				case t.incoming <- frame.Envelope:
+				case t.incoming <- env:
 				case <-ctx.Done():
 				}
 			case FramePong:

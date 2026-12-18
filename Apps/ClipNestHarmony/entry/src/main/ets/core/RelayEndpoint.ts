@@ -187,7 +187,9 @@ export function allowsRelayRedirect(originalURL: string, redirectedURL: string):
 export function makeWebSocketURL(
   baseURL: string,
   roomID: string,
-  deviceID: string
+  deviceID: string,
+  since?: number,
+  replayLimit?: number
 ): string {
   const trimmedRoom = roomID.trim();
   const trimmedDevice = deviceID.trim();
@@ -197,7 +199,14 @@ export function makeWebSocketURL(
   }
   const wsScheme = parsed.scheme === 'https' || parsed.scheme === 'wss' ? 'wss' : 'ws';
   const portSuffix = parsed.port !== undefined ? `:${parsed.port}` : '';
-  return `${wsScheme}://${parsed.host}${portSuffix}/ws?room=${encodeURIComponent(trimmedRoom)}&device=${encodeURIComponent(trimmedDevice)}`;
+  let url = `${wsScheme}://${parsed.host}${portSuffix}/ws?room=${encodeURIComponent(trimmedRoom)}&device=${encodeURIComponent(trimmedDevice)}`;
+  if (since !== undefined && Number.isFinite(since) && since >= 0) {
+    url += `&since=${Math.trunc(since)}`;
+  }
+  if (replayLimit !== undefined && Number.isFinite(replayLimit) && replayLimit >= 1) {
+    url += `&replay_limit=${Math.trunc(replayLimit)}`;
+  }
+  return url;
 }
 
 export function makeHTTPBaseURL(baseURL: string): string {
@@ -215,9 +224,22 @@ export function makePublishURL(baseURL: string, roomID: string, deviceID: string
   return `${httpBase}/publish?room=${encodeURIComponent(roomID.trim())}&device=${encodeURIComponent(deviceID.trim())}`;
 }
 
-export function makeRecentURL(baseURL: string, roomID: string, deviceID: string): string {
+export function makeRecentURL(
+  baseURL: string,
+  roomID: string,
+  deviceID: string,
+  since?: number,
+  limit?: number
+): string {
   const httpBase = makeHTTPBaseURL(baseURL);
-  return `${httpBase}/recent?room=${encodeURIComponent(roomID.trim())}&device=${encodeURIComponent(deviceID.trim())}`;
+  let url = `${httpBase}/recent?room=${encodeURIComponent(roomID.trim())}&device=${encodeURIComponent(deviceID.trim())}`;
+  if (since !== undefined && Number.isFinite(since) && since >= 0) {
+    url += `&since=${Math.trunc(since)}`;
+  }
+  if (limit !== undefined && Number.isFinite(limit) && limit >= 1) {
+    url += `&limit=${Math.trunc(limit)}`;
+  }
+  return url;
 }
 
 export function makeBlobURL(baseURL: string, roomID: string, blobID: string): string {

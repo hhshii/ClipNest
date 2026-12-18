@@ -75,6 +75,12 @@ describe('RelayEndpoint validation & URL builders', () => {
     expect(makeRecentURL('wss://relay.example.test', 'r1', 'd1')).toBe(
       'https://relay.example.test/recent?room=r1&device=d1'
     );
+    expect(makeRecentURL('wss://relay.example.test', 'r1', 'd1', 1700000000000, 8)).toBe(
+      'https://relay.example.test/recent?room=r1&device=d1&since=1700000000000&limit=8'
+    );
+    expect(makeWebSocketURL('https://relay.example.com', 'room-abc', 'dev-1', 1700000000000, 5)).toBe(
+      'wss://relay.example.com/ws?room=room-abc&device=dev-1&since=1700000000000&replay_limit=5'
+    );
     expect(makeBlobURL('wss://relay.example.test', 'r1', 'blob-99')).toBe(
       'https://relay.example.test/blob/r1/blob-99'
     );

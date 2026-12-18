@@ -14,7 +14,12 @@ import {
   serializeSyncEnvelopeJSON,
   SyncEnvelope,
 } from '../core/SyncEnvelope';
-import { RelayBlobTransport, SyncChannelKind, SyncTransport } from '../core/SyncCoordinator';
+import {
+  RelayBlobTransport,
+  RelayFetchOptions,
+  SyncChannelKind,
+  SyncTransport,
+} from '../core/SyncCoordinator';
 
 interface RecentEnvelopesResponse {
   ok?: boolean;
@@ -42,6 +47,7 @@ export class HarmonyRelayTransport implements SyncTransport {
   private unansweredPings: number = 0;
   private pingTimerId: number = -1;
   private reconnectTimerId: number = -1;
+  private lastEnvelopeSeenMs?: number;
 
   private onEnvelope?: (envelope: SyncEnvelope) => void;
   private onAvailabilityChange?: (connected: boolean) => void;
@@ -114,7 +120,13 @@ export class HarmonyRelayTransport implements SyncTransport {
     if (!this.running) {
       return;
     }
-    const wsURL = makeWebSocketURL(this.baseURL, this.roomID, this.deviceID);
+    const wsURL = makeWebSocketURL(
+      this.baseURL,
+      this.roomID,
+      this.deviceID,
+      this.lastEnvelopeSeenMs,
+      5
+    );
     const socket = webSocket.createWebSocket();
     this.ws = socket;
 
@@ -141,6 +153,10 @@ export class HarmonyRelayTransport implements SyncTransport {
         this.reconnectAttempt = 0;
       } else if (frame.kind === 'envelope' && frame.envelope && this.onEnvelope) {
         this.reconnectAttempt = 0;
+        const sentMs = Math.min(frame.envelope.sentAt.getTime(), Date.now());
+        if (this.lastEnvelopeSeenMs === undefined || sentMs > this.lastEnvelopeSeenMs) {
+          this.lastEnvelopeSeenMs = sentMs;
+        }
         this.onEnvelope(frame.envelope);
       }
     });
@@ -337,9 +353,16 @@ export class HarmonyRelayBlobClient implements RelayBlobTransport {
   async fetchRecentEnvelopes(
     roomID: string,
     deviceID: string,
-    roomAuthToken: string
+    roomAuthToken: string,
+    options?: RelayFetchOptions
   ): Promise<SyncEnvelope[]> {
-    const url = makeRecentURL(this.baseURL, roomID, deviceID);
+    const url = makeRecentURL(
+      this.baseURL,
+      roomID,
+      deviceID,
+      options?.since,
+      options?.limit
+    );
     const client = http.createHttp();
     try {
       const headers: Record<string, string> = {};

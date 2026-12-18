@@ -6,6 +6,7 @@ public actor RelayTransport: SyncTransport {
     public nonisolated let channel: SyncChannelKind = .relay
 
     public static let pingFrameText = #"{"type":"ping"}"#
+    public static let defaultReconnectReplayLimit = 5
 
     public enum IncomingFrame: Equatable, Sendable {
         case envelope(SyncEnvelope)
@@ -37,6 +38,7 @@ public actor RelayTransport: SyncTransport {
     private var receivedPongCount = 0
     private var lastPongDate: Date?
     private var unansweredPingCount = 0
+    private var lastSeenSentAtByRoom: [String: Date] = [:]
 
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
@@ -79,13 +81,24 @@ public actor RelayTransport: SyncTransport {
         totalReconnects
     }
 
+    /// High-water `sentAt` timestamp observed for the active room, passed as `since` on WebSocket reconnects.
+    public var lastSeenSentAt: Date? {
+        lastSeenSentAtByRoom[roomID.lowercased()]
+    }
+
     public func isAvailable() async -> Bool {
         connected && webSocketTask != nil
     }
 
     public func start() async throws {
         guard session.configuration.identifier == nil else { throw SyncTransportError.invalidEndpoint }
-        let wsURL = try Self.makeWebSocketURL(baseURL: baseURL, roomID: roomID, deviceID: deviceID)
+        let wsURL = try Self.makeWebSocketURL(
+            baseURL: baseURL,
+            roomID: roomID,
+            deviceID: deviceID,
+            since: lastSeenSentAtByRoom[roomID.lowercased()],
+            replayLimit: Self.defaultReconnectReplayLimit
+        )
         let wsRequest = Self.makeWebSocketRequest(wsURL: wsURL, roomAuthToken: roomAuthToken)
         ensureStream()
         if isRunning {
@@ -99,6 +112,7 @@ public actor RelayTransport: SyncTransport {
         lastPongDate = nil
         unansweredPingCount = 0
 
+        let connectedAt = Date()
         let initialTask = session.webSocketTask(with: wsRequest)
         initialTask.delegate = RelayRedirectDelegate.shared
         initialTask.resume()
@@ -106,7 +120,7 @@ public actor RelayTransport: SyncTransport {
         connected = true
 
         connectionTask = Task { [weak self] in
-            await self?.runConnectionSupervisor(wsRequest: wsRequest, initialTask: initialTask)
+            await self?.runConnectionSupervisor(initialTask: initialTask, initialConnectedAt: connectedAt)
         }
     }
 
@@ -137,6 +151,7 @@ public actor RelayTransport: SyncTransport {
         do {
             try await task.send(.data(data))
             reconnectAttempt = 0
+            recordLastSeenSentAt(envelope.sentAt)
         } catch {
             if webSocketTask === task {
                 connected = false
@@ -151,7 +166,13 @@ public actor RelayTransport: SyncTransport {
         return stream!
     }
 
-    public static func makeWebSocketURL(baseURL: URL, roomID: String, deviceID: String) throws -> URL {
+    public static func makeWebSocketURL(
+        baseURL: URL,
+        roomID: String,
+        deviceID: String,
+        since: Date? = nil,
+        replayLimit: Int? = nil
+    ) throws -> URL {
         let trimmedRoom = roomID.trimmingCharacters(in: .whitespacesAndNewlines)
         let trimmedDevice = deviceID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRoom.isEmpty,
@@ -173,10 +194,20 @@ public actor RelayTransport: SyncTransport {
 
         components.path = "/ws"
         components.fragment = nil
-        components.queryItems = [
+        var queryItems = [
             URLQueryItem(name: "room", value: trimmedRoom),
             URLQueryItem(name: "device", value: trimmedDevice),
         ]
+        if let since {
+            let sinceMs = Int64((since.timeIntervalSince1970 * 1000.0).rounded())
+            if sinceMs > 0 {
+                queryItems.append(URLQueryItem(name: "since", value: String(sinceMs)))
+            }
+        }
+        if let replayLimit, replayLimit > 0 {
+            queryItems.append(URLQueryItem(name: "replay_limit", value: String(replayLimit)))
+        }
+        components.queryItems = queryItems
         guard let wsURL = components.url else {
             throw SyncTransportError.invalidEndpoint
         }
@@ -253,8 +284,23 @@ public actor RelayTransport: SyncTransport {
         }
     }
 
-    private func runConnectionSupervisor(wsRequest: URLRequest, initialTask: URLSessionWebSocketTask) async {
+    private func recordLastSeenSentAt(_ sentAt: Date) {
+        let roomKey = roomID.lowercased()
+        if let existing = lastSeenSentAtByRoom[roomKey] {
+            if sentAt > existing {
+                lastSeenSentAtByRoom[roomKey] = sentAt
+            }
+        } else {
+            lastSeenSentAtByRoom[roomKey] = sentAt
+        }
+    }
+
+    private func runConnectionSupervisor(
+        initialTask: URLSessionWebSocketTask,
+        initialConnectedAt: Date
+    ) async {
         var currentTask = initialTask
+        var currentConnectedAt = initialConnectedAt
 
         while isRunning && !Task.isCancelled {
             pingTask?.cancel()
@@ -269,7 +315,7 @@ public actor RelayTransport: SyncTransport {
                 pingTask = nil
             }
 
-            await receiveLoop(task: currentTask)
+            await receiveLoop(task: currentTask, connectedAt: currentConnectedAt)
 
             pingTask?.cancel()
             pingTask = nil
@@ -301,8 +347,20 @@ public actor RelayTransport: SyncTransport {
                 break
             }
 
+            guard let reconnectURL = try? Self.makeWebSocketURL(
+                baseURL: baseURL,
+                roomID: roomID,
+                deviceID: deviceID,
+                since: lastSeenSentAtByRoom[roomID.lowercased()],
+                replayLimit: Self.defaultReconnectReplayLimit
+            ) else {
+                break
+            }
+            let reconnectRequest = Self.makeWebSocketRequest(wsURL: reconnectURL, roomAuthToken: roomAuthToken)
+
             totalReconnects += 1
-            let nextTask = session.webSocketTask(with: wsRequest)
+            currentConnectedAt = Date()
+            let nextTask = session.webSocketTask(with: reconnectRequest)
             nextTask.delegate = RelayRedirectDelegate.shared
             nextTask.resume()
             webSocketTask = nextTask
@@ -342,14 +400,19 @@ public actor RelayTransport: SyncTransport {
         }
     }
 
-    private func receiveLoop(task: URLSessionWebSocketTask) async {
+    private func receiveLoop(task: URLSessionWebSocketTask, connectedAt: Date) async {
+        let replayCutoff = connectedAt.addingTimeInterval(-2.0)
         while isRunning && !Task.isCancelled {
             do {
                 let message = try await task.receive()
                 unansweredPingCount = 0
                 switch Self.parseIncomingMessage(message) {
-                case .envelope(let envelope):
+                case .envelope(var envelope):
                     reconnectAttempt = 0
+                    recordLastSeenSentAt(envelope.sentAt)
+                    if envelope.isBackfill != true && envelope.sentAt < replayCutoff {
+                        envelope.isBackfill = true
+                    }
                     continuation?.yield(envelope)
                 case .pong:
                     reconnectAttempt = 0

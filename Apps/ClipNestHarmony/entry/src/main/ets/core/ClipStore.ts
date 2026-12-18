@@ -14,6 +14,13 @@ export interface UpsertOutcome {
   item: ClipItem;
 }
 
+export interface ClipDeviceSummary {
+  deviceID: string;
+  deviceName: string;
+  itemCount: number;
+  lastSeenAt: Date;
+}
+
 export interface ClipStore {
   upsert(item: ClipItem, now?: Date): Promise<UpsertOutcome>;
   updateLocalMedia(
@@ -28,22 +35,30 @@ export interface ClipStore {
     mediaByteSize: number,
     now?: Date
   ): Promise<ClipItem | undefined>;
-  list(limit?: number, query?: string, pinnedOnly?: boolean, now?: Date): Promise<ClipItem[]>;
+  list(
+    limit?: number,
+    query?: string,
+    pinnedOnly?: boolean,
+    now?: Date,
+    originDeviceID?: string
+  ): Promise<ClipItem[]>;
+  listDevices(now?: Date): Promise<ClipDeviceSummary[]>;
   togglePin(id: string, now?: Date): Promise<ClipItem | undefined>;
   delete(id: string): Promise<void>;
   pruneExpired(now?: Date, maxUnpinnedItems?: number): Promise<void>;
 }
 
 /**
- * In-memory clip history store with exact Swift `ClipHistory` semantics:
+ * In-memory clip history store with cross-device deduplication & origin preservation:
  * - Rejects excluded secret strings (`clipnest-key:...`) & expired items
- * - Deduplicates by UUID (updating only when `updatedAt` is strictly newer),
- *   by newest `contentHash`, and by same-origin + same-hash within a 5-second window
+ * - Deduplicates by UUID (updating only when `updatedAt` is strictly newer while preserving original non-empty origin),
+ *   by newest `contentHash`, and across all devices by `contentHash` within a 30-second window (preserving earliest creator)
  * - Orders pinned items first, then descending by `createdAt`
- * - Supports full-text search across `text`, `tags`, and `originDeviceName`
+ * - Supports full-text search across `text`, `tags`, and `originDeviceName`, plus `originDeviceID` filtering
  * - Supports JSON snapshot export/import for `@kit.ArkData` persistence
  */
 export class InMemoryClipStore implements ClipStore {
+  static readonly RECENT_DEDUP_WINDOW_MS: number = 30_000;
   private items: ClipItem[] = [];
   private readonly maxUnpinnedItems: number;
   private onMutated?: (items: ClipItem[]) => Promise<void> | void;
@@ -118,6 +133,13 @@ export class InMemoryClipStore implements ClipStore {
         return { kind: 'ignoredDuplicate', item: cloneClipItem(existing) };
       }
       const saved = cloneClipItem(item);
+      // Preserve original non-empty creator metadata on same-UUID updates.
+      if (existing.originDeviceID.trim().length > 0) {
+        saved.originDeviceID = existing.originDeviceID;
+      }
+      if (existing.originDeviceName.trim().length > 0) {
+        saved.originDeviceName = existing.originDeviceName;
+      }
       this.replaceAndSort(saved, existingIdx);
       this.pruneInPlace(now, this.maxUnpinnedItems);
       await this.notifyMutated();
@@ -125,27 +147,27 @@ export class InMemoryClipStore implements ClipStore {
     }
 
     // Deduplicate against the newest non-expired item overall (pinned or unpinned).
-    const latest = this.findLatestVisible(now);
-    if (latest && latest.contentHash === item.contentHash) {
-      return { kind: 'ignoredDuplicate', item: cloneClipItem(latest) };
+    const latestIdx = this.findLatestVisibleIndex(now);
+    if (latestIdx >= 0 && this.items[latestIdx].contentHash === item.contentHash) {
+      const resolved = await this.resolveCanonicalDuplicate(latestIdx, item, now);
+      return { kind: 'ignoredDuplicate', item: cloneClipItem(resolved) };
     }
 
-    // Deduplicate same-origin + same-hash within 5 seconds.
-    const recentSame = this.items.find((existing) => {
+    // Cross-device deduplication for same contentHash within 30 seconds,
+    // preserving the earliest creator (`createdAt`, tie-break `originDeviceID`).
+    const recentSameIdx = this.items.findIndex((existing) => {
       if (isExpired(existing, now)) {
-        return false;
-      }
-      if (existing.originDeviceID !== item.originDeviceID) {
         return false;
       }
       if (existing.contentHash !== item.contentHash) {
         return false;
       }
       const diffMs = Math.abs(existing.createdAt.getTime() - item.createdAt.getTime());
-      return diffMs < 5000;
+      return diffMs < InMemoryClipStore.RECENT_DEDUP_WINDOW_MS;
     });
-    if (recentSame) {
-      return { kind: 'ignoredDuplicate', item: cloneClipItem(recentSame) };
+    if (recentSameIdx >= 0) {
+      const resolved = await this.resolveCanonicalDuplicate(recentSameIdx, item, now);
+      return { kind: 'ignoredDuplicate', item: cloneClipItem(resolved) };
     }
 
     const saved = cloneClipItem(item);
@@ -206,10 +228,13 @@ export class InMemoryClipStore implements ClipStore {
     limit?: number,
     query?: string,
     pinnedOnly: boolean = false,
-    now: Date = new Date()
+    now: Date = new Date(),
+    originDeviceID?: string
   ): Promise<ClipItem[]> {
     const trimmedQuery = query ? query.trim().toLowerCase() : '';
     const hasQuery = trimmedQuery.length > 0;
+    const trimmedOrigin = originDeviceID ? originDeviceID.trim() : '';
+    const hasOriginFilter = trimmedOrigin.length > 0;
     const maxResults = limit !== undefined && limit > 0 ? limit : this.items.length;
 
     const result: ClipItem[] = [];
@@ -221,6 +246,9 @@ export class InMemoryClipStore implements ClipStore {
       if (!canUseContent(item, now)) {
         continue;
       }
+      if (hasOriginFilter && item.originDeviceID !== trimmedOrigin) {
+        continue;
+      }
       if (hasQuery && !matchesSearch(item, trimmedQuery)) {
         continue;
       }
@@ -230,6 +258,56 @@ export class InMemoryClipStore implements ClipStore {
       }
     }
     return result;
+  }
+
+  async listDevices(now: Date = new Date()): Promise<ClipDeviceSummary[]> {
+    const byDevice = new Map<string, ClipDeviceSummary>();
+    for (let i = 0; i < this.items.length; i++) {
+      const item = this.items[i];
+      if (!canUseContent(item, now)) {
+        continue;
+      }
+      const deviceID = item.originDeviceID.trim();
+      if (deviceID.length === 0) {
+        continue;
+      }
+      const itemTimeMs = Math.max(item.createdAt.getTime(), item.updatedAt.getTime());
+      const existing = byDevice.get(deviceID);
+      if (!existing) {
+        const displayName = item.originDeviceName.trim().length > 0 ? item.originDeviceName : deviceID;
+        byDevice.set(deviceID, {
+          deviceID,
+          deviceName: displayName,
+          itemCount: 1,
+          lastSeenAt: new Date(itemTimeMs),
+        });
+      } else {
+        existing.itemCount += 1;
+        if (itemTimeMs > existing.lastSeenAt.getTime()) {
+          existing.lastSeenAt = new Date(itemTimeMs);
+          if (item.originDeviceName.trim().length > 0) {
+            existing.deviceName = item.originDeviceName;
+          }
+        }
+      }
+    }
+    const summaries: ClipDeviceSummary[] = [];
+    byDevice.forEach((value) => {
+      summaries.push({
+        deviceID: value.deviceID,
+        deviceName: value.deviceName,
+        itemCount: value.itemCount,
+        lastSeenAt: new Date(value.lastSeenAt.getTime()),
+      });
+    });
+    summaries.sort((lhs, rhs) => {
+      const diff = rhs.lastSeenAt.getTime() - lhs.lastSeenAt.getTime();
+      if (diff !== 0) {
+        return diff;
+      }
+      return lhs.deviceID.localeCompare(rhs.deviceID);
+    });
+    return summaries;
   }
 
   async togglePin(id: string, now: Date = new Date()): Promise<ClipItem | undefined> {
@@ -300,18 +378,53 @@ export class InMemoryClipStore implements ClipStore {
     this.items.sort(compareClipItems);
   }
 
-  private findLatestVisible(now: Date): ClipItem | undefined {
-    let newest: ClipItem | undefined = undefined;
+  private async resolveCanonicalDuplicate(
+    existingIdx: number,
+    candidate: ClipItem,
+    _now: Date
+  ): Promise<ClipItem> {
+    const existing = this.items[existingIdx];
+    const diffMs = Math.abs(existing.createdAt.getTime() - candidate.createdAt.getTime());
+    if (
+      diffMs < InMemoryClipStore.RECENT_DEDUP_WINDOW_MS &&
+      isEarlierCreator(candidate, existing)
+    ) {
+      const updated = cloneClipItem(existing);
+      if (candidate.originDeviceID.trim().length > 0) {
+        updated.originDeviceID = candidate.originDeviceID;
+      }
+      if (candidate.originDeviceName.trim().length > 0) {
+        updated.originDeviceName = candidate.originDeviceName;
+      }
+      updated.createdAt = new Date(candidate.createdAt.getTime());
+      if (!updated.remoteBlobID && candidate.remoteBlobID) {
+        updated.remoteBlobID = candidate.remoteBlobID;
+      }
+      if (!updated.thumbnailData && candidate.thumbnailData) {
+        updated.thumbnailData = candidate.thumbnailData.slice();
+      }
+      this.replaceAndSort(updated, existingIdx);
+      await this.notifyMutated();
+      return updated;
+    }
+    return existing;
+  }
+
+  private findLatestVisibleIndex(now: Date): number {
+    let newestIdx = -1;
     for (let i = 0; i < this.items.length; i++) {
       const candidate = this.items[i];
       if (isExpired(candidate, now)) {
         continue;
       }
-      if (!newest || candidate.createdAt.getTime() > newest.createdAt.getTime()) {
-        newest = candidate;
+      if (
+        newestIdx < 0 ||
+        candidate.createdAt.getTime() > this.items[newestIdx].createdAt.getTime()
+      ) {
+        newestIdx = i;
       }
     }
-    return newest;
+    return newestIdx;
   }
 
   private async notifyMutated(): Promise<void> {
@@ -326,6 +439,21 @@ function compareClipItems(lhs: ClipItem, rhs: ClipItem): number {
     return lhs.isPinned ? -1 : 1;
   }
   return rhs.createdAt.getTime() - lhs.createdAt.getTime();
+}
+
+function isEarlierCreator(candidate: ClipItem, existing: ClipItem): boolean {
+  const candTs = candidate.createdAt.getTime();
+  const existTs = existing.createdAt.getTime();
+  if (candTs !== existTs) {
+    return candTs < existTs;
+  }
+  if (candidate.originDeviceID.trim().length === 0) {
+    return false;
+  }
+  if (existing.originDeviceID.trim().length === 0) {
+    return true;
+  }
+  return candidate.originDeviceID < existing.originDeviceID;
 }
 
 function isExpired(item: ClipItem, now: Date): boolean {

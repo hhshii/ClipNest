@@ -1,12 +1,14 @@
 import type { AppStateDTO } from "../types";
-import { CheckIcon, ClipboardIcon, CloseIcon, CopyIcon, SettingsIcon } from "./Icons";
+import { CheckIcon, ClipboardIcon, CloseIcon, CopyIcon, RefreshIcon, SettingsIcon } from "./Icons";
 
 interface HeaderProps {
   state: AppStateDTO;
   showingSettings: boolean;
   copiedFingerprint: boolean;
+  pulling: boolean;
   onToggleSettings: () => void;
   onToggleMonitoring: () => void;
+  onPullRecent: () => void;
   onToggleChannel: (channel: "lan" | "relay") => void;
   onCopyFingerprint: () => void;
 }
@@ -15,8 +17,10 @@ export function Header({
   state,
   showingSettings,
   copiedFingerprint,
+  pulling,
   onToggleSettings,
   onToggleMonitoring,
+  onPullRecent,
   onToggleChannel,
   onCopyFingerprint,
 }: HeaderProps) {
@@ -48,14 +52,30 @@ export function Header({
 
         <div className="header-actions">
           {!showingSettings && (
-            <button
-              type="button"
-              className={`icon-btn ${settings.monitoringPaused ? "active" : ""}`}
-              onClick={onToggleMonitoring}
-              title={settings.monitoringPaused ? "恢复剪贴板监听" : "暂停剪贴板监听"}
-            >
-              {settings.monitoringPaused ? "恢复" : "暂停"}
-            </button>
+            <>
+              <button
+                type="button"
+                className="icon-btn"
+                onClick={onPullRecent}
+                disabled={pulling || !channels.relayEnabled || !channels.relayURLValid}
+                title={
+                  !channels.relayEnabled || !channels.relayURLValid
+                    ? "开启并配置 Relay 后可手动拉取"
+                    : "从 Relay 拉取最近剪贴板记录"
+                }
+                aria-label="拉取最近剪贴板记录"
+              >
+                <RefreshIcon size={13} className={pulling ? "spin" : undefined} />
+              </button>
+              <button
+                type="button"
+                className={`icon-btn ${settings.monitoringPaused ? "active" : ""}`}
+                onClick={onToggleMonitoring}
+                title={settings.monitoringPaused ? "恢复剪贴板监听" : "暂停剪贴板监听"}
+              >
+                {settings.monitoringPaused ? "恢复" : "暂停"}
+              </button>
+            </>
           )}
           <button
             type="button"

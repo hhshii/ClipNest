@@ -1,6 +1,6 @@
 import { pasteboard } from '@kit.BasicServicesKit';
 import { image } from '@kit.ImageKit';
-import { computeClipHash } from '../core/ClipItem';
+import { EchoSuppressionCache } from '../core/SyncCoordinator';
 
 export interface ClipboardReadResult {
   kind: 'text' | 'image' | 'empty';
@@ -17,7 +17,7 @@ export interface ClipboardReadResult {
  * clipboard read authorization with ZERO restricted permissions (`READ_PASTEBOARD` not required).
  */
 export class ClipboardBridge {
-  private lastWrittenHash?: string;
+  private readonly selfWriteCache: EchoSuppressionCache = new EchoSuppressionCache(30_000, 64);
 
   /**
    * Reads the current system pasteboard text or PixelMap image.
@@ -65,10 +65,11 @@ export class ClipboardBridge {
   }
 
   /**
-   * Writes plain text into the HarmonyOS system pasteboard and records its hash for echo suppression.
+   * Writes plain text into the HarmonyOS system pasteboard and records normalized text
+   * & kind-agnostic hashes in the bounded TTL echo guard.
    */
-  async writeText(text: string): Promise<void> {
-    this.lastWrittenHash = computeClipHash('text', text);
+  async writeText(text: string, contentHash?: string): Promise<void> {
+    this.selfWriteCache.recordText(text, contentHash);
     const sysBoard = pasteboard.getSystemPasteboard();
     const data = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text);
     await sysBoard.setData(data);
@@ -77,8 +78,8 @@ export class ClipboardBridge {
   /**
    * Writes an encoded image (JPEG/PNG/WebP) into the HarmonyOS system pasteboard as a PixelMap.
    */
-  async writeImageBytes(bytes: Uint8Array): Promise<void> {
-    this.lastWrittenHash = computeClipHash('image', undefined, bytes);
+  async writeImageBytes(bytes: Uint8Array, contentHash?: string): Promise<void> {
+    this.selfWriteCache.recordMediaBytes(bytes, contentHash);
     const source = image.createImageSource(
       bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength)
     );
@@ -93,6 +94,14 @@ export class ClipboardBridge {
   }
 
   isRecentSelfWrite(contentHash: string): boolean {
-    return this.lastWrittenHash !== undefined && this.lastWrittenHash === contentHash;
+    return this.selfWriteCache.hasHash(contentHash);
+  }
+
+  isRecentSelfWriteText(text: string): boolean {
+    return this.selfWriteCache.hasText(text);
+  }
+
+  isRecentSelfWriteImage(bytes: Uint8Array, contentHash?: string): boolean {
+    return this.selfWriteCache.hasMediaBytes(bytes, contentHash);
   }
 }

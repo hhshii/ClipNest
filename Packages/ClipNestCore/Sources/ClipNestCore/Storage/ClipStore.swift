@@ -66,6 +66,55 @@ enum ClipConflictResolver {
         return tombstone
     }
 
+    static let crossDeviceDedupWindow: TimeInterval = 30.0
+
+    /// Preserves the original creator's non-empty device provenance when updating an existing non-deleted item.
+    static func preserveOrigin(from existing: ClipItem, into incoming: ClipItem) -> ClipItem {
+        guard !existing.isDeleted else { return incoming }
+        var merged = incoming
+        if !existing.originDeviceID.isEmpty {
+            merged.originDeviceID = existing.originDeviceID
+        }
+        if !existing.originDeviceName.isEmpty {
+            merged.originDeviceName = existing.originDeviceName
+        }
+        return merged
+    }
+
+    /// Canonical winner predicate for cross-device content-hash duplicates within the 30-second window.
+    /// The strictly earlier creator wins; ties break deterministically by smaller `originDeviceID`.
+    static func incomingWinsCrossDeviceDedup(_ incoming: ClipItem, over existing: ClipItem) -> Bool {
+        guard incoming.originDeviceID != existing.originDeviceID else { return false }
+        if incoming.createdAt < existing.createdAt {
+            return true
+        }
+        if incoming.createdAt > existing.createdAt {
+            return false
+        }
+        return incoming.originDeviceID < existing.originDeviceID
+    }
+
+    /// Merges useful local metadata from a displaced cross-device duplicate into the canonical earlier winner.
+    static func mergeCrossDeviceWinner(_ incoming: ClipItem, replacing existing: ClipItem) -> ClipItem {
+        var merged = incoming
+        if existing.isPinned {
+            merged.isPinned = true
+        }
+        if merged.localMediaFileName == nil, let existingLocal = existing.localMediaFileName {
+            merged.localMediaFileName = existingLocal
+        }
+        if merged.remoteBlobID == nil, let existingBlob = existing.remoteBlobID {
+            merged.remoteBlobID = existingBlob
+        }
+        if merged.thumbnailData == nil, let existingThumb = existing.thumbnailData {
+            merged.thumbnailData = existingThumb
+        }
+        if merged.tags.isEmpty && !existing.tags.isEmpty {
+            merged.tags = existing.tags
+        }
+        return merged
+    }
+
     static func isTombstoneExpired(_ item: ClipItem, now: Date, retention: TimeInterval) -> Bool {
         guard let deletedAt = item.deletedAt else { return false }
         return now.timeIntervalSince(deletedAt) >= retention
@@ -77,7 +126,9 @@ public protocol ClipStore: Sendable {
     func upsertBatch(_ items: [ClipItem]) async throws -> [UpsertOutcome]
     func updateLocalMedia(id: UUID, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem?
     func attachLocalMedia(matching expected: ClipItem, localMediaFileName: String, mediaByteSize: Int) async throws -> ClipItem?
-    func list(limit: Int?, query: String?, pinnedOnly: Bool) async throws -> [ClipItem]
+    func attachLocalOCRText(id: UUID, expectedContentHash: String, recognizedText: String) async throws -> ClipItem?
+    func list(limit: Int?, query: String?, pinnedOnly: Bool, originDeviceID: String?) async throws -> [ClipItem]
+    func listDevices() async throws -> [ClipDeviceSummary]
     func togglePin(id: UUID) async throws -> ClipItem?
     func delete(id: UUID) async throws
     func pruneExpired(now: Date, maxUnpinnedItems: Int) async throws
@@ -85,8 +136,17 @@ public protocol ClipStore: Sendable {
 }
 
 public extension ClipStore {
+    func list(limit: Int?, query: String?, pinnedOnly: Bool) async throws -> [ClipItem] {
+        try await list(limit: limit, query: query, pinnedOnly: pinnedOnly, originDeviceID: nil)
+    }
+
+    func listDevices() async throws -> [ClipDeviceSummary] {
+        let items = try await list(limit: nil, query: nil, pinnedOnly: false, originDeviceID: nil)
+        return ClipDeviceSummary.summarize(from: items)
+    }
+
     func item(id: UUID, includeDeleted: Bool = false) async throws -> ClipItem? {
-        let items = try await list(limit: nil, query: nil, pinnedOnly: false)
+        let items = try await list(limit: nil, query: nil, pinnedOnly: false, originDeviceID: nil)
         return items.first { $0.id == id }
     }
 
@@ -124,8 +184,26 @@ public actor InMemoryClipStore: ClipStore {
         history.attachLocalMedia(matching: expected, localMediaFileName: localMediaFileName, mediaByteSize: mediaByteSize, now: Date())
     }
 
-    public func list(limit: Int? = nil, query: String? = nil, pinnedOnly: Bool = false) async throws -> [ClipItem] {
-        history.list(limit: limit, query: query, pinnedOnly: pinnedOnly)
+    public func attachLocalOCRText(id: UUID, expectedContentHash: String, recognizedText: String) async throws -> ClipItem? {
+        history.attachLocalOCRText(
+            id: id,
+            expectedContentHash: expectedContentHash,
+            recognizedText: recognizedText,
+            now: Date()
+        )
+    }
+
+    public func list(
+        limit: Int? = nil,
+        query: String? = nil,
+        pinnedOnly: Bool = false,
+        originDeviceID: String? = nil
+    ) async throws -> [ClipItem] {
+        history.list(limit: limit, query: query, pinnedOnly: pinnedOnly, originDeviceID: originDeviceID)
+    }
+
+    public func listDevices() async throws -> [ClipDeviceSummary] {
+        history.listDevices(now: Date())
     }
 
     public func togglePin(id: UUID) async throws -> ClipItem? {
@@ -232,13 +310,39 @@ public actor FileClipStore: ClipStore {
         }
     }
 
-    public func list(limit: Int? = nil, query: String? = nil, pinnedOnly: Bool = false) async throws -> [ClipItem] {
+    public func attachLocalOCRText(id: UUID, expectedContentHash: String, recognizedText: String) async throws -> ClipItem? {
+        try withWriteTransaction { pending in
+            let updated = pending.attachLocalOCRText(
+                id: id,
+                expectedContentHash: expectedContentHash,
+                recognizedText: recognizedText,
+                now: Date()
+            )
+            return (updated, updated != nil)
+        }
+    }
+
+    public func list(
+        limit: Int? = nil,
+        query: String? = nil,
+        pinnedOnly: Bool = false,
+        originDeviceID: String? = nil
+    ) async throws -> [ClipItem] {
         if try fileVersion() != cachedVersion {
             try withFileLock(operation: LOCK_SH) {
                 try reloadIfNeededLocked()
             }
         }
-        return history.list(limit: limit, query: query, pinnedOnly: pinnedOnly)
+        return history.list(limit: limit, query: query, pinnedOnly: pinnedOnly, originDeviceID: originDeviceID)
+    }
+
+    public func listDevices() async throws -> [ClipDeviceSummary] {
+        if try fileVersion() != cachedVersion {
+            try withFileLock(operation: LOCK_SH) {
+                try reloadIfNeededLocked()
+            }
+        }
+        return history.listDevices(now: Date())
     }
 
     public func togglePin(id: UUID) async throws -> ClipItem? {
@@ -450,8 +554,9 @@ private struct ClipHistory {
                 guard ClipConflictResolver.isNewer(item, than: existing) else {
                     return .ignoredDuplicate(existing)
                 }
-                insert(item, replacing: existingIndex)
-                return .updated(item)
+                let merged = ClipConflictResolver.preserveOrigin(from: existing, into: item)
+                insert(merged, replacing: existingIndex)
+                return .updated(merged)
             }
         }
 
@@ -461,21 +566,41 @@ private struct ClipHistory {
             return .inserted(item)
         }
 
+        // Cross-device & same-device recent content-hash dedup (30s window).
+        // Checked before `latest` so an earlier true creator can replace a slightly later Universal Clipboard echo.
+        var recentMatchIndex: Int?
+        for (idx, candidate) in items.enumerated() {
+            guard !candidate.isDeleted,
+                  !Self.isExpired(candidate, at: now),
+                  candidate.contentHash == item.contentHash,
+                  abs(candidate.createdAt.timeIntervalSince(item.createdAt)) < ClipConflictResolver.crossDeviceDedupWindow else {
+                continue
+            }
+            if let bestIdx = recentMatchIndex {
+                let best = items[bestIdx]
+                if candidate.createdAt < best.createdAt
+                    || (candidate.createdAt == best.createdAt && candidate.originDeviceID < best.originDeviceID) {
+                    recentMatchIndex = idx
+                }
+            } else {
+                recentMatchIndex = idx
+            }
+        }
+        if let recentMatchIndex {
+            let recentSame = items[recentMatchIndex]
+            if ClipConflictResolver.incomingWinsCrossDeviceDedup(item, over: recentSame) {
+                let merged = ClipConflictResolver.mergeCrossDeviceWinner(item, replacing: recentSame)
+                insert(merged, replacing: recentMatchIndex)
+                return .updated(merged)
+            }
+            return .ignoredDuplicate(recentSame)
+        }
+
         let newestPinned = items.prefix(pinnedCount).first { !$0.isDeleted && !Self.isExpired($0, at: now) }
         let newestUnpinned = items.dropFirst(pinnedCount).first { !$0.isDeleted && !Self.isExpired($0, at: now) }
         let latest = [newestPinned, newestUnpinned].compactMap { $0 }.max { $0.createdAt < $1.createdAt }
         if let latest, latest.contentHash == item.contentHash {
             return .ignoredDuplicate(latest)
-        }
-
-        if let recentSame = items.first(where: {
-            !$0.isDeleted &&
-            $0.originDeviceID == item.originDeviceID &&
-            $0.contentHash == item.contentHash &&
-            abs($0.createdAt.timeIntervalSince(item.createdAt)) < 5.0 &&
-            !Self.isExpired($0, at: now)
-        }) {
-            return .ignoredDuplicate(recentSame)
         }
 
         insert(item, replacing: existingIndex)
@@ -500,6 +625,31 @@ private struct ClipHistory {
         return updateLocalMedia(at: index, localMediaFileName: localMediaFileName, mediaByteSize: mediaByteSize, now: now)
     }
 
+    mutating func attachLocalOCRText(
+        id: UUID,
+        expectedContentHash: String,
+        recognizedText: String,
+        now: Date
+    ) -> ClipItem? {
+        guard !recognizedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              !ClipItem.isExcludedSecretText(recognizedText) else {
+            return nil
+        }
+        guard let index = items.firstIndex(where: { $0.id == id }) else { return nil }
+        let current = items[index]
+        guard !current.isDeleted,
+              !Self.isExpired(current, at: now),
+              current.kind == .image,
+              current.contentHash == expectedContentHash,
+              (current.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) else {
+            return nil
+        }
+        var updated = current
+        updated.text = recognizedText
+        items[index] = updated
+        return updated
+    }
+
     private mutating func updateLocalMedia(at index: Int, localMediaFileName: String, mediaByteSize: Int, now: Date) -> ClipItem {
         var item = items[index]
         item.localMediaFileName = localMediaFileName
@@ -517,7 +667,12 @@ private struct ClipHistory {
         return found
     }
 
-    mutating func list(limit: Int?, query: String?, pinnedOnly: Bool) -> [ClipItem] {
+    mutating func list(
+        limit: Int?,
+        query: String?,
+        pinnedOnly: Bool,
+        originDeviceID: String? = nil
+    ) -> [ClipItem] {
         let end = pinnedOnly ? pinnedCount : items.endIndex
         let maxResults = limit.flatMap { $0 > 0 ? min($0, end) : nil } ?? end
         let now = Date()
@@ -525,8 +680,9 @@ private struct ClipHistory {
         let needle = query.flatMap { query in
             query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : query.lowercased()
         }
+        let deviceFilter = originDeviceID.flatMap { $0.isEmpty ? nil : $0 }
 
-        if needle == nil && !needsExpirationCheck && !hasTombstones {
+        if needle == nil && deviceFilter == nil && !needsExpirationCheck && !hasTombstones {
             if maxResults == items.count { return items }
             if let recentPrefix, recentPrefix.count == maxResults { return recentPrefix }
             let prefix = Array(items.prefix(maxResults))
@@ -542,11 +698,16 @@ private struct ClipHistory {
         for index in 0..<end {
             let item = items[index]
             if item.isDeleted || Self.isExpired(item, at: now) { continue }
+            if let deviceFilter, item.originDeviceID != deviceFilter { continue }
             if let needle, searchFields?[index].contains(needle) != true { continue }
             result.append(item)
             if result.count == maxResults { break }
         }
         return result
+    }
+
+    func listDevices(now: Date) -> [ClipDeviceSummary] {
+        ClipDeviceSummary.summarize(from: items, now: now)
     }
 
     mutating func togglePin(id: UUID, now: Date) -> ClipItem? {

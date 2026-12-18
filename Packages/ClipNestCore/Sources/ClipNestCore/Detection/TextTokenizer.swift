@@ -63,7 +63,7 @@ public enum TextTokenizer {
     private nonisolated(unsafe) static let emailRegex = try! Regex(#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#)
     private nonisolated(unsafe) static let hexColorRegex = try! Regex(#"#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})(?![0-9A-Fa-f])"#)
     private nonisolated(unsafe) static let pathRegex = try! Regex(#"(?:~|/)[A-Za-z0-9._\-]+(?:/[A-Za-z0-9._\-]+)+"#)
-    private nonisolated(unsafe) static let structuredCodeRegex = try! Regex(#"[A-Za-z0-9]+(?:[._\-:][A-Za-z0-9]+)+|[A-Za-z]{1,8}\d{3,}[A-Za-z0-9]*|\d{4,}"#)
+    private nonisolated(unsafe) static let structuredCodeRegex = try! Regex(#"[A-Za-z0-9]+(?:[._\-:][A-Za-z0-9]+)+|[A-Za-z]+\d{3,}[A-Za-z0-9]*|\d{4,}"#)
 
     public static func supportsLineMode(for text: String) -> Bool {
         let nonEmptyLines = text.split(whereSeparator: \.isNewline).filter {
@@ -141,7 +141,12 @@ public enum TextTokenizer {
         for run in runs {
             let lower = tokens[run.lowerBound].range.lowerBound
             let upper = tokens[run.upperBound].range.upperBound
-            let slice = originalText[lower..<upper]
+            let slice: Substring
+            if lower <= upper {
+                slice = originalText[lower..<upper]
+            } else {
+                slice = Substring(tokens[run].map(\.text).joined())
+            }
             if !output.isEmpty {
                 if mode == .line {
                     output.append("\n")
@@ -335,12 +340,33 @@ public enum TextTokenizer {
         subrange: Range<String.Index>,
         into output: inout [(Range<String.Index>, TextTokenKind)]
     ) {
+        guard subrange.lowerBound < subrange.upperBound else { return }
+
         #if canImport(NaturalLanguage)
+        // Tokenize an isolated copy of `subrange` so NLTokenizer can never expand a token
+        // past `subrange` into an adjacent protected span (which would create inverted gap ranges
+        // in `finalizeTokens`) and stays O(|subrange|) even when a long string has many spans.
+        let slice = String(text[subrange])
         let tokenizer = NLTokenizer(unit: .word)
-        tokenizer.string = text
+        tokenizer.string = slice
         var wordRanges: [Range<String.Index>] = []
-        tokenizer.enumerateTokens(in: subrange) { range, _ in
-            wordRanges.append(range)
+        var sliceUTF8Cursor = slice.utf8.startIndex
+        var textUTF8Cursor = subrange.lowerBound
+        tokenizer.enumerateTokens(in: slice.startIndex..<slice.endIndex) { range, _ in
+            let clampedSliceLower = max(range.lowerBound, sliceUTF8Cursor)
+            let clampedSliceUpper = min(range.upperBound, slice.utf8.endIndex)
+            guard clampedSliceLower < clampedSliceUpper else { return true }
+            let delta = slice.utf8.distance(from: sliceUTF8Cursor, to: clampedSliceLower)
+            let length = slice.utf8.distance(from: clampedSliceLower, to: clampedSliceUpper)
+            let mappedLower = text.utf8.index(textUTF8Cursor, offsetBy: delta)
+            let mappedUpper = text.utf8.index(mappedLower, offsetBy: length)
+            sliceUTF8Cursor = clampedSliceUpper
+            textUTF8Cursor = mappedUpper
+            let safeLower = max(mappedLower, subrange.lowerBound)
+            let safeUpper = min(mappedUpper, subrange.upperBound)
+            if safeLower < safeUpper {
+                wordRanges.append(safeLower..<safeUpper)
+            }
             return true
         }
         #else
@@ -352,7 +378,10 @@ public enum TextTokenizer {
                 while idx < subrange.upperBound && (text[idx].isLetter || text[idx].isNumber) {
                     idx = text.index(after: idx)
                 }
-                wordRanges.append(start..<idx)
+                let end = min(idx, subrange.upperBound)
+                if start < end {
+                    wordRanges.append(start..<end)
+                }
             } else {
                 idx = text.index(after: idx)
             }
@@ -361,11 +390,14 @@ public enum TextTokenizer {
 
         var cursor = subrange.lowerBound
         for wordRange in wordRanges {
-            if cursor < wordRange.lowerBound {
-                appendPunctuationTokens(in: text, subrange: cursor..<wordRange.lowerBound, into: &output)
+            let safeLower = max(wordRange.lowerBound, cursor)
+            let safeUpper = min(wordRange.upperBound, subrange.upperBound)
+            guard safeLower < safeUpper else { continue }
+            if cursor < safeLower {
+                appendPunctuationTokens(in: text, subrange: cursor..<safeLower, into: &output)
             }
-            output.append((wordRange, .word))
-            cursor = wordRange.upperBound
+            output.append((safeLower..<safeUpper, .word))
+            cursor = safeUpper
         }
         if cursor < subrange.upperBound {
             appendPunctuationTokens(in: text, subrange: cursor..<subrange.upperBound, into: &output)
@@ -379,8 +411,10 @@ public enum TextTokenizer {
     ) {
         var idx = subrange.lowerBound
         while idx < subrange.upperBound {
-            let next = text.index(after: idx)
-            if !text[idx].isWhitespace {
+            let stepped = text.index(after: idx)
+            let next = stepped <= subrange.upperBound ? stepped : subrange.upperBound
+            guard next > idx else { break }
+            if !text[idx..<next].allSatisfy(\.isWhitespace) {
                 output.append((idx..<next, .punctuation))
             }
             idx = next
@@ -392,14 +426,33 @@ public enum TextTokenizer {
         in text: String
     ) -> [TextToken] {
         guard !raw.isEmpty else { return [] }
+        // Enforce strictly monotonic, non-overlapping ranges as a final invariant so
+        // gap slicing and contiguous reassembly can never trap on malformed boundaries.
+        var sanitized: [(Range<String.Index>, TextTokenKind)] = []
+        sanitized.reserveCapacity(raw.count)
+        var lastUpper = text.startIndex
+        for (range, kind) in raw {
+            let clampedLower = max(range.lowerBound, lastUpper)
+            let clampedUpper = min(range.upperBound, text.endIndex)
+            guard clampedLower < clampedUpper else { continue }
+            sanitized.append((clampedLower..<clampedUpper, kind))
+            lastUpper = clampedUpper
+        }
+        guard !sanitized.isEmpty else { return [] }
+
         var result: [TextToken] = []
-        result.reserveCapacity(raw.count)
-        for index in raw.indices {
-            let (range, kind) = raw[index]
+        result.reserveCapacity(sanitized.count)
+        for index in sanitized.indices {
+            let (range, kind) = sanitized[index]
             let hasBreak: Bool
-            if index + 1 < raw.count {
-                let gap = range.upperBound..<raw[index + 1].0.lowerBound
-                hasBreak = text[gap].contains(where: \.isNewline)
+            if index + 1 < sanitized.count {
+                let nextLower = sanitized[index + 1].0.lowerBound
+                if range.upperBound <= nextLower {
+                    let gap = range.upperBound..<nextLower
+                    hasBreak = text[gap].contains(where: \.isNewline)
+                } else {
+                    hasBreak = false
+                }
             } else {
                 hasBreak = false
             }

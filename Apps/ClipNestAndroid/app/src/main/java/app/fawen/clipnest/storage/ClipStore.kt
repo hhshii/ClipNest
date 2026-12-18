@@ -6,7 +6,16 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.builtins.ListSerializer
 import java.io.File
+import java.time.Duration
 import java.time.Instant
+import kotlin.math.abs
+
+data class ClipDeviceSummary(
+    val deviceID: String,
+    val deviceName: String,
+    val itemCount: Int,
+    val lastSeenAt: Instant
+)
 
 sealed class UpsertOutcome {
     data class Inserted(val item: ClipItem) : UpsertOutcome()
@@ -18,8 +27,11 @@ interface ClipStore {
     suspend fun list(
         limit: Int? = null,
         query: String? = null,
-        pinnedOnly: Boolean = false
+        pinnedOnly: Boolean = false,
+        originDeviceID: String? = null
     ): List<ClipItem>
+
+    suspend fun listDevices(now: Instant = Instant.now()): List<ClipDeviceSummary>
 
     suspend fun upsert(item: ClipItem): UpsertOutcome
     suspend fun togglePin(id: String): ClipItem?
@@ -45,14 +57,17 @@ class FileClipStore(
     override suspend fun list(
         limit: Int?,
         query: String?,
-        pinnedOnly: Boolean
+        pinnedOnly: Boolean,
+        originDeviceID: String?
     ): List<ClipItem> = mutex.withLock {
         ensureLoadedLocked()
         val now = Instant.now()
         val trimmedQuery = query?.trim()?.lowercase()
+        val trimmedOrigin = originDeviceID?.trim()
         val filtered = items.asSequence()
             .filter { it.canUseContent(now) }
             .filter { !pinnedOnly || it.isPinned }
+            .filter { trimmedOrigin.isNullOrEmpty() || it.originDeviceID == trimmedOrigin }
             .filter { item ->
                 if (trimmedQuery.isNullOrEmpty()) true
                 else {
@@ -70,49 +85,155 @@ class FileClipStore(
         if (limit != null && limit > 0) filtered.take(limit) else filtered
     }
 
+    private class MutableDeviceSummary(
+        val deviceID: String,
+        var deviceName: String,
+        var itemCount: Int,
+        var lastSeenAt: Instant
+    )
+
+    override suspend fun listDevices(now: Instant): List<ClipDeviceSummary> = mutex.withLock {
+        ensureLoadedLocked()
+        val map = LinkedHashMap<String, MutableDeviceSummary>()
+        for (item in items) {
+            if (!item.canUseContent(now)) continue
+            val devID = item.originDeviceID.trim()
+            if (devID.isEmpty()) continue
+            val itemTime = if (item.updatedAt.isAfter(item.createdAt)) item.updatedAt else item.createdAt
+            val current = map[devID]
+            if (current == null) {
+                map[devID] = MutableDeviceSummary(
+                    deviceID = devID,
+                    deviceName = item.originDeviceName.ifBlank { devID },
+                    itemCount = 1,
+                    lastSeenAt = itemTime
+                )
+            } else {
+                current.itemCount += 1
+                if (itemTime.isAfter(current.lastSeenAt)) {
+                    current.lastSeenAt = itemTime
+                    if (item.originDeviceName.isNotBlank()) {
+                        current.deviceName = item.originDeviceName
+                    }
+                }
+            }
+        }
+        map.values
+            .map { ClipDeviceSummary(it.deviceID, it.deviceName, it.itemCount, it.lastSeenAt) }
+            .sortedWith(
+                compareByDescending<ClipDeviceSummary> { it.lastSeenAt }
+                    .thenBy { it.deviceID }
+            )
+    }
+
     override suspend fun upsert(item: ClipItem): UpsertOutcome = mutex.withLock {
         ensureLoadedLocked()
-        if (!item.canUseContent()) {
+        val now = Instant.now()
+        if (!item.canUseContent(now)) {
             return UpsertOutcome.IgnoredDuplicate(item)
         }
 
         val byIdIndex = items.indexOfFirst { it.id.equals(item.id, ignoreCase = true) }
-        if (byIdIndex >= 0) {
+        if (byIdIndex >= 0 && items[byIdIndex].canUseContent(now)) {
             val existing = items[byIdIndex]
             return if (item.updatedAt.isAfter(existing.updatedAt)) {
-                items[byIdIndex] = item
+                // Preserve original non-empty creator metadata on same-UUID updates.
+                val preserved = item.copy(
+                    originDeviceID = existing.originDeviceID.ifBlank { item.originDeviceID },
+                    originDeviceName = existing.originDeviceName.ifBlank { item.originDeviceName }
+                )
+                items[byIdIndex] = preserved
                 persistLocked()
-                UpsertOutcome.Updated(item)
+                UpsertOutcome.Updated(preserved)
             } else {
                 UpsertOutcome.IgnoredDuplicate(existing)
             }
         }
 
-        // Deduplicate recent identical contentHash (unless distinct pinned copy)
-        val byHashIndex = items.indexOfFirst {
-            it.kind == item.kind && it.contentHash.equals(item.contentHash, ignoreCase = true)
-        }
-        if (byHashIndex >= 0) {
-            val existing = items[byHashIndex]
-            if (item.updatedAt.isAfter(existing.updatedAt)) {
-                val refreshed = existing.copy(
-                    updatedAt = item.updatedAt,
-                    originDeviceID = item.originDeviceID,
-                    originDeviceName = item.originDeviceName,
-                    remoteBlobID = existing.remoteBlobID ?: item.remoteBlobID,
-                    thumbnailData = existing.thumbnailData ?: item.thumbnailData
-                )
-                items[byHashIndex] = refreshed
-                persistLocked()
-                return UpsertOutcome.IgnoredDuplicate(refreshed)
-            }
-            return UpsertOutcome.IgnoredDuplicate(existing)
+        // 1. Deduplicate against newest visible item overall (never overwrite origin with a later device).
+        val latestIndex = findLatestVisibleIndexLocked(now)
+        if (latestIndex >= 0 &&
+            items[latestIndex].kind == item.kind &&
+            items[latestIndex].contentHash.equals(item.contentHash, ignoreCase = true)
+        ) {
+            val resolved = resolveCanonicalDuplicateLocked(latestIndex, item)
+            return UpsertOutcome.IgnoredDuplicate(resolved)
         }
 
+        // 2. Cross-device deduplication within 30s window, preserving earliest creator
+        // (`createdAt`, tie-break smaller `originDeviceID`).
+        val recentIndex = items.indexOfFirst { existing ->
+            existing.canUseContent(now) &&
+                existing.kind == item.kind &&
+                existing.contentHash.equals(item.contentHash, ignoreCase = true) &&
+                abs(Duration.between(existing.createdAt, item.createdAt).toMillis()) < RECENT_DEDUP_WINDOW_MS
+        }
+        if (recentIndex >= 0) {
+            val resolved = resolveCanonicalDuplicateLocked(recentIndex, item)
+            return UpsertOutcome.IgnoredDuplicate(resolved)
+        }
+
+        if (byIdIndex >= 0) {
+            items.removeAt(byIdIndex)
+        }
         items.add(0, item)
         enforceMaxHistoryLocked()
         persistLocked()
         UpsertOutcome.Inserted(item)
+    }
+
+    private fun findLatestVisibleIndexLocked(now: Instant): Int {
+        var bestIdx = -1
+        for (i in items.indices) {
+            val candidate = items[i]
+            if (!candidate.canUseContent(now)) continue
+            if (bestIdx < 0 || candidate.createdAt.isAfter(items[bestIdx].createdAt)) {
+                bestIdx = i
+            }
+        }
+        return bestIdx
+    }
+
+    private fun resolveCanonicalDuplicateLocked(existingIndex: Int, candidate: ClipItem): ClipItem {
+        val existing = items[existingIndex]
+        val diffMs = abs(Duration.between(existing.createdAt, candidate.createdAt).toMillis())
+        val shouldAdoptEarlierCreator =
+            diffMs < RECENT_DEDUP_WINDOW_MS && isEarlierCreator(candidate, existing)
+
+        val nextRemoteBlobID = existing.remoteBlobID ?: candidate.remoteBlobID
+        val nextThumbnail = existing.thumbnailData ?: candidate.thumbnailData
+
+        if (shouldAdoptEarlierCreator) {
+            val updated = existing.copy(
+                originDeviceID = candidate.originDeviceID.ifBlank { existing.originDeviceID },
+                originDeviceName = candidate.originDeviceName.ifBlank { existing.originDeviceName },
+                createdAt = candidate.createdAt,
+                remoteBlobID = nextRemoteBlobID,
+                thumbnailData = nextThumbnail
+            )
+            items[existingIndex] = updated
+            persistLocked()
+            return updated
+        }
+
+        if (nextRemoteBlobID != existing.remoteBlobID || nextThumbnail !== existing.thumbnailData) {
+            val enriched = existing.copy(
+                remoteBlobID = nextRemoteBlobID,
+                thumbnailData = nextThumbnail
+            )
+            items[existingIndex] = enriched
+            persistLocked()
+            return enriched
+        }
+        return existing
+    }
+
+    private fun isEarlierCreator(candidate: ClipItem, existing: ClipItem): Boolean {
+        val cmp = candidate.createdAt.compareTo(existing.createdAt)
+        if (cmp != 0) return cmp < 0
+        if (candidate.originDeviceID.isBlank()) return false
+        if (existing.originDeviceID.isBlank()) return true
+        return candidate.originDeviceID < existing.originDeviceID
     }
 
     override suspend fun togglePin(id: String): ClipItem? = mutex.withLock {
@@ -205,5 +326,9 @@ class FileClipStore(
             file.writeText(encoded, Charsets.UTF_8)
             tmp.delete()
         }
+    }
+
+    companion object {
+        const val RECENT_DEDUP_WINDOW_MS = 30_000L
     }
 }

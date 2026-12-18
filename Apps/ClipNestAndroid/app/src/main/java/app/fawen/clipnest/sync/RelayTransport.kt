@@ -27,6 +27,7 @@ import okio.ByteString.Companion.toByteString
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 enum class RelayConnectionState {
     OFF,
@@ -64,6 +65,7 @@ class RelayTransport(
     private val running = AtomicBoolean(false)
     private val reconnectAttempt = AtomicInteger(0)
     private val unansweredPings = AtomicInteger(0)
+    private val lastSeenSentAtMs = AtomicLong(0L)
 
     private val _connectionState = MutableStateFlow(RelayConnectionState.OFF)
     val connectionState: StateFlow<RelayConnectionState> = _connectionState.asStateFlow()
@@ -118,7 +120,13 @@ class RelayTransport(
         _connectionState.value = if (isReconnect) RelayConnectionState.RECONNECTING else RelayConnectionState.CONNECTING
         unansweredPings.set(0)
 
-        val wsUrl = validated.toWebSocketUrl(roomID, deviceID)
+        val sinceCursor = lastSeenSentAtMs.get().takeIf { it > 0L }
+        val wsUrl = validated.toWebSocketUrl(
+            roomID = roomID,
+            deviceID = deviceID,
+            sinceMs = sinceCursor,
+            replayLimit = DEFAULT_REPLAY_LIMIT
+        )
         val reqBuilder = Request.Builder().url(wsUrl)
         val trimmedAuth = roomAuthToken?.trim()
         if (!trimmedAuth.isNullOrEmpty()) {
@@ -170,6 +178,8 @@ class RelayTransport(
         when (frame) {
             is IncomingRelayFrame.Envelope -> {
                 reconnectAttempt.set(0)
+                val boundedSentMs = minOf(frame.envelope.sentAt.toEpochMilli(), System.currentTimeMillis())
+                lastSeenSentAtMs.updateAndGet { prev -> maxOf(prev, boundedSentMs) }
                 _incoming.tryEmit(frame.envelope)
             }
             IncomingRelayFrame.Pong -> {
@@ -225,6 +235,7 @@ class RelayTransport(
 
     companion object {
         const val PING_FRAME_TEXT = """{"type":"ping"}"""
+        const val DEFAULT_REPLAY_LIMIT = 5
 
         fun reconnectDelayMs(
             attempt: Int,

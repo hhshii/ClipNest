@@ -12,9 +12,13 @@ import android.os.Build
 import android.os.PersistableBundle
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
+import app.fawen.clipnest.detection.ContentClassifier
 import app.fawen.clipnest.model.ClipContentKind
+import app.fawen.clipnest.model.ClipItem
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
+import java.util.Locale
 
 data class ReadMediaPayload(
     val kind: ClipContentKind,
@@ -34,8 +38,8 @@ class ClipboardHelper(private val context: Context) {
     private val clipboard: ClipboardManager? =
         context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
 
-    @Volatile
-    private var lastWrittenText: String? = null
+    private val echoGuardLock = Any()
+    private val recentSelfWrites = LinkedHashMap<String, Long>(64, 0.75f, false)
 
     fun readPrimary(): ClipboardReadResult {
         val manager = clipboard ?: return ClipboardReadResult.Empty
@@ -62,13 +66,66 @@ class ClipboardHelper(private val context: Context) {
     fun readTextForAutoCapture(): String? {
         val result = readPrimary()
         if (result !is ClipboardReadResult.Text) return null
-        if (result.text == lastWrittenText) return null
+        if (isRecentSelfWriteText(result.text)) return null
         return result.text
     }
 
-    fun copyText(text: String, label: String = "ClipNest", isSensitive: Boolean = false) {
+    fun recordWrittenText(text: String, contentHash: String? = null, nowMs: Long = System.currentTimeMillis()) {
+        recordEchoKey(normalizedTextKey(text), nowMs)
+        recordEchoKey("hash:${ClipItem.computeHash(ClipContentKind.TEXT, text, null)}", nowMs)
+        val classified = ContentClassifier.classify(text)
+        if (classified.kind != ClipContentKind.TEXT) {
+            recordEchoKey("hash:${ClipItem.computeHash(classified.kind, text, null)}", nowMs)
+        }
+        if (!contentHash.isNullOrBlank()) {
+            recordEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
+        }
+    }
+
+    fun recordWrittenMedia(bytes: ByteArray, contentHash: String? = null, nowMs: Long = System.currentTimeMillis()) {
+        recordEchoKey(mediaBytesKey(bytes), nowMs)
+        recordEchoKey("hash:${ClipItem.computeHash(ClipContentKind.IMAGE, null, bytes)}", nowMs)
+        if (!contentHash.isNullOrBlank()) {
+            recordEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
+        }
+    }
+
+    fun recordWrittenHash(contentHash: String, nowMs: Long = System.currentTimeMillis()) {
+        if (contentHash.isNotBlank()) {
+            recordEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
+        }
+    }
+
+    fun isRecentSelfWriteText(text: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        return hasEchoKey(normalizedTextKey(text), nowMs)
+    }
+
+    fun isRecentSelfWriteMedia(
+        bytes: ByteArray,
+        contentHash: String? = null,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (hasEchoKey(mediaBytesKey(bytes), nowMs)) return true
+        if (hasEchoKey("hash:${ClipItem.computeHash(ClipContentKind.IMAGE, null, bytes)}", nowMs)) return true
+        if (!contentHash.isNullOrBlank() && hasEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)) {
+            return true
+        }
+        return false
+    }
+
+    fun isRecentSelfWriteHash(contentHash: String, nowMs: Long = System.currentTimeMillis()): Boolean {
+        if (contentHash.isBlank()) return false
+        return hasEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
+    }
+
+    fun copyText(
+        text: String,
+        label: String = "ClipNest",
+        isSensitive: Boolean = false,
+        contentHash: String? = null
+    ) {
         val manager = clipboard ?: return
-        lastWrittenText = text
+        recordWrittenText(text, contentHash)
         val clip = ClipData.newPlainText(label, text)
         if (isSensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             clip.description.extras = PersistableBundle().apply {
@@ -78,12 +135,56 @@ class ClipboardHelper(private val context: Context) {
         manager.setPrimaryClip(clip)
     }
 
-    fun copyMediaFile(file: File, label: String = "ClipNest Media") {
+    fun copyMediaFile(file: File, label: String = "ClipNest Media", contentHash: String? = null) {
         val manager = clipboard ?: return
+        if (!contentHash.isNullOrBlank()) {
+            recordWrittenHash(contentHash)
+        }
+        if (file.exists() && file.length() in 1L..MAX_MEDIA_BYTES.toLong()) {
+            runCatching { file.readBytes() }.getOrNull()?.let { bytes ->
+                recordWrittenMedia(bytes, contentHash)
+            }
+        }
         val authority = "${context.packageName}.fileprovider"
         val uri = FileProvider.getUriForFile(context, authority, file)
         val clip = ClipData.newUri(context.contentResolver, label, uri)
         manager.setPrimaryClip(clip)
+    }
+
+    private fun recordEchoKey(key: String, nowMs: Long) {
+        val normalized = key.trim().lowercase(Locale.US)
+        if (normalized.isEmpty()) return
+        synchronized(echoGuardLock) {
+            pruneExpiredLocked(nowMs)
+            recentSelfWrites.remove(normalized)
+            recentSelfWrites[normalized] = nowMs + ECHO_GUARD_TTL_MS
+            while (recentSelfWrites.size > ECHO_GUARD_MAX_ENTRIES) {
+                val oldestKey = recentSelfWrites.keys.firstOrNull() ?: break
+                recentSelfWrites.remove(oldestKey)
+            }
+        }
+    }
+
+    private fun hasEchoKey(key: String, nowMs: Long): Boolean {
+        val normalized = key.trim().lowercase(Locale.US)
+        if (normalized.isEmpty()) return false
+        synchronized(echoGuardLock) {
+            val expiresAt = recentSelfWrites[normalized] ?: return false
+            if (expiresAt <= nowMs) {
+                recentSelfWrites.remove(normalized)
+                return false
+            }
+            return true
+        }
+    }
+
+    private fun pruneExpiredLocked(nowMs: Long) {
+        val it = recentSelfWrites.entries.iterator()
+        while (it.hasNext()) {
+            if (it.next().value <= nowMs) {
+                it.remove()
+            }
+        }
     }
 
     fun readMediaFromUri(uri: Uri, maxBytes: Int = MAX_MEDIA_BYTES): ReadMediaPayload? {
@@ -176,5 +277,20 @@ class ClipboardHelper(private val context: Context) {
 
     companion object {
         const val MAX_MEDIA_BYTES = 16 * 1024 * 1024 // 16 MiB matching Relay SQLite cap
+        const val ECHO_GUARD_TTL_MS = 30_000L
+        const val ECHO_GUARD_MAX_ENTRIES = 64
+
+        fun normalizeClipboardText(text: String): String =
+            text.replace("\r\n", "\n").replace("\r", "\n")
+
+        fun normalizedTextKey(text: String): String =
+            "text:${sha256Hex(normalizeClipboardText(text).toByteArray(Charsets.UTF_8))}"
+
+        fun mediaBytesKey(bytes: ByteArray): String = "media:${sha256Hex(bytes)}"
+
+        private fun sha256Hex(bytes: ByteArray): String {
+            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
+            return digest.joinToString("") { "%02x".format(it) }
+        }
     }
 }

@@ -277,9 +277,11 @@ async function connectDevice(
   device: string,
   room: string = VALID_ROOM,
   auth: string = VALID_AUTH,
+  extraQuery: string = "",
 ): Promise<{ response: UpgradeResponse; socket: MockWebSocket }> {
+  const suffix = extraQuery ? `&${extraQuery}` : "";
   const req = new Request(
-    `https://relay.clipnest.test/ws?room=${encodeURIComponent(room)}&device=${encodeURIComponent(device)}`,
+    `https://relay.clipnest.test/ws?room=${encodeURIComponent(room)}&device=${encodeURIComponent(device)}${suffix}`,
     {
       method: "GET",
       headers: {
@@ -618,6 +620,118 @@ describe("clipnest-relay worker & ClipRoom", () => {
       const { socket: deviceC } = await connectDevice(env, "iphone-1");
       expect(deviceC.received).toHaveLength(0);
     });
+
+    it("supports since, limit, and replay_limit on /recent and /ws with newest-N in ASC order and clamping", async () => {
+      const { env } = createTestEnv();
+      const { socket: sender } = await connectDevice(env, "mac-1");
+
+      const timestamps: number[] = [];
+      for (let i = 1; i <= 10; i++) {
+        vi.advanceTimersByTime(1000);
+        timestamps.push(Date.now());
+        sender.send(`{"seq":${i}}`);
+      }
+      await flushMicrotasks();
+
+      // Default /recent returns all 10 in ASC order
+      const defaultRecent = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=iphone-1`,
+      )).json()) as { ok: boolean; envelopes: Array<{ seq: number }> };
+      expect(defaultRecent.envelopes.map((e) => e.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+      // /recent?limit=3 returns newest 3 in ASC order (8, 9, 10)
+      const limitedRecent = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=iphone-1&limit=3`,
+      )).json()) as { ok: boolean; envelopes: Array<{ seq: number }> };
+      expect(limitedRecent.envelopes.map((e) => e.seq)).toEqual([8, 9, 10]);
+
+      // /recent?since=<ts of #6> returns strictly newer (#7..#10)
+      const sinceRecent = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=iphone-1&since=${timestamps[5]}`,
+      )).json()) as { ok: boolean; envelopes: Array<{ seq: number }> };
+      expect(sinceRecent.envelopes.map((e) => e.seq)).toEqual([7, 8, 9, 10]);
+
+      // /recent?since=<ts of #3>&limit=2 returns newest 2 matching (#9, #10) in ASC order
+      const sinceLimited = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=iphone-1&since=${timestamps[2]}&limit=2`,
+      )).json()) as { ok: boolean; envelopes: Array<{ seq: number }> };
+      expect(sinceLimited.envelopes.map((e) => e.seq)).toEqual([9, 10]);
+
+      // Clamping: limit=0 and limit=-5 clamp to 1 (newest single item); limit=999 clamps to MAX_RECENT_ENVELOPES
+      const clampLow = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=iphone-1&limit=0`,
+      )).json()) as { ok: boolean; envelopes: Array<{ seq: number }> };
+      expect(clampLow.envelopes.map((e) => e.seq)).toEqual([10]);
+
+      const clampNeg = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=iphone-1&limit=-5`,
+      )).json()) as { ok: boolean; envelopes: Array<{ seq: number }> };
+      expect(clampNeg.envelopes.map((e) => e.seq)).toEqual([10]);
+
+      const clampHigh = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=iphone-1&limit=999`,
+      )).json()) as { ok: boolean; envelopes: Array<{ seq: number }> };
+      expect(clampHigh.envelopes.map((e) => e.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+      // Invalid params are ignored and fall back to defaults
+      const invalidParams = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=iphone-1&since=not-a-number&limit=abc`,
+      )).json()) as { ok: boolean; envelopes: Array<{ seq: number }> };
+      expect(invalidParams.envelopes.map((e) => e.seq)).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+
+      // /ws replay_limit=4 replays newest 4 in ASC order
+      const { socket: wsReplayLimit } = await connectDevice(
+        env,
+        "ipad-1",
+        VALID_ROOM,
+        VALID_AUTH,
+        "replay_limit=4",
+      );
+      expect(wsReplayLimit.received).toEqual([
+        '{"seq":7}',
+        '{"seq":8}',
+        '{"seq":9}',
+        '{"seq":10}',
+      ]);
+
+      // /ws limit=3 also works when replay_limit is omitted
+      const { socket: wsLimit } = await connectDevice(
+        env,
+        "ipad-2",
+        VALID_ROOM,
+        VALID_AUTH,
+        "limit=3",
+      );
+      expect(wsLimit.received).toEqual(['{"seq":8}', '{"seq":9}', '{"seq":10}']);
+
+      // /ws replay_limit takes precedence over limit, and combines with since
+      const { socket: wsBoth } = await connectDevice(
+        env,
+        "ipad-3",
+        VALID_ROOM,
+        VALID_AUTH,
+        `since=${timestamps[4]}&replay_limit=2&limit=9`,
+      );
+      expect(wsBoth.received).toEqual(['{"seq":9}', '{"seq":10}']);
+
+      // /ws since after latest returns 0 frames
+      const { socket: wsNone } = await connectDevice(
+        env,
+        "ipad-4",
+        VALID_ROOM,
+        VALID_AUTH,
+        `since=${timestamps[9]}`,
+      );
+      expect(wsNone.received).toHaveLength(0);
+    });
   });
 
   describe("JSON keepalive ping/pong & payload size validation", () => {
@@ -881,6 +995,71 @@ describe("clipnest-relay worker & ClipRoom", () => {
       finishPut();
       expect((await response).status).toBe(400);
       expect(deleteObject).toHaveBeenCalledTimes(1);
+    });
+
+    it("supports since, limit, and replay_limit in SQLite mode with newest-N in seq ASC order", async () => {
+      const { env } = createTestEnv({ sql });
+      const encode = (value: string) => new TextEncoder().encode(value);
+      const timestamps: number[] = [];
+
+      for (let i = 1; i <= 8; i++) {
+        vi.advanceTimersByTime(1000);
+        timestamps.push(Date.now());
+        const res = await relayRequest(env, `/publish?room=${VALID_ROOM}&device=sender`, {
+          method: "POST",
+          body: encode(`{"n":${i}}`),
+        });
+        expect(res.status).toBe(200);
+      }
+
+      // Also insert one from reader itself (must always be excluded)
+      vi.advanceTimersByTime(1000);
+      await relayRequest(env, `/publish?room=${VALID_ROOM}&device=reader`, {
+        method: "POST",
+        body: encode('{"n":999}'),
+      });
+
+      // /recent?limit=3 -> newest 3 from sender in seq ASC order
+      const rLimit = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=reader&limit=3`,
+      )).json()) as { ok: boolean; envelopes: Array<{ n: number }> };
+      expect(rLimit.envelopes.map((e) => e.n)).toEqual([6, 7, 8]);
+
+      // /recent?since=<ts of #5> -> strictly newer (#6, #7, #8)
+      const rSince = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=reader&since=${timestamps[4]}`,
+      )).json()) as { ok: boolean; envelopes: Array<{ n: number }> };
+      expect(rSince.envelopes.map((e) => e.n)).toEqual([6, 7, 8]);
+
+      // /recent?since=<ts of #2>&limit=2 -> newest 2 matching (#7, #8) in ASC order
+      const rBoth = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=reader&since=${timestamps[1]}&limit=2`,
+      )).json()) as { ok: boolean; envelopes: Array<{ n: number }> };
+      expect(rBoth.envelopes.map((e) => e.n)).toEqual([7, 8]);
+
+      // /recent?limit=0 clamps to 1
+      const rClamp = (await (await relayRequest(
+        env,
+        `/recent?room=${VALID_ROOM}&device=reader&limit=0`,
+      )).json()) as { ok: boolean; envelopes: Array<{ n: number }> };
+      expect(rClamp.envelopes.map((e) => e.n)).toEqual([8]);
+
+      // /ws?since=<ts of #4>&replay_limit=2 -> replays #7, #8 in ASC order
+      const { socket } = await connectDevice(
+        env,
+        "reader",
+        VALID_ROOM,
+        VALID_AUTH,
+        `since=${timestamps[3]}&replay_limit=2`,
+      );
+      const decoder = new TextDecoder();
+      const decodedFrames = socket.received.map((frame) =>
+        typeof frame === "string" ? frame : decoder.decode(frame),
+      );
+      expect(decodedFrames).toEqual(['{"n":7}', '{"n":8}']);
     });
   });
 

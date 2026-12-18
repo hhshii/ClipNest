@@ -11,13 +11,19 @@ import app.fawen.clipnest.model.SyncEnvelope
 import app.fawen.clipnest.model.SyncSettings
 import app.fawen.clipnest.storage.FileClipStore
 import app.fawen.clipnest.storage.MediaFileStore
+import app.fawen.clipnest.storage.UpsertOutcome
 import app.fawen.clipnest.sync.IncomingRelayFrame
 import app.fawen.clipnest.sync.LanFrameCodec
 import app.fawen.clipnest.sync.LanFrameCodecException
+import app.fawen.clipnest.sync.ReceiveSource
 import app.fawen.clipnest.sync.RelayBlobClient
 import app.fawen.clipnest.sync.RelayEndpoint
 import app.fawen.clipnest.sync.RelayTransport
 import app.fawen.clipnest.sync.SyncCoordinator
+import app.fawen.clipnest.sync.SyncDiagnosticEvent
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import okhttp3.mockwebserver.Dispatcher
@@ -36,6 +42,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
+import java.time.Instant
 import java.util.concurrent.ConcurrentHashMap
 
 class RelayAndCoordinatorTests {
@@ -349,6 +356,158 @@ class RelayAndCoordinatorTests {
         } finally {
             coordA.stop()
             coordB.stop()
+        }
+    }
+
+    @Test
+    fun fileClipStorePreservesOriginalOriginAndFiltersByDevice() = runTest {
+        val store = FileClipStore(tempFolder.newFile("origin-test.json"))
+        val t0 = Instant.now().minusSeconds(20)
+        val tPlus5s = t0.plusSeconds(5)
+        val tPlus10s = t0.plusSeconds(10)
+
+        val macItem = ClipItem(
+            kind = ClipContentKind.TEXT,
+            text = "From Mac",
+            originDeviceID = "mac-1",
+            originDeviceName = "MacBook Pro",
+            createdAt = t0,
+            updatedAt = t0
+        )
+        assertTrue(store.upsert(macItem) is UpsertOutcome.Inserted)
+
+        // Later local echo with identical contentHash must NEVER overwrite origin to local device
+        val localEcho = ClipItem(
+            kind = ClipContentKind.TEXT,
+            text = "From Mac",
+            originDeviceID = "android-local",
+            originDeviceName = "Pixel",
+            createdAt = tPlus10s,
+            updatedAt = tPlus10s
+        )
+        val echoOutcome = store.upsert(localEcho)
+        assertTrue(echoOutcome is UpsertOutcome.IgnoredDuplicate)
+        assertEquals("mac-1", (echoOutcome as UpsertOutcome.IgnoredDuplicate).existing.originDeviceID)
+
+        // Same-UUID update preserves original non-empty origin
+        val sameIdUpdate = macItem.copy(
+            originDeviceID = "hijack-dev",
+            originDeviceName = "Hijack",
+            isPinned = true,
+            updatedAt = tPlus10s
+        )
+        val updateOutcome = store.upsert(sameIdUpdate)
+        assertTrue(updateOutcome is UpsertOutcome.Updated)
+        assertEquals("mac-1", (updateOutcome as UpsertOutcome.Updated).item.originDeviceID)
+        assertEquals("MacBook Pro", updateOutcome.item.originDeviceName)
+
+        // Out-of-order cross-device dedup within 30s adopts earlier creator
+        val laterB = ClipItem(
+            kind = ClipContentKind.TEXT,
+            text = "Out of order",
+            originDeviceID = "dev-b",
+            originDeviceName = "Phone B",
+            createdAt = tPlus5s,
+            updatedAt = tPlus5s
+        )
+        assertTrue(store.upsert(laterB) is UpsertOutcome.Inserted)
+        val earlierA = ClipItem(
+            kind = ClipContentKind.TEXT,
+            text = "Out of order",
+            originDeviceID = "dev-a",
+            originDeviceName = "Mac A",
+            createdAt = t0,
+            updatedAt = t0
+        )
+        val deduped = store.upsert(earlierA)
+        assertTrue(deduped is UpsertOutcome.IgnoredDuplicate)
+        assertEquals("dev-a", (deduped as UpsertOutcome.IgnoredDuplicate).existing.originDeviceID)
+
+        // listDevices() and list(originDeviceID=...)
+        val devices = store.listDevices()
+        assertEquals(2, devices.size)
+        val macOnly = store.list(originDeviceID = "mac-1")
+        assertEquals(1, macOnly.size)
+        assertEquals("From Mac", macOnly[0].text)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun syncCoordinatorBatchesPullWithSinceAndLimitAndSuppressesEchoAndClockSkew() = runTest {
+        val published = mutableListOf<String>()
+        val recentPaths = mutableListOf<String>()
+
+        val server = MockWebServer()
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.path.orEmpty()
+                return when {
+                    path.startsWith("/recent") && request.method == "GET" -> {
+                        recentPaths.add(path)
+                        val json = """{"ok":true,"envelopes":[${published.joinToString(",")}]}"""
+                        MockResponse().setResponseCode(200).setBody(json)
+                    }
+                    else -> MockResponse().setResponseCode(404)
+                }
+            }
+        }
+        server.start()
+
+        try {
+            val baseUrl = server.url("/").toString().trimEnd('/')
+            val sharedKey = InMemoryKeyProvider()
+            val cryptoA = E2EECrypto(sharedKey)
+            val cryptoB = E2EECrypto(sharedKey)
+            val storeB = FileClipStore(tempFolder.newFile("batch-b.json"))
+            val mediaB = MediaFileStore(tempFolder.newFolder("batch-media-b"))
+            val coordB = SyncCoordinator("dev-b", "Phone B", storeB, mediaB, cryptoB)
+
+            val receivedEvents = mutableListOf<SyncDiagnosticEvent.RemoteItemReceived>()
+            val collector = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+                coordB.events.collect { ev ->
+                    if (ev is SyncDiagnosticEvent.RemoteItemReceived) {
+                        receivedEvents.add(ev)
+                    }
+                }
+            }
+
+            coordB.start(SyncSettings(isLanEnabled = false, isRelayEnabled = true, relayBaseUrl = baseUrl))
+
+            val now = Instant.now()
+            for (i in 1..4) {
+                val created = if (i == 4) now.plusSeconds(3600) else now.minusSeconds((10 - i).toLong())
+                val item = ClipItem(
+                    kind = ClipContentKind.TEXT,
+                    text = "Pull item #$i",
+                    originDeviceID = "dev-a",
+                    originDeviceName = "Mac A",
+                    createdAt = created,
+                    updatedAt = created
+                )
+                val env = cryptoA.seal(item, "dev-a").copy(sentAt = now.minusSeconds((10 - i).toLong()))
+                published.add(ClipNestJson.json.encodeToString(env))
+            }
+
+            val pulled = coordB.pullFromEnabledChannels()
+            assertEquals(4, pulled)
+            assertTrue(recentPaths.first().contains("limit=8"))
+            assertEquals(1, receivedEvents.size)
+            assertEquals("Pull item #4", receivedEvents[0].item.text)
+            assertEquals(ReceiveSource.BACKFILL, receivedEvents[0].source)
+            assertFalse(receivedEvents[0].item.createdAt.isAfter(Instant.now().plusSeconds(6)))
+
+            // Echo suppression prevents re-capturing remote-accepted content
+            val echoReport = coordB.captureLocalText("Pull item #4")
+            assertNotNull(echoReport.skippedReason)
+
+            // Subsequent pull includes since cursor
+            coordB.pullFromEnabledChannels()
+            assertTrue(recentPaths.last().contains("since="))
+
+            collector.cancel()
+            coordB.stop()
+        } finally {
+            server.shutdown()
         }
     }
 }

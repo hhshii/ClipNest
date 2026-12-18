@@ -1,4 +1,4 @@
-import type { ActionResultDTO, AppStateDTO } from "../types";
+import type { ActionResultDTO, AppStateDTO, ClipItemDTO } from "../types";
 
 interface MyGoBridge {
   call: <T = unknown>(method: string, ...args: unknown[]) => Promise<T>;
@@ -48,14 +48,38 @@ let mockState: AppStateDTO = {
   },
   settings: {
     lanEnabled: true,
-    relayEnabled: false,
-    relayURL: "",
+    relayEnabled: true,
+    relayURL: "wss://relay.example.test",
     defaultRelayURL: "",
     startOnLogin: false,
     monitoringPaused: false,
+    deviceID: "win-1",
     deviceName: "Windows 11 PC",
     platform: "windows",
   },
+  devices: [
+    {
+      deviceID: "mac-1",
+      deviceName: "MacBook Pro",
+      itemCount: 2,
+      lastSeenAt: new Date(Date.now() - 2 * 60_000).toISOString(),
+      isLocal: false,
+    },
+    {
+      deviceID: "win-1",
+      deviceName: "Windows 11 PC",
+      itemCount: 1,
+      lastSeenAt: new Date(Date.now() - 7 * 60_000).toISOString(),
+      isLocal: true,
+    },
+    {
+      deviceID: "iphone-1",
+      deviceName: "iPhone 16 Pro",
+      itemCount: 1,
+      lastSeenAt: new Date(Date.now() - 18 * 60_000).toISOString(),
+      isLocal: false,
+    },
+  ],
   items: [
     {
       id: "demo-1",
@@ -123,6 +147,29 @@ export const ClipNestAPI = {
   async getState(): Promise<AppStateDTO> {
     if (isMyGoEnv()) return callGo<AppStateDTO>("ClipNest.GetState");
     return structuredClone(mockState);
+  },
+
+  async getItems(query: string, pinnedOnly: boolean, originDeviceID: string): Promise<ClipItemDTO[]> {
+    if (isMyGoEnv()) {
+      return callGo<ClipItemDTO[]>("ClipNest.GetItems", query, pinnedOnly, originDeviceID);
+    }
+    const q = query.trim().toLowerCase();
+    return structuredClone(
+      mockState.items.filter((it) => {
+        if (pinnedOnly && !it.isPinned) return false;
+        if (originDeviceID && it.originDeviceID !== originDeviceID) return false;
+        if (q && !it.displayPreview.toLowerCase().includes(q) && !it.originDeviceName.toLowerCase().includes(q)) {
+          return false;
+        }
+        return true;
+      }),
+    );
+  },
+
+  async pullRecent(): Promise<ActionResultDTO> {
+    if (isMyGoEnv()) return callGo<ActionResultDTO>("ClipNest.PullRecent");
+    mockState.statusText = "已是最新，暂无新的远程剪贴板记录";
+    return { ok: true, message: mockState.statusText, state: structuredClone(mockState) };
   },
 
   async toggleChannel(channel: "lan" | "relay", enabled: boolean): Promise<ActionResultDTO> {

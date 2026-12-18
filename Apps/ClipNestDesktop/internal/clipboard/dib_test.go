@@ -106,8 +106,11 @@ func TestLoopGuardAndSecretExclusion(t *testing.T) {
 	if !g.ShouldIgnore(KindText, []byte("hello world")) {
 		t.Fatal("expected first identical update to be ignored")
 	}
-	if g.ShouldIgnore(KindText, []byte("hello world")) {
-		t.Fatal("expected suppression to clear after one match")
+	if !g.ShouldIgnore(KindText, []byte("hello world")) {
+		t.Fatal("expected repeated OS notification within TTL to remain suppressed")
+	}
+	if g.ShouldIgnore(KindText, []byte("different text")) {
+		t.Fatal("expected different text not to be ignored")
 	}
 
 	if !IsExcludedSecretText("  clipnest-key:AAAA  ") {

@@ -17,7 +17,19 @@ import (
 const (
 	// DefaultMaxUnpinnedItems matches Swift FileClipStore default maxUnpinnedItems.
 	DefaultMaxUnpinnedItems = 200
+
+	// CrossDeviceDedupWindow is the symmetric time window within which items
+	// sharing a ContentHash across any devices are collapsed into one canonical item.
+	CrossDeviceDedupWindow = 30 * time.Second
 )
+
+// DeviceSummary describes a known origin device present in the ClipStore.
+type DeviceSummary struct {
+	DeviceID   string    `json:"deviceID"`
+	DeviceName string    `json:"deviceName"`
+	ItemCount  int       `json:"itemCount"`
+	LastSeenAt time.Time `json:"lastSeenAt"`
+}
 
 // UpsertStatus describes the result of a ClipStore.Upsert call.
 type UpsertStatus int
@@ -40,6 +52,8 @@ type ClipStore interface {
 	UpdateLocalMedia(id string, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error)
 	AttachLocalMedia(expected model.ClipItem, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error)
 	List(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error)
+	ListFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error)
+	ListDevices() ([]DeviceSummary, error)
 	TogglePin(id string) (*model.ClipItem, error)
 	Delete(id string) error
 	PruneExpired(now time.Time, maxUnpinnedItems int) error
@@ -61,6 +75,12 @@ func newClipHistory(initial []model.ClipItem) *clipHistory {
 		key := strings.ToLower(item.ID)
 		if idx, ok := byID[key]; ok {
 			if item.UpdatedAt.Time.After(unique[idx].UpdatedAt.Time) {
+				if strings.TrimSpace(unique[idx].OriginDeviceID) != "" {
+					item.OriginDeviceID = unique[idx].OriginDeviceID
+				}
+				if strings.TrimSpace(unique[idx].OriginDeviceName) != "" {
+					item.OriginDeviceName = unique[idx].OriginDeviceName
+				}
 				unique[idx] = item
 			}
 		} else {
@@ -90,35 +110,54 @@ func (h *clipHistory) upsert(item model.ClipItem, now time.Time) UpsertOutcome {
 		if !cloned.UpdatedAt.Time.After(existing.UpdatedAt.Time) {
 			return UpsertOutcome{Status: UpsertIgnoredDuplicate, Item: existing.Clone()}
 		}
+		// Origin preservation: never let same-UUID updates clobber the original creator.
+		if strings.TrimSpace(existing.OriginDeviceID) != "" {
+			cloned.OriginDeviceID = existing.OriginDeviceID
+		}
+		if strings.TrimSpace(existing.OriginDeviceName) != "" {
+			cloned.OriginDeviceName = existing.OriginDeviceName
+		}
 		h.items[existingIdx] = cloned
 		sortItems(h.items)
 		return UpsertOutcome{Status: UpsertUpdated, Item: cloned.Clone()}
 	}
 
 	// Dedup against latest non-expired item (across pinned and unpinned)
-	var latest *model.ClipItem
+	latestIdx := -1
 	for i := range h.items {
 		if isExpired(h.items[i], now) {
 			continue
 		}
-		if latest == nil || h.items[i].CreatedAt.Time.After(latest.CreatedAt.Time) {
-			c := h.items[i]
-			latest = &c
+		if latestIdx < 0 || h.items[i].CreatedAt.Time.After(h.items[latestIdx].CreatedAt.Time) {
+			latestIdx = i
 		}
 	}
-	if latest != nil && latest.ContentHash == cloned.ContentHash {
+	if latestIdx >= 0 && h.items[latestIdx].ContentHash == cloned.ContentHash {
+		latest := h.items[latestIdx]
+		if cloned.CreatedAt.Time.Before(latest.CreatedAt.Time) {
+			merged := mergeCanonicalDuplicate(cloned, latest)
+			h.items[latestIdx] = merged
+			sortItems(h.items)
+			return UpsertOutcome{Status: UpsertUpdated, Item: merged.Clone()}
+		}
 		return UpsertOutcome{Status: UpsertIgnoredDuplicate, Item: latest.Clone()}
 	}
 
-	// Dedup same originDeviceID + contentHash within 5 seconds
+	// Cross-device dedup within 30 seconds by ContentHash.
+	// Canonical winner keeps earliest CreatedAt (tie-break: smaller OriginDeviceID).
 	for i := range h.items {
 		cur := h.items[i]
 		if isExpired(cur, now) {
 			continue
 		}
-		if cur.OriginDeviceID == cloned.OriginDeviceID &&
-			cur.ContentHash == cloned.ContentHash &&
-			math.Abs(cur.CreatedAt.Time.Sub(cloned.CreatedAt.Time).Seconds()) < 5.0 {
+		if cur.ContentHash == cloned.ContentHash &&
+			math.Abs(cur.CreatedAt.Time.Sub(cloned.CreatedAt.Time).Seconds()) < CrossDeviceDedupWindow.Seconds() {
+			if isEarlierCanonical(cloned, cur) {
+				merged := mergeCanonicalDuplicate(cloned, cur)
+				h.items[i] = merged
+				sortItems(h.items)
+				return UpsertOutcome{Status: UpsertUpdated, Item: merged.Clone()}
+			}
 			return UpsertOutcome{Status: UpsertIgnoredDuplicate, Item: cur.Clone()}
 		}
 	}
@@ -168,8 +207,9 @@ func (h *clipHistory) attachLocalMedia(expected model.ClipItem, localMediaFileNa
 	return nil
 }
 
-func (h *clipHistory) list(limit int, query string, pinnedOnly bool, now time.Time) []model.ClipItem {
+func (h *clipHistory) listFiltered(limit int, query string, pinnedOnly bool, originDeviceID string, now time.Time) []model.ClipItem {
 	needle := strings.ToLower(strings.TrimSpace(query))
+	deviceFilter := strings.TrimSpace(originDeviceID)
 	out := make([]model.ClipItem, 0, len(h.items))
 	for i := range h.items {
 		item := h.items[i]
@@ -177,6 +217,9 @@ func (h *clipHistory) list(limit int, query string, pinnedOnly bool, now time.Ti
 			break // pinned items are always sorted first
 		}
 		if !item.CanUseContent(now) {
+			continue
+		}
+		if deviceFilter != "" && !strings.EqualFold(strings.TrimSpace(item.OriginDeviceID), deviceFilter) {
 			continue
 		}
 		if needle != "" && !matchesQuery(item, needle) {
@@ -188,6 +231,89 @@ func (h *clipHistory) list(limit int, query string, pinnedOnly bool, now time.Ti
 		}
 	}
 	return out
+}
+
+func (h *clipHistory) listDevices(now time.Time) []DeviceSummary {
+	byID := make(map[string]*DeviceSummary)
+	for i := range h.items {
+		item := h.items[i]
+		if !item.CanUseContent(now) {
+			continue
+		}
+		devID := strings.TrimSpace(item.OriginDeviceID)
+		if devID == "" {
+			continue
+		}
+		key := strings.ToLower(devID)
+		seenAt := item.CreatedAt.Time.UTC()
+		if existing, ok := byID[key]; ok {
+			existing.ItemCount++
+			if seenAt.After(existing.LastSeenAt) {
+				existing.LastSeenAt = seenAt
+				if name := strings.TrimSpace(item.OriginDeviceName); name != "" {
+					existing.DeviceName = name
+				}
+			} else if existing.DeviceName == "" && strings.TrimSpace(item.OriginDeviceName) != "" {
+				existing.DeviceName = strings.TrimSpace(item.OriginDeviceName)
+			}
+		} else {
+			name := strings.TrimSpace(item.OriginDeviceName)
+			if name == "" {
+				name = devID
+			}
+			byID[key] = &DeviceSummary{
+				DeviceID:   devID,
+				DeviceName: name,
+				ItemCount:  1,
+				LastSeenAt: seenAt,
+			}
+		}
+	}
+	out := make([]DeviceSummary, 0, len(byID))
+	for _, s := range byID {
+		out = append(out, *s)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LastSeenAt.Equal(out[j].LastSeenAt) {
+			return out[i].LastSeenAt.After(out[j].LastSeenAt)
+		}
+		return out[i].DeviceID < out[j].DeviceID
+	})
+	return out
+}
+
+func isEarlierCanonical(candidate, existing model.ClipItem) bool {
+	if candidate.CreatedAt.Time.Before(existing.CreatedAt.Time) {
+		return true
+	}
+	if candidate.CreatedAt.Time.Equal(existing.CreatedAt.Time) {
+		return candidate.OriginDeviceID < existing.OriginDeviceID
+	}
+	return false
+}
+
+func mergeCanonicalDuplicate(winner, loser model.ClipItem) model.ClipItem {
+	merged := winner.Clone()
+	merged.IsPinned = winner.IsPinned || loser.IsPinned
+	if merged.LocalMediaFileName == nil && loser.LocalMediaFileName != nil {
+		v := *loser.LocalMediaFileName
+		merged.LocalMediaFileName = &v
+	}
+	if merged.RemoteBlobID == nil && loser.RemoteBlobID != nil {
+		v := *loser.RemoteBlobID
+		merged.RemoteBlobID = &v
+	}
+	if merged.MediaByteSize == nil && loser.MediaByteSize != nil {
+		v := *loser.MediaByteSize
+		merged.MediaByteSize = &v
+	}
+	if len(merged.ThumbnailData) == 0 && len(loser.ThumbnailData) > 0 {
+		merged.ThumbnailData = append([]byte(nil), loser.ThumbnailData...)
+	}
+	if loser.UpdatedAt.Time.After(merged.UpdatedAt.Time) {
+		merged.UpdatedAt = loser.UpdatedAt
+	}
+	return merged
 }
 
 func (h *clipHistory) togglePin(id string, now time.Time) *model.ClipItem {
@@ -295,9 +421,19 @@ func (s *MemoryClipStore) AttachLocalMedia(expected model.ClipItem, localMediaFi
 }
 
 func (s *MemoryClipStore) List(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error) {
+	return s.ListFiltered(limit, query, pinnedOnly, "")
+}
+
+func (s *MemoryClipStore) ListFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.history.list(limit, query, pinnedOnly, time.Now().UTC()), nil
+	return s.history.listFiltered(limit, query, pinnedOnly, originDeviceID, time.Now().UTC()), nil
+}
+
+func (s *MemoryClipStore) ListDevices() ([]DeviceSummary, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.history.listDevices(time.Now().UTC()), nil
 }
 
 func (s *MemoryClipStore) TogglePin(id string) (*model.ClipItem, error) {
@@ -394,12 +530,25 @@ func (s *FileClipStore) AttachLocalMedia(expected model.ClipItem, localMediaFile
 }
 
 func (s *FileClipStore) List(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error) {
+	return s.ListFiltered(limit, query, pinnedOnly, "")
+}
+
+func (s *FileClipStore) ListFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if err := s.reloadIfChangedLocked(); err != nil {
 		return nil, err
 	}
-	return s.history.list(limit, query, pinnedOnly, time.Now().UTC()), nil
+	return s.history.listFiltered(limit, query, pinnedOnly, originDeviceID, time.Now().UTC()), nil
+}
+
+func (s *FileClipStore) ListDevices() ([]DeviceSummary, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.reloadIfChangedLocked(); err != nil {
+		return nil, err
+	}
+	return s.history.listDevices(time.Now().UTC()), nil
 }
 
 func (s *FileClipStore) TogglePin(id string) (*model.ClipItem, error) {

@@ -14,6 +14,7 @@ export function App() {
   });
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [copiedFingerprint, setCopiedFingerprint] = useState(false);
+  const [pulling, setPulling] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -63,6 +64,17 @@ export function App() {
     }, 1400);
   }, []);
 
+  const handlePullRecent = useCallback(async () => {
+    if (pulling) return;
+    setPulling(true);
+    try {
+      const res = await ClipNestAPI.pullRecent();
+      setState(res.state);
+    } finally {
+      setPulling(false);
+    }
+  }, [pulling]);
+
   if (!state) {
     return (
       <div className="app-shell">
@@ -79,11 +91,13 @@ export function App() {
         state={state}
         showingSettings={showingSettings}
         copiedFingerprint={copiedFingerprint}
+        pulling={pulling}
         onToggleSettings={() => setShowingSettings((v) => !v)}
         onToggleMonitoring={async () => {
           const res = await ClipNestAPI.setMonitoringPaused(!state.settings.monitoringPaused);
           setState(res.state);
         }}
+        onPullRecent={() => void handlePullRecent()}
         onToggleChannel={(ch) => void handleToggleChannel(ch)}
         onCopyFingerprint={() => void handleCopyFingerprint()}
       />
@@ -135,6 +149,8 @@ export function App() {
       ) : (
         <ClipList
           items={state.items}
+          devices={state.devices ?? []}
+          localDeviceId={state.settings.deviceID}
           copiedId={copiedId}
           onCopy={(id) => void handleCopyItem(id)}
           onTogglePin={async (id) => {

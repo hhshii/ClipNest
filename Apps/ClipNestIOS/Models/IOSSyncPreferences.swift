@@ -38,6 +38,45 @@ enum ClipFilterCategory: String, CaseIterable, Identifiable, Hashable {
     }
 }
 
+enum IOSDeviceFilter: Hashable, Identifiable {
+    case all
+    case local
+    case device(id: String, name: String)
+
+    var id: String {
+        switch self {
+        case .all:
+            return "all"
+        case .local:
+            return "local"
+        case .device(let id, _):
+            return "device:\(id)"
+        }
+    }
+
+    var displayName: String {
+        switch self {
+        case .all:
+            return "全部设备"
+        case .local:
+            return "本机"
+        case .device(_, let name):
+            return name
+        }
+    }
+
+    func matches(_ item: ClipItem, localDeviceID: String) -> Bool {
+        switch self {
+        case .all:
+            return true
+        case .local:
+            return item.originDeviceID == localDeviceID
+        case .device(let id, _):
+            return item.originDeviceID == id
+        }
+    }
+}
+
 struct PickedMovieTransferable: Transferable {
     let url: URL
 

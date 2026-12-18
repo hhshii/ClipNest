@@ -57,6 +57,8 @@ type ClipNestService struct {
 	runtimeStatus      coordinator.RuntimeStatus
 	statusText         string
 	keyMismatchWarning bool
+	hasInjectedBlob    bool
+	inManualPull       bool
 	ctx                context.Context
 	cancel             context.CancelFunc
 }
@@ -101,32 +103,33 @@ func New(
 
 	ctx, cancel := context.WithCancel(context.Background())
 	svc := &ClipNestService{
-		cfgStore:   cfgStore,
-		clipStore:  clipStore,
-		mediaStore: mediaStore,
-		prefsStore: prefsStore,
-		monitor:    monitor,
-		hooks:      hooks,
-		prefs:      prefs,
-		ctx:        ctx,
-		cancel:     cancel,
+		cfgStore:        cfgStore,
+		clipStore:       clipStore,
+		mediaStore:      mediaStore,
+		prefsStore:      prefsStore,
+		monitor:         monitor,
+		hooks:           hooks,
+		prefs:           prefs,
+		hasInjectedBlob: opts.BlobClient != nil,
+		ctx:             ctx,
+		cancel:          cancel,
 	}
 
 	coord, err := coordinator.New(coordinator.Config{
-		DeviceID:             prefs.DeviceID,
-		DeviceName:           prefs.DeviceName,
-		Store:                clipStore,
-		MediaStore:           mediaStore,
-		PreferencesStore:     prefsStore,
-		Preferences:          &syncPrefs,
-		Crypto:               e2ee,
-		LANTransport:         opts.LANTransport,
-		RelayTransport:       opts.RelayTransport,
-		BlobClient:           opts.BlobClient,
-		DisableMDNS:          opts.DisableMDNS,
-		OnRemoteItemReceived: svc.handleRemoteItem,
-		OnDiagnosticEvent:    svc.handleDiagnostic,
-		OnStatusChanged:      svc.handleStatusChanged,
+		DeviceID:                       prefs.DeviceID,
+		DeviceName:                     prefs.DeviceName,
+		Store:                          clipStore,
+		MediaStore:                     mediaStore,
+		PreferencesStore:               prefsStore,
+		Preferences:                    &syncPrefs,
+		Crypto:                         e2ee,
+		LANTransport:                   opts.LANTransport,
+		RelayTransport:                 opts.RelayTransport,
+		BlobClient:                     opts.BlobClient,
+		DisableMDNS:                    opts.DisableMDNS,
+		OnRemoteItemReceivedWithSource: svc.handleRemoteItem,
+		OnDiagnosticEvent:              svc.handleDiagnostic,
+		OnStatusChanged:                svc.handleStatusChanged,
 	})
 	if err != nil {
 		cancel()
@@ -173,7 +176,75 @@ func (s *ClipNestService) Shutdown() {
 func (s *ClipNestService) GetState() AppStateDTO {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.snapshotLocked()
+	return s.snapshotLocked("")
+}
+
+// GetStateFiltered returns the UI snapshot with items filtered by optional originDeviceID.
+func (s *ClipNestService) GetStateFiltered(originDeviceID string) AppStateDTO {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snapshotLocked(originDeviceID)
+}
+
+// GetItems returns clipboard items matching optional query, pinnedOnly, and originDeviceID filters.
+func (s *ClipNestService) GetItems(query string, pinnedOnly bool, originDeviceID string) []ClipItemDTO {
+	rawItems, _ := s.coord.RecentItemsFiltered(corestore.DefaultMaxUnpinnedItems, query, pinnedOnly, originDeviceID)
+	dtos := make([]ClipItemDTO, 0, len(rawItems))
+	for _, it := range rawItems {
+		dtos = append(dtos, modelToDTO(it))
+	}
+	return dtos
+}
+
+// PullRecent manually fetches recent envelopes from Relay as a single backfill batch
+// and updates UI status with one consolidated message.
+func (s *ClipNestService) PullRecent() ActionResultDTO {
+	s.mu.Lock()
+	relayEnabled := s.prefs.RelayEnabled
+	relayURL := s.prefs.RelayURL
+	hasInjectedBlob := s.hasInjectedBlob
+	s.mu.Unlock()
+
+	if !relayEnabled && !hasInjectedBlob {
+		msg := "请先在设置中开启 Relay 加密中继"
+		s.setStatus(msg)
+		return ActionResultDTO{OK: false, Message: msg, State: s.GetState()}
+	}
+	if _, err := relay.ParseBaseURL(relayURL); err != nil && !hasInjectedBlob {
+		msg := "请先配置有效的 wss:// 或 https:// 中继地址"
+		s.setStatus(msg)
+		return ActionResultDTO{OK: false, Message: msg, State: s.GetState()}
+	}
+
+	s.mu.Lock()
+	s.inManualPull = true
+	s.mu.Unlock()
+
+	pulled, err := s.coord.PullRecent(s.ctx)
+
+	s.mu.Lock()
+	s.inManualPull = false
+	if err != nil {
+		msg := fmt.Sprintf("拉取失败：%v", err)
+		s.statusText = msg
+		state := s.snapshotLocked("")
+		s.mu.Unlock()
+		s.broadcastCurrentState()
+		return ActionResultDTO{OK: false, Message: msg, State: state}
+	}
+	s.keyMismatchWarning = false
+	var msg string
+	if len(pulled) == 0 {
+		msg = "已是最新，暂无新的远程剪贴板记录"
+	} else {
+		msg = fmt.Sprintf("已拉取 %d 条远程记录", len(pulled))
+	}
+	s.statusText = msg
+	state := s.snapshotLocked("")
+	s.mu.Unlock()
+
+	s.broadcastCurrentState()
+	return ActionResultDTO{OK: true, Message: msg, State: state}
 }
 
 // SetChannelEnabled toggles LAN or Relay immediately, persists preferences,
@@ -220,7 +291,7 @@ func (s *ClipNestService) SetChannelEnabled(channel string, enabled bool) Action
 	default:
 		s.statusText = fmt.Sprintf("%s %s · %s", action, displayName, s.activeChannelsSummaryLocked())
 	}
-	state := s.snapshotLocked()
+	state := s.snapshotLocked("")
 	s.mu.Unlock()
 
 	s.broadcastCurrentState()
@@ -246,7 +317,7 @@ func (s *ClipNestService) SetRelayURL(rawURL string) ActionResultDTO {
 	_ = s.cfgStore.SavePreferences(s.prefs)
 	s.runtimeStatus = s.coord.RuntimeStatus()
 	s.statusText = "已更新中继服务器地址并重连"
-	state := s.snapshotLocked()
+	state := s.snapshotLocked("")
 	s.mu.Unlock()
 
 	s.broadcastCurrentState()
@@ -265,7 +336,7 @@ func (s *ClipNestService) ResetRelayURL() ActionResultDTO {
 	_ = s.cfgStore.SavePreferences(s.prefs)
 	s.runtimeStatus = s.coord.RuntimeStatus()
 	s.statusText = "已恢复默认中继服务器地址"
-	state := s.snapshotLocked()
+	state := s.snapshotLocked("")
 	s.mu.Unlock()
 
 	s.broadcastCurrentState()
@@ -292,7 +363,7 @@ func (s *ClipNestService) ApplyPassphrase(passphrase string) ActionResultDTO {
 	s.keyMismatchWarning = false
 	s.runtimeStatus = s.coord.RuntimeStatus()
 	s.statusText = "已通过同步口令派生新密钥，房间指纹：" + s.coord.RoomFingerprint()
-	state := s.snapshotLocked()
+	state := s.snapshotLocked("")
 	s.mu.Unlock()
 
 	s.broadcastCurrentState()
@@ -352,7 +423,7 @@ func (s *ClipNestService) ImportSyncKey(manualKey string) ActionResultDTO {
 	s.keyMismatchWarning = false
 	s.runtimeStatus = s.coord.RuntimeStatus()
 	s.statusText = "已导入同步密钥，房间指纹：" + s.coord.RoomFingerprint()
-	state := s.snapshotLocked()
+	state := s.snapshotLocked("")
 	s.mu.Unlock()
 
 	s.broadcastCurrentState()
@@ -373,12 +444,17 @@ func (s *ClipNestService) CopyRoomFingerprint() ActionResultDTO {
 	return ActionResultDTO{OK: true, Message: msg, State: s.GetState()}
 }
 
-// CopyItem writes a history item back onto the OS clipboard for instant paste.
+// CopyItem writes a history item back onto the OS clipboard for instant paste
+// without mutating its original creator or re-pushing it to peers.
 func (s *ClipNestService) CopyItem(id string) ActionResultDTO {
 	item, ok := s.findItem(id)
 	if !ok {
 		return ActionResultDTO{OK: false, Message: "记录不存在", State: s.GetState()}
 	}
+
+	// Suppress local echo before writing to OS clipboard so this history copy
+	// is never re-captured with local origin or re-pushed.
+	s.coord.SuppressLocalEcho(item)
 
 	if s.monitor != nil {
 		req := clipboard.WriteRequest{Kind: clipboard.KindText}
@@ -558,6 +634,9 @@ func (s *ClipNestService) handleLocalClipboardEvent(ev clipboard.Event) {
 		s.setStatus(fmt.Sprintf("%s同步失败：%v", prefix, err))
 		return
 	}
+	if report.Suppressed {
+		return
+	}
 
 	s.setStatus(s.deliveryStatusText(report, prefix))
 }
@@ -580,49 +659,106 @@ func (s *ClipNestService) deliveryStatusText(report coordinator.DeliveryReport, 
 	return fmt.Sprintf("%s已保存到本地（等待通道连接）", prefix)
 }
 
-func (s *ClipNestService) handleRemoteItem(item model.ClipItem, channel model.SyncChannelKind) {
+const backfillAutoCopyMaxAge = 2 * time.Minute
+
+func (s *ClipNestService) handleRemoteItem(item model.ClipItem, channel model.SyncChannelKind, source coordinator.ReceiveSource) {
 	if !item.CanUseContent(time.Now()) {
 		return
 	}
 
-	// Write incoming synced content to local clipboard for instant paste.
+	s.mu.Lock()
+	manualPull := s.inManualPull
+	s.mu.Unlock()
+
+	shouldWrite := false
 	if s.monitor != nil && !s.monitor.IsPaused() {
-		switch item.Kind {
-		case model.KindImage:
-			if item.LocalMediaFileName != nil {
-				if full, err := s.mediaStore.ValidatedPath(*item.LocalMediaFileName); err == nil {
-					raw, _ := s.mediaStore.LoadData(*item.LocalMediaFileName)
-					_ = s.monitor.Write(clipboard.WriteRequest{
-						Kind:     clipboard.KindImage,
-						ImagePNG: raw,
-						FilePath: full,
-					})
+		switch source {
+		case coordinator.ReceiveSourceRealtime:
+			shouldWrite = true
+		case coordinator.ReceiveSourceBackfill:
+			if manualPull {
+				shouldWrite = true
+			} else {
+				// On automatic backfill (e.g. WS reconnect replay), only write to clipboard
+				// if this single newest item is fresh (<= 2m old) AND strictly newer than
+				// the latest local clip.
+				age := time.Since(item.CreatedAt.Time)
+				latestLocal := s.latestLocalCreatedAt()
+				if age <= backfillAutoCopyMaxAge && (latestLocal.IsZero() || item.CreatedAt.Time.After(latestLocal)) {
+					shouldWrite = true
 				}
-			}
-		case model.KindVideo, model.KindFile:
-			if item.LocalMediaFileName != nil {
-				if full, err := s.mediaStore.ValidatedPath(*item.LocalMediaFileName); err == nil {
-					_ = s.monitor.Write(clipboard.WriteRequest{
-						Kind:     clipboard.Kind(item.Kind),
-						FilePath: full,
-					})
-				}
-			}
-		default:
-			if item.Text != nil && *item.Text != "" {
-				_ = s.monitor.Write(clipboard.WriteRequest{
-					Kind: clipboard.KindText,
-					Text: *item.Text,
-				})
 			}
 		}
 	}
 
+	if shouldWrite {
+		s.coord.SuppressLocalEcho(item)
+		s.writeItemToClipboard(item)
+	}
+
+	if manualPull {
+		// PullRecent sets one consolidated status message and broadcasts state once.
+		return
+	}
+
 	s.mu.Lock()
 	s.keyMismatchWarning = false
-	s.statusText = fmt.Sprintf("刚经 %s 收到来自 %s", strings.ToUpper(string(channel)), item.OriginDeviceName)
+	if source == coordinator.ReceiveSourceBackfill {
+		s.statusText = fmt.Sprintf("已经 %s 同步来自 %s 的历史记录", strings.ToUpper(string(channel)), item.OriginDeviceName)
+	} else {
+		s.statusText = fmt.Sprintf("刚经 %s 收到来自 %s", strings.ToUpper(string(channel)), item.OriginDeviceName)
+	}
 	s.mu.Unlock()
 	s.broadcastCurrentState()
+}
+
+func (s *ClipNestService) writeItemToClipboard(item model.ClipItem) {
+	if s.monitor == nil {
+		return
+	}
+	switch item.Kind {
+	case model.KindImage:
+		if item.LocalMediaFileName != nil {
+			if full, err := s.mediaStore.ValidatedPath(*item.LocalMediaFileName); err == nil {
+				raw, _ := s.mediaStore.LoadData(*item.LocalMediaFileName)
+				_ = s.monitor.Write(clipboard.WriteRequest{
+					Kind:     clipboard.KindImage,
+					ImagePNG: raw,
+					FilePath: full,
+				})
+			}
+		}
+	case model.KindVideo, model.KindFile:
+		if item.LocalMediaFileName != nil {
+			if full, err := s.mediaStore.ValidatedPath(*item.LocalMediaFileName); err == nil {
+				_ = s.monitor.Write(clipboard.WriteRequest{
+					Kind:     clipboard.Kind(item.Kind),
+					FilePath: full,
+				})
+			}
+		}
+	default:
+		if item.Text != nil && *item.Text != "" {
+			_ = s.monitor.Write(clipboard.WriteRequest{
+				Kind: clipboard.KindText,
+				Text: *item.Text,
+			})
+		}
+	}
+}
+
+func (s *ClipNestService) latestLocalCreatedAt() time.Time {
+	localItems, err := s.coord.RecentItemsFiltered(0, "", false, s.prefs.DeviceID)
+	if err != nil || len(localItems) == 0 {
+		return time.Time{}
+	}
+	var latest time.Time
+	for _, it := range localItems {
+		if it.CreatedAt.Time.After(latest) {
+			latest = it.CreatedAt.Time
+		}
+	}
+	return latest
 }
 
 func (s *ClipNestService) handleDiagnostic(ev coordinator.DiagnosticEvent) {
@@ -687,11 +823,23 @@ func (s *ClipNestService) activeChannelsSummaryLocked() string {
 	return strings.Join(parts, " · ")
 }
 
-func (s *ClipNestService) snapshotLocked() AppStateDTO {
-	rawItems, _ := s.coord.RecentItems(corestore.DefaultMaxUnpinnedItems, "", false)
+func (s *ClipNestService) snapshotLocked(originDeviceID string) AppStateDTO {
+	rawItems, _ := s.coord.RecentItemsFiltered(corestore.DefaultMaxUnpinnedItems, "", false, originDeviceID)
 	dtos := make([]ClipItemDTO, 0, len(rawItems))
 	for _, it := range rawItems {
 		dtos = append(dtos, modelToDTO(it))
+	}
+
+	rawDevices, _ := s.coord.KnownDevices()
+	deviceDTOs := make([]DeviceSummaryDTO, 0, len(rawDevices))
+	for _, d := range rawDevices {
+		deviceDTOs = append(deviceDTOs, DeviceSummaryDTO{
+			DeviceID:   d.DeviceID,
+			DeviceName: d.DeviceName,
+			ItemCount:  d.ItemCount,
+			LastSeenAt: d.LastSeenAt.UTC().Format(time.RFC3339),
+			IsLocal:    strings.EqualFold(d.DeviceID, s.prefs.DeviceID),
+		})
 	}
 
 	_, relayErr := relay.ParseBaseURL(s.prefs.RelayURL)
@@ -727,7 +875,8 @@ func (s *ClipNestService) snapshotLocked() AppStateDTO {
 	}
 
 	return AppStateDTO{
-		Items: dtos,
+		Items:   dtos,
+		Devices: deviceDTOs,
 		Channels: ChannelStatusDTO{
 			LANEnabled:     s.prefs.LANEnabled,
 			LANConnected:   s.prefs.LANEnabled && s.runtimeStatus.LANConnected,
@@ -744,6 +893,7 @@ func (s *ClipNestService) snapshotLocked() AppStateDTO {
 			DefaultRelayURL:  model.DefaultRelayURLFromEnv(),
 			StartOnLogin:     s.prefs.StartOnLogin,
 			MonitoringPaused: s.prefs.MonitoringPaused,
+			DeviceID:         s.prefs.DeviceID,
 			DeviceName:       s.prefs.DeviceName,
 			Platform:         runtime.GOOS,
 		},

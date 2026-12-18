@@ -6,6 +6,11 @@ public enum SyncChannelKind: String, Codable, Hashable, Sendable, CaseIterable {
     case cloudKit
 }
 
+public enum SyncReceiveSource: String, Equatable, Hashable, Sendable {
+    case realtime
+    case backfill
+}
+
 public enum SyncTransportError: Error, Sendable {
     case notConnected
     case invalidEndpoint

@@ -30,14 +30,23 @@ final class ThumbnailSlot {
 final class IOSClipViewModel {
     private static let maxVideoBytes = 50 * 1024 * 1024
     private static let maxImageBytes = 25 * 1024 * 1024
+    private static let maxBackfillAutoWriteAge: TimeInterval = 120
+    private static let pullBatchLimit = 8
 
     var items: [ClipItem] = [] {
         didSet { rebuildDerivedCollections() }
     }
-    var searchText = ""
+    var searchText = "" {
+        didSet { rebuildDerivedCollections() }
+    }
     var selectedCategory: ClipFilterCategory = .all {
         didSet { rebuildDerivedCollections() }
     }
+    var selectedDeviceFilter: IOSDeviceFilter = .all {
+        didSet { rebuildDerivedCollections() }
+    }
+    var knownDevices: [ClipDeviceSummary] = []
+    var currentLocalPasteboardHash: String?
     var toast: ToastBanner?
     var syncPreferences: IOSSyncPreferences
     var roomFingerprint: String
@@ -57,6 +66,22 @@ final class IOSClipViewModel {
     private(set) var cachedHomeSections: [ClipTimeSection] = []
     private(set) var cachedCategoryCounts: [ClipFilterCategory: Int] = [:]
     private(set) var cachedHiddenArchiveCount: Int = 0
+    private(set) var cachedLocalItemCount: Int = 0
+
+    var localDeviceID: String { deviceID }
+    var localDeviceName: String { deviceName }
+    var remoteDevices: [ClipDeviceSummary] {
+        knownDevices.filter { $0.deviceID != deviceID }
+    }
+    var totalDeviceItemCount: Int {
+        knownDevices.isEmpty ? items.count : knownDevices.reduce(0) { $0 + $1.itemCount }
+    }
+    var localDeviceItemCount: Int {
+        knownDevices.first(where: { $0.deviceID == deviceID })?.itemCount ?? cachedLocalItemCount
+    }
+    func isLocalOrigin(_ item: ClipItem) -> Bool {
+        item.originDeviceID == deviceID
+    }
 
     var recentlyCopiedItemID: UUID? {
         copyFeedback?.itemID
@@ -86,14 +111,13 @@ final class IOSClipViewModel {
     @ObservationIgnored private var cloudKitTransport: CloudKitTransport?
     @ObservationIgnored nonisolated(unsafe) private var toastTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var copiedResetTask: Task<Void, Never>?
-    @ObservationIgnored nonisolated(unsafe) private var deferredPromotionTasks: [UUID: Task<Void, Never>] = [:]
-    @ObservationIgnored private var pendingPromotedItems: [UUID: ClipItem] = [:]
     @ObservationIgnored nonisolated(unsafe) private var statusPollTask: Task<Void, Never>?
     @ObservationIgnored nonisolated(unsafe) private var intentObserver: NSObjectProtocol?
     @ObservationIgnored nonisolated(unsafe) private var iCloudPolicyObserver: NSObjectProtocol?
     @ObservationIgnored private var lastHandledPasteboardChangeCount: Int
     @ObservationIgnored private var lastLocalUserCopyAt: Date?
     @ObservationIgnored private var isCapturingPasteboard = false
+    @ObservationIgnored private var isUnifiedPullInProgress = false
     @ObservationIgnored private var isReconnecting = false
     @ObservationIgnored private var hasStartedOnce = false
     @ObservationIgnored private var didEnterBackground = false
@@ -136,16 +160,24 @@ final class IOSClipViewModel {
 
     private func rebuildDerivedCollections() {
         var counts: [ClipFilterCategory: Int] = [
-            .all: items.count,
+            .all: 0,
             .pinned: 0,
             .text: 0,
             .link: 0,
             .media: 0,
         ]
+        var localCount = 0
         var filtered: [ClipItem] = []
         filtered.reserveCapacity(items.count)
 
         for item in items {
+            if item.originDeviceID == deviceID {
+                localCount += 1
+            }
+            guard selectedDeviceFilter.matches(item, localDeviceID: deviceID) else {
+                continue
+            }
+            counts[.all, default: 0] += 1
             if item.isPinned { counts[.pinned, default: 0] += 1 }
             switch item.kind {
             case .text, .color:
@@ -168,10 +200,11 @@ final class IOSClipViewModel {
         }
 
         let visible = Array(filtered.prefix(100))
-        let visibleIDs = visible.map(\.id)
         let hiddenCount = max(0, filtered.count - 100)
         let sections = ClipTimeSection.group(visible)
+        let visibleIDs = visible.map(\.id)
 
+        if cachedLocalItemCount != localCount { cachedLocalItemCount = localCount }
         if cachedCategoryCounts != counts { cachedCategoryCounts = counts }
         if cachedFilteredItems != filtered { cachedFilteredItems = filtered }
         if cachedVisibleHomeItems != visible { cachedVisibleHomeItems = visible }
@@ -323,9 +356,6 @@ final class IOSClipViewModel {
         statusPollTask?.cancel()
         toastTask?.cancel()
         copiedResetTask?.cancel()
-        for task in deferredPromotionTasks.values {
-            task.cancel()
-        }
     }
 
     func startIfNeeded() async {
@@ -339,9 +369,16 @@ final class IOSClipViewModel {
         guard syncPreferences.cloudKitEnabled else { return false }
         if !hasStartedOnce {
             hasStartedOnce = true
-            await startCurrentCoordinator()
+            await startCurrentCoordinator(skipInitialCloudPull: true)
         }
-        let received = await cloudKitTransport?.handleRemoteNotification() ?? false
+        guard let activeCloudKit = cloudKitTransport else { return false }
+        let report = try? await activeCloudKit.pullRecentWithReport(limit: Self.pullBatchLimit, userInitiated: false)
+        let valid = filterRemoteEnvelopes(report?.envelopes ?? []).valid
+        var batchImported = 0
+        if !valid.isEmpty {
+            batchImported = await coordinator.handleIncomingBatch(valid, via: .cloudKit, source: .backfill).count
+        }
+        let received = (report?.cloudKitCount ?? 0) > 0 || (report?.newKVSCount ?? 0) > 0 || batchImported > 0
         await reload()
         await refreshRuntimeStatus()
         if received {
@@ -383,10 +420,17 @@ final class IOSClipViewModel {
     /// BEFORE starting or reconnecting transports so Relay hot-cache replays can never overwrite it,
     /// then pushes the captured item over the freshly connected transports.
     private func runForegroundSyncSequence(shouldReconnect: Bool, startInitialCoordinator: Bool) async {
-        isCapturingPasteboard = true
+        let pendingLocal: PendingLocalPasteboard?
+        if hasUnhandledLocalPasteboardChange() {
+            isCapturingPasteboard = true
+            pendingLocal = snapshotLocalPasteboardIfChanged()
+            if pendingLocal == nil {
+                isCapturingPasteboard = false
+            }
+        } else {
+            pendingLocal = nil
+        }
         defer { isCapturingPasteboard = false }
-
-        let pendingLocal = snapshotLocalPasteboardIfChanged()
 
         if startInitialCoordinator {
             await startCurrentCoordinator()
@@ -396,6 +440,7 @@ final class IOSClipViewModel {
 
         if let pendingLocal {
             await publishPendingLocalPasteboard(pendingLocal)
+            isCapturingPasteboard = false
         }
 
         await reload()
@@ -407,6 +452,14 @@ final class IOSClipViewModel {
         selectionFeedbackCount += 1
         animate(ClipMotion.fluid) {
             selectedCategory = category
+        }
+    }
+
+    func selectDeviceFilter(_ filter: IOSDeviceFilter) {
+        guard selectedDeviceFilter != filter else { return }
+        selectionFeedbackCount += 1
+        animate(ClipMotion.fluid) {
+            selectedDeviceFilter = filter
         }
     }
 
@@ -565,96 +618,195 @@ final class IOSClipViewModel {
         return UIImage(cgImage: cg)
     }
 
+    private func filterRemoteEnvelopes(_ envelopes: [SyncEnvelope]) -> (valid: [SyncEnvelope], otherRoomCount: Int) {
+        let expectedRoom = (try? crypto.deriveRoomID())?.lowercased()
+        let myID = deviceID
+        var otherRoomCount = 0
+        let valid = envelopes.filter { env in
+            guard env.senderDeviceID != myID else { return false }
+            if let expectedRoom, env.roomID.lowercased() != expectedRoom {
+                otherRoomCount += 1
+                return false
+            }
+            return true
+        }
+        return (valid, otherRoomCount)
+    }
+
     func pullLatestFromDevices() {
         guard !isPulling else { return }
         Task {
-            let startedAt = ContinuousClock.now
-            setPulling(true)
-            defer { setPulling(false) }
-
-            let beforeIDs = Set(items.map(\.id))
-            let beforeUpdatedAt = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.updatedAt) })
-            let activeCoordinator = coordinator
-            let activeCloudKit = cloudKitTransport
-            let relayURL = syncPreferences.normalizedRelayURL
-            let roomAuth = try? crypto.deriveRoomAuthToken()
-            let roomID = try? crypto.deriveRoomID()
-            let expectedRoom = roomID?.lowercased()
-            let (doLAN, doRelay, myID) = (syncPreferences.lanEnabled, syncPreferences.relayEnabled, deviceID)
-
-            async let lanPullCount: Int = doLAN ? await activeCoordinator.pullFromLANPeers() : 0
-            async let relayPullEnvelopes: [SyncEnvelope] = {
-                guard doRelay, let relayURL, let roomAuth, let roomID,
-                      let client = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth) else { return [] }
-                return (try? await client.fetchRecentEnvelopes(roomID: roomID, deviceID: myID, roomAuthToken: roomAuth)) ?? []
-            }()
-            async let cloudPullOutcome: (envelopes: [SyncEnvelope], error: String?) = {
-                guard let activeCloudKit else { return ([], nil) }
-                do {
-                    let report = try await activeCloudKit.pullRecentWithReport(limit: 20, userInitiated: true)
-                    return (report.envelopes, report.cloudKitError)
-                } catch {
-                    return ([], error.localizedDescription)
-                }
-            }()
-
-            let (lanImportedCount, relayEnvelopes, cloudOutcome) = await (lanPullCount, relayPullEnvelopes, cloudPullOutcome)
-            let cloudPullError = cloudOutcome.error
-            var otherRoomCount = 0
-            let filterRoom: ([SyncEnvelope]) -> [SyncEnvelope] = { list in
-                list.filter { env in
-                    guard env.senderDeviceID != myID else { return false }
-                    if let expectedRoom, env.roomID.lowercased() != expectedRoom { otherRoomCount += 1; return false }
-                    return true
-                }
-            }
-            let relayValid = filterRoom(relayEnvelopes)
-            if !relayValid.isEmpty { await activeCoordinator.handleIncomingBatch(relayValid, via: .relay) }
-            let cloudValid = filterRoom(cloudOutcome.envelopes)
-            if !cloudValid.isEmpty { await activeCoordinator.handleIncomingBatch(cloudValid, via: .cloudKit) }
-
-            await reload()
-            await refreshRuntimeStatus()
-
-            // Keep the spin animation crisp without adding unnecessary waiting latency
-            let elapsed = ContinuousClock.now - startedAt
-            if elapsed < .milliseconds(260) {
-                try? await Task.sleep(for: .milliseconds(260) - elapsed)
-            }
-            let importedCount = max(
-                lanImportedCount,
-                items.filter { item in
-                    !beforeIDs.contains(item.id) || (beforeUpdatedAt[item.id].map { item.updatedAt > $0 } ?? false)
-                }.count
+            await performUnifiedPull(
+                reconnectFirst: false,
+                captureLocalFirst: false,
+                userInitiated: true
             )
+        }
+    }
 
-            if importedCount > 0 {
-                successFeedbackCount += 1
-                showToast("已拉取 \(importedCount) 条新内容", systemImage: "arrow.down", tone: .success)
-            } else if otherRoomCount > 0 {
-                warningFeedbackCount += 1
-                showToast("发现新记录，但房间指纹不一致（本机 \(roomFingerprint)）", systemImage: "exclamationmark.triangle", tone: .warning)
-            } else if let latestRemote = items.first(where: { $0.originDeviceID != deviceID }) {
-                if syncPreferences.autoWriteRemoteToPasteboard,
-                   latestRemote.kind != .video,
-                   !hasUnhandledLocalPasteboardChange() {
-                    copy(latestRemote, silent: true)
-                    successFeedbackCount += 1
-                    showToast("已是最新 · 已写入剪贴板", systemImage: "checkmark", tone: .success)
-                } else {
-                    selectionFeedbackCount += 1
-                    showToast("已是最新", systemImage: "checkmark", tone: .info)
+    private func performUnifiedPull(
+        reconnectFirst: Bool,
+        captureLocalFirst: Bool,
+        userInitiated: Bool
+    ) async {
+        guard !isPulling else { return }
+        let startedAt = ContinuousClock.now
+        setPulling(true)
+        isUnifiedPullInProgress = true
+        defer {
+            isUnifiedPullInProgress = false
+            setPulling(false)
+        }
+
+        if captureLocalFirst {
+            let pendingLocal: PendingLocalPasteboard?
+            if hasUnhandledLocalPasteboardChange() {
+                isCapturingPasteboard = true
+                pendingLocal = snapshotLocalPasteboardIfChanged()
+                if pendingLocal == nil {
+                    isCapturingPasteboard = false
                 }
-            } else if syncPreferences.lanEnabled && !syncPreferences.relayEnabled && !syncPreferences.cloudKitEnabled && !runtimeStatus.lanConnected {
-                warningFeedbackCount += 1
-                showToast("局域网暂未发现同房间设备，请确认对方已打开剪存", systemImage: "wifi.exclamationmark", tone: .warning)
-            } else if cloudPullError != nil && !syncPreferences.relayEnabled {
-                warningFeedbackCount += 1
-                showToast("iCloud 拉取失败，可在 Debug 中查看详情", systemImage: "exclamationmark.triangle", tone: .warning)
+            } else {
+                pendingLocal = nil
+            }
+            if reconnectFirst {
+                await reconnectTransports(skipInitialCloudPull: true)
+            }
+            if let pendingLocal {
+                await publishPendingLocalPasteboard(pendingLocal)
+            }
+            isCapturingPasteboard = false
+        } else if reconnectFirst {
+            await reconnectTransports(skipInitialCloudPull: true)
+        }
+
+        let beforeIDs = Set(items.map(\.id))
+        let beforeUpdatedAt = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.updatedAt) })
+        let activeCoordinator = coordinator
+        let activeCloudKit = cloudKitTransport
+        let relayURL = syncPreferences.normalizedRelayURL
+        let roomAuth = try? crypto.deriveRoomAuthToken()
+        let roomID = try? crypto.deriveRoomID()
+        let (doLAN, doRelay, myID) = (syncPreferences.lanEnabled, syncPreferences.relayEnabled, deviceID)
+        let pullLimit = Self.pullBatchLimit
+        let lanDiscoveryWait: Duration = reconnectFirst ? .milliseconds(500) : .milliseconds(350)
+        let lanResponseTimeout: Duration = reconnectFirst ? .milliseconds(700) : .milliseconds(400)
+
+        async let lanPullCount: Int = doLAN
+            ? await activeCoordinator.pullFromLANPeers(
+                discoveryWait: lanDiscoveryWait,
+                responseTimeout: lanResponseTimeout
+            )
+            : 0
+        async let relayPullEnvelopes: [SyncEnvelope] = {
+            guard doRelay, let relayURL, let roomAuth, let roomID,
+                  let client = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth) else {
+                return []
+            }
+            return (try? await client.fetchRecentEnvelopes(
+                roomID: roomID,
+                deviceID: myID,
+                roomAuthToken: roomAuth,
+                limit: pullLimit
+            )) ?? []
+        }()
+        async let cloudPullOutcome: (envelopes: [SyncEnvelope], error: String?) = {
+            guard let activeCloudKit else { return ([], nil) }
+            do {
+                let report = try await activeCloudKit.pullRecentWithReport(limit: pullLimit, userInitiated: userInitiated)
+                return (report.envelopes, report.cloudKitError)
+            } catch {
+                return ([], error.localizedDescription)
+            }
+        }()
+
+        let (lanImportedCount, relayEnvelopes, cloudOutcome) = await (lanPullCount, relayPullEnvelopes, cloudPullOutcome)
+        let cloudPullError = cloudOutcome.error
+        let relayFiltered = filterRemoteEnvelopes(relayEnvelopes)
+        let cloudFiltered = filterRemoteEnvelopes(cloudOutcome.envelopes)
+        let otherRoomCount = relayFiltered.otherRoomCount + cloudFiltered.otherRoomCount
+
+        if !relayFiltered.valid.isEmpty {
+            _ = await activeCoordinator.handleIncomingBatch(relayFiltered.valid, via: .relay, source: .backfill)
+        }
+        if !cloudFiltered.valid.isEmpty {
+            _ = await activeCoordinator.handleIncomingBatch(cloudFiltered.valid, via: .cloudKit, source: .backfill)
+        }
+
+        await reload()
+        await refreshRuntimeStatus()
+
+        // Keep the spin animation crisp without adding unnecessary waiting latency.
+        let elapsed = ContinuousClock.now - startedAt
+        if elapsed < .milliseconds(260) {
+            try? await Task.sleep(for: .milliseconds(260) - elapsed)
+        }
+
+        let newlyImportedRemote = items.filter { item in
+            item.originDeviceID != deviceID && (
+                !beforeIDs.contains(item.id)
+                || (beforeUpdatedAt[item.id].map { item.updatedAt > $0 } ?? false)
+            )
+        }
+        let importedCount = max(lanImportedCount, newlyImportedRemote.count)
+        let newestImported = newlyImportedRemote.max(by: { $0.createdAt < $1.createdAt })
+        let latestRemote = items
+            .filter { $0.originDeviceID != deviceID }
+            .max(by: { $0.createdAt < $1.createdAt })
+
+        if importedCount > 0 {
+            let sourceName = newestImported?.originDeviceName ?? latestRemote?.originDeviceName
+            let sourceSuffix: String
+            if let sourceName, !sourceName.isEmpty {
+                sourceSuffix = "（来自 \(sourceName)）"
+            } else {
+                sourceSuffix = ""
+            }
+
+            var copiedNewest = false
+            if let candidate = newestImported ?? latestRemote,
+               candidate.kind != .video,
+               shouldAutoWriteRemoteItemToPasteboard(candidate, source: .backfill, isManualPull: userInitiated) {
+                copiedNewest = await writeRemoteItemToLocalPasteboard(candidate)
+            }
+
+            successFeedbackCount += 1
+            if copiedNewest {
+                showToast(
+                    "已拉取 \(importedCount) 条\(sourceSuffix) · 最新 1 条已复制",
+                    systemImage: "arrow.down",
+                    tone: .success
+                )
+            } else {
+                showToast(
+                    "已同步 \(importedCount) 条历史\(sourceSuffix)（保留本机剪贴板）",
+                    systemImage: "arrow.down",
+                    tone: .info
+                )
+            }
+        } else if otherRoomCount > 0 {
+            warningFeedbackCount += 1
+            showToast("发现新记录，但房间指纹不一致（本机 \(roomFingerprint)）", systemImage: "exclamationmark.triangle", tone: .warning)
+        } else if let latestRemote {
+            if latestRemote.kind != .video,
+               currentLocalPasteboardHash != latestRemote.contentHash,
+               shouldAutoWriteRemoteItemToPasteboard(latestRemote, source: .backfill, isManualPull: userInitiated),
+               await writeRemoteItemToLocalPasteboard(latestRemote) {
+                successFeedbackCount += 1
+                showToast("已是最新 · 最新 1 条已复制", systemImage: "checkmark", tone: .success)
             } else {
                 selectionFeedbackCount += 1
-                showToast("暂未收到其他设备的新记录", systemImage: "tray", tone: .info)
+                showToast("已是最新", systemImage: "checkmark", tone: .info)
             }
+        } else if syncPreferences.lanEnabled && !syncPreferences.relayEnabled && !syncPreferences.cloudKitEnabled && !runtimeStatus.lanConnected {
+            warningFeedbackCount += 1
+            showToast("局域网暂未发现同房间设备，请确认对方已打开剪存", systemImage: "wifi.exclamationmark", tone: .warning)
+        } else if cloudPullError != nil && !syncPreferences.relayEnabled {
+            warningFeedbackCount += 1
+            showToast("iCloud 拉取失败，可在 Debug 中查看详情", systemImage: "exclamationmark.triangle", tone: .warning)
+        } else {
+            selectionFeedbackCount += 1
+            showToast("暂未收到其他设备的新记录", systemImage: "tray", tone: .info)
         }
     }
 
@@ -766,18 +918,21 @@ final class IOSClipViewModel {
             return
         }
 
-        UIPasteboard.general.string = text
-        markPasteboardHandled()
+        writeStringToLocalPasteboard(text)
         lastLocalUserCopyAt = Date()
         successFeedbackCount += 1
 
         guard !ClipItem.isExcludedSecretText(trimmed) else {
+            currentLocalPasteboardHash = nil
             showToast("已复制选中内容", systemImage: "checkmark", tone: .success)
             return
         }
 
         Task {
             let report = try? await coordinator.captureLocalText(text)
+            if let hash = report?.item.contentHash {
+                currentLocalPasteboardHash = hash
+            }
             await reload()
             await refreshRuntimeStatus()
             if let report, let label = formattedChannelNames(for: report) {
@@ -788,10 +943,59 @@ final class IOSClipViewModel {
         }
     }
 
+    private func writeStringToLocalPasteboard(
+        _ text: String,
+        extraOptions: [UIPasteboard.OptionsKey: Any] = [:]
+    ) {
+        var options = extraOptions
+        options[.localOnly] = true
+        UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]], options: options)
+        markPasteboardHandled()
+    }
+
+    private func writeImageToLocalPasteboard(_ image: UIImage) {
+        UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: image]], options: [.localOnly: true])
+        markPasteboardHandled()
+    }
+
+    @discardableResult
+    private func writeRemoteItemToLocalPasteboard(_ item: ClipItem) async -> Bool {
+        guard item.canUseContent() else { return false }
+        if item.kind == .image {
+            guard let url = await coordinator.ensureLocalMediaURL(for: item),
+                  let data = try? Data(contentsOf: url),
+                  let image = UIImage(data: data),
+                  item.canUseContent() else {
+                return false
+            }
+            await coordinator.suppressLocalEcho(for: item)
+            writeImageToLocalPasteboard(image)
+            currentLocalPasteboardHash = item.contentHash
+            return true
+        }
+        guard let text = item.text, !ClipItem.isExcludedSecretText(text) else { return false }
+        await coordinator.suppressLocalEcho(for: item)
+        writeStringToLocalPasteboard(text)
+        currentLocalPasteboardHash = item.contentHash
+        return true
+    }
+
     private func syncPersistedPasteboardChangeCount() {
-        if let persisted = ClipNestIntentHelper.lastHandledPasteboardChangeCount(),
-           persisted > lastHandledPasteboardChangeCount {
-            lastHandledPasteboardChangeCount = persisted
+        let currentCount = UIPasteboard.general.changeCount
+        if let persisted = ClipNestIntentHelper.lastHandledPasteboardChangeCount() {
+            if persisted > currentCount {
+                // Device reboot reset UIPasteboard.general.changeCount below the persisted watermark.
+                lastHandledPasteboardChangeCount = currentCount
+                ClipNestIntentHelper.markPasteboardChangeCountHandled(currentCount)
+                return
+            }
+            if persisted > lastHandledPasteboardChangeCount {
+                lastHandledPasteboardChangeCount = persisted
+            }
+        }
+        if currentCount < lastHandledPasteboardChangeCount {
+            lastHandledPasteboardChangeCount = currentCount
+            ClipNestIntentHelper.markPasteboardChangeCountHandled(currentCount)
         }
     }
 
@@ -811,7 +1015,11 @@ final class IOSClipViewModel {
 
     /// Guardrail ensuring incoming remote items or Relay/CloudKit replays NEVER clobber a manual local copy
     /// (such as Screenshot -> "Copy and Delete") or silently overwrite the pasteboard while inactive/backgrounded.
-    private func shouldAutoWriteRemoteItemToPasteboard(_ item: ClipItem) -> Bool {
+    private func shouldAutoWriteRemoteItemToPasteboard(
+        _ item: ClipItem,
+        source: SyncReceiveSource,
+        isManualPull: Bool = false
+    ) -> Bool {
         guard syncPreferences.autoWriteRemoteToPasteboard else { return false }
         guard UIApplication.shared.applicationState == .active else { return false }
         guard !isCapturingPasteboard, !isUploadingMedia, !isReconnecting else { return false }
@@ -819,10 +1027,18 @@ final class IOSClipViewModel {
         if let localCopyAt = lastLocalUserCopyAt, item.createdAt < localCopyAt {
             return false
         }
-        if let newestExisting = items.max(by: { $0.createdAt < $1.createdAt }),
-           newestExisting.id != item.id,
-           item.createdAt < newestExisting.createdAt {
-            return false
+        let newestExisting = items.max(by: { $0.createdAt < $1.createdAt })
+        if source == .backfill && !isManualPull {
+            guard Date().timeIntervalSince(item.createdAt) <= Self.maxBackfillAutoWriteAge else {
+                return false
+            }
+            if let newestExisting, newestExisting.id != item.id, item.createdAt <= newestExisting.createdAt {
+                return false
+            }
+        } else {
+            if let newestExisting, newestExisting.id != item.id, item.createdAt < newestExisting.createdAt {
+                return false
+            }
         }
         return true
     }
@@ -869,6 +1085,9 @@ final class IOSClipViewModel {
         switch pending {
         case .text(let text, _):
             let report = try? await coordinator.captureLocalText(text)
+            if let hash = report?.item.contentHash {
+                currentLocalPasteboardHash = hash
+            }
             await refreshRuntimeStatus()
             if let report, let label = formattedChannelNames(for: report) {
                 successFeedbackCount += 1
@@ -879,6 +1098,9 @@ final class IOSClipViewModel {
             }
         case .image(let data, let thumb, _):
             let report = try? await coordinator.captureLocalImage(data, thumbnailData: thumb, fileName: "clipboard.jpg")
+            if let hash = report?.item.contentHash {
+                currentLocalPasteboardHash = hash
+            }
             await refreshRuntimeStatus()
             if let report, let label = formattedChannelNames(for: report) {
                 successFeedbackCount += 1
@@ -1034,18 +1256,18 @@ final class IOSClipViewModel {
             showToast("导出同步密钥失败", systemImage: "exclamationmark.triangle", tone: .warning)
             return
         }
-        UIPasteboard.general.setItems(
-            [[UIPasteboard.typeAutomatic: ClipItem.syncKeyPrefix + keyBase64]],
-            options: [.expirationDate: Date().addingTimeInterval(ClipItem.syncKeyPasteboardLifetime)]
+        writeStringToLocalPasteboard(
+            ClipItem.syncKeyPrefix + keyBase64,
+            extraOptions: [.expirationDate: Date().addingTimeInterval(ClipItem.syncKeyPasteboardLifetime)]
         )
-        markPasteboardHandled()
+        currentLocalPasteboardHash = nil
         successFeedbackCount += 1
         showToast("已复制同步密钥，请在 2 分钟内到其他设备导入", systemImage: "key", tone: .success)
     }
 
     func copyRoomFingerprint() {
-        UIPasteboard.general.string = roomFingerprint
-        markPasteboardHandled()
+        writeStringToLocalPasteboard(roomFingerprint)
+        currentLocalPasteboardHash = nil
         successFeedbackCount += 1
         showToast("已复制房间指纹 \(roomFingerprint)", systemImage: "doc.on.doc", tone: .success)
     }
@@ -1169,26 +1391,22 @@ final class IOSClipViewModel {
     func reload(forSearch query: String? = nil) async {
         let requestedQuery = query ?? searchText
         guard !Task.isCancelled, requestedQuery == searchText else { return }
-        let refreshedItems = (try? await coordinator.recentItems(
+        async let fetchedItemsTask = (try? await coordinator.recentItems(
             limit: 500,
             query: requestedQuery.isEmpty ? nil : requestedQuery,
             pinnedOnly: false
         )) ?? []
+        async let fetchedDevicesTask = (try? await store.listDevices()) ?? []
+        let (refreshedItems, refreshedDevices) = await (fetchedItemsTask, fetchedDevicesTask)
         guard !Task.isCancelled else { return }
+        if knownDevices != refreshedDevices {
+            animate(ClipMotion.fluid) {
+                knownDevices = refreshedDevices
+            }
+        }
         if requestedQuery == searchText {
             let now = Date()
-            var nextItems = refreshedItems.filter { $0.canUseContent(at: now) }
-            // Keep any tile currently playing its copy-veil anchored until commitDeferredPromotion glides it to #1.
-            if !deferredPromotionTasks.isEmpty {
-                let currentByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-                for idx in nextItems.indices {
-                    let id = nextItems[idx].id
-                    if deferredPromotionTasks[id] != nil, let existing = currentByID[id] {
-                        nextItems[idx].createdAt = existing.createdAt
-                        nextItems[idx].updatedAt = existing.updatedAt
-                    }
-                }
-            }
+            let nextItems = refreshedItems.filter { $0.canUseContent(at: now) }
             if items != nextItems {
                 let transitionAnim = query != nil ? ClipMotion.fluid : ClipMotion.reorder
                 animate(transitionAnim) {
@@ -1203,42 +1421,11 @@ final class IOSClipViewModel {
     }
 
     func refresh() async {
-        isCapturingPasteboard = true
-        defer { isCapturingPasteboard = false }
-
-        let pendingLocal = snapshotLocalPasteboardIfChanged()
-        await reconnectTransports()
-        if let pendingLocal {
-            await publishPendingLocalPasteboard(pendingLocal)
-        }
-        if syncPreferences.lanEnabled {
-            _ = await coordinator.pullFromLANPeers(
-                discoveryWait: .milliseconds(500),
-                responseTimeout: .milliseconds(700)
-            )
-        }
-        if syncPreferences.relayEnabled,
-           let relayURL = syncPreferences.normalizedRelayURL,
-           let roomAuth = try? crypto.deriveRoomAuthToken(),
-           let blobClient = RelayBlobClient(relayBaseURL: relayURL, roomAuthToken: roomAuth),
-           let roomID = try? crypto.deriveRoomID(),
-           let envelopes = try? await blobClient.fetchRecentEnvelopes(
-               roomID: roomID,
-               deviceID: deviceID,
-               roomAuthToken: roomAuth
-           ) {
-            for envelope in envelopes where envelope.senderDeviceID != deviceID {
-                await coordinator.handleIncoming(envelope: envelope, via: .relay)
-            }
-        }
-        if let activeCloudKit = cloudKitTransport {
-            let cloudEnvelopes = (try? await activeCloudKit.pullRecent(limit: 20)) ?? []
-            for envelope in cloudEnvelopes where envelope.senderDeviceID != deviceID {
-                await coordinator.handleIncoming(envelope: envelope, via: .cloudKit)
-            }
-        }
-        await reload()
-        await refreshRuntimeStatus()
+        await performUnifiedPull(
+            reconnectFirst: true,
+            captureLocalFirst: true,
+            userInitiated: true
+        )
     }
 
     func refreshRuntimeStatus() async {
@@ -1288,8 +1475,8 @@ final class IOSClipViewModel {
         iCloud 最近上传: \(iCloudDiagnostics.lastUploadResult)
         iCloud 最近拉取: \(iCloudDiagnostics.lastPullResult)
         """
-        UIPasteboard.general.string = text
-        markPasteboardHandled()
+        writeStringToLocalPasteboard(text)
+        currentLocalPasteboardHash = nil
         lastLocalUserCopyAt = Date()
         successFeedbackCount += 1
         showToast("已复制调试信息", systemImage: "doc.on.doc", tone: .success)
@@ -1316,6 +1503,9 @@ final class IOSClipViewModel {
                     markPasteboardHandled(currentCount)
                     lastLocalUserCopyAt = Date()
                     let report = try? await coordinator.captureLocalText(text)
+                    if let hash = report?.item.contentHash {
+                        currentLocalPasteboardHash = hash
+                    }
                     await reload()
                     await refreshRuntimeStatus()
                     if let report, let label = formattedChannelNames(for: report) {
@@ -1342,6 +1532,9 @@ final class IOSClipViewModel {
                     showToast("正在加密推送图片…", systemImage: "lock", tone: .info)
                     let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
                     let report = try? await coordinator.captureLocalImage(data, thumbnailData: thumb, fileName: "clipboard.jpg")
+                    if let hash = report?.item.contentHash {
+                        currentLocalPasteboardHash = hash
+                    }
                     await reload()
                     await refreshRuntimeStatus()
                     if let report, let label = formattedChannelNames(for: report) {
@@ -1365,6 +1558,9 @@ final class IOSClipViewModel {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty, !ClipItem.isExcludedSecretText(trimmed) else { continue }
                 let report = try? await coordinator.captureLocalText(text)
+                if let hash = report?.item.contentHash {
+                    currentLocalPasteboardHash = hash
+                }
                 await refreshRuntimeStatus()
                 if let report, let label = formattedChannelNames(for: report) {
                     successFeedbackCount += 1
@@ -1395,10 +1591,11 @@ final class IOSClipViewModel {
     func copy(
         _ item: ClipItem,
         cleanURL: Bool = false,
-        localOnly: Bool = false,
+        localOnly: Bool = true,
         silent: Bool = false,
         showBannerToast: Bool = true
     ) {
+        _ = localOnly
         guard item.canUseContent() else { return }
         if item.kind == .image {
             Task {
@@ -1406,21 +1603,19 @@ final class IOSClipViewModel {
                    let data = try? Data(contentsOf: url),
                    let image = UIImage(data: data),
                    item.canUseContent() {
-                    UIPasteboard.general.image = image
-                    markPasteboardHandled()
+                    await coordinator.suppressLocalEcho(for: item)
+                    writeImageToLocalPasteboard(image)
+                    currentLocalPasteboardHash = item.contentHash
                     if !silent {
                         lastLocalUserCopyAt = Date()
                         markRecentlyCopied(
                             item.id,
                             title: "已复制图片",
-                            subtitle: item.formattedMediaSize ?? "已写入系统剪贴板"
+                            subtitle: item.formattedMediaSize ?? "已复制到本机剪贴板"
                         )
                         successFeedbackCount += 1
                         if showBannerToast {
-                            showToast("已复制图片", systemImage: "doc.on.doc", tone: .success)
-                        }
-                        if !localOnly {
-                            schedulePromoteAndPushAfterAnimation(item, imageData: data)
+                            showToast("已复制到本机剪贴板", systemImage: "doc.on.doc", tone: .success)
                         }
                     }
                 } else if !silent {
@@ -1434,134 +1629,49 @@ final class IOSClipViewModel {
             text = ContentClassifier.cleanTrackingParameters(from: text)
         }
         guard item.canUseContent(), !ClipItem.isExcludedSecretText(text) else { return }
-        var options: [UIPasteboard.OptionsKey: Any] = [:]
-        if localOnly {
-            options[.localOnly] = true
-        }
-        if options.isEmpty {
-            UIPasteboard.general.string = text
-        } else {
-            UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]], options: options)
-        }
-        markPasteboardHandled()
-        if !silent {
-            lastLocalUserCopyAt = Date()
-            let cardTitle = cleanURL ? "已复制净化链接" : "已复制"
-            let cardSubtitle: String?
-            if cleanURL {
-                cardSubtitle = "已移除追踪参数"
-            } else if item.kind == .url {
-                cardSubtitle = ClipFormatting.extractedHost(from: text)
-            } else if item.kind == .color {
-                cardSubtitle = text.uppercased()
-            } else {
-                cardSubtitle = "已写入系统剪贴板"
-            }
-            markRecentlyCopied(item.id, title: cardTitle, subtitle: cardSubtitle)
-            successFeedbackCount += 1
-            if showBannerToast {
-                showToast(cleanURL ? "已复制净化链接" : "已复制到剪贴板", systemImage: "doc.on.doc", tone: .success)
-            }
-            if !localOnly {
-                let updatedText = cleanURL ? text : item.text
-                schedulePromoteAndPushAfterAnimation(item, overrideText: updatedText)
-            }
-        }
-    }
-
-    /// Automatically pushes the copied item to all connected devices right away,
-    /// and smoothly slides the tile to position #1 only AFTER the full-card
-    /// bottom-up -> top-down copy animation has completely finished.
-    private func schedulePromoteAndPushAfterAnimation(
-        _ item: ClipItem,
-        overrideText: String? = nil,
-        imageData: Data? = nil
-    ) {
-        let now = Date()
-        let nextUpdatedAt = max(now, item.updatedAt.addingTimeInterval(1.1))
-        let nextCreatedAt = max(now, (items.map(\.createdAt).max() ?? now).addingTimeInterval(0.05))
-
-        var promoted = item
-        if let overrideText {
-            promoted.text = overrideText
-            promoted.contentHash = ClipItem.computeHash(kind: promoted.kind, text: overrideText, payloadData: promoted.payloadData)
-        }
-        promoted.createdAt = nextCreatedAt
-        promoted.updatedAt = nextUpdatedAt
-        promoted.originDeviceID = deviceID
-        promoted.originDeviceName = deviceName
-
-        // 1. Immediately push/sync to other devices in the background (no UI jump yet).
+        let finalText = text
         Task {
-            if promoted.kind == .image, promoted.remoteBlobID == nil, let imageData {
-                if imageData.count <= SyncCoordinator.inlineRelayThresholdBytes {
-                    var wirePromoted = promoted
-                    wirePromoted.payloadData = imageData
-                    _ = try? await coordinator.captureLocalItem(wirePromoted)
+            await coordinator.suppressLocalEcho(for: item)
+            if cleanURL && finalText != item.text {
+                let cleanedHash = ClipItem.computeHash(kind: item.kind, text: finalText, payloadData: nil)
+                await coordinator.suppressLocalEcho(contentHash: cleanedHash, normalizedText: finalText)
+            }
+            guard item.canUseContent() else { return }
+            writeStringToLocalPasteboard(finalText)
+            currentLocalPasteboardHash = item.contentHash
+            if !silent {
+                lastLocalUserCopyAt = Date()
+                let cardTitle = cleanURL ? "已复制净化链接" : "已复制"
+                let cardSubtitle: String?
+                if cleanURL {
+                    cardSubtitle = "已移除追踪参数"
+                } else if item.kind == .url {
+                    cardSubtitle = ClipFormatting.extractedHost(from: finalText)
+                } else if item.kind == .color {
+                    cardSubtitle = finalText.uppercased()
                 } else {
-                    let thumb = promoted.thumbnailData ?? UIImage(data: imageData).flatMap { Self.thumbnailJPEGData(from: $0, maxDimension: 240) }
-                    _ = try? await coordinator.captureLocalImage(
-                        imageData,
-                        thumbnailData: thumb,
-                        fileName: promoted.mediaFileName ?? "clipboard.jpg",
-                        mimeType: promoted.mediaMimeType ?? "image/jpeg"
-                    )
-                    try? await store.delete(id: promoted.id)
+                    cardSubtitle = "已复制到本机剪贴板"
                 }
-            } else {
-                _ = try? await coordinator.captureLocalItem(promoted)
-            }
-            WidgetCenter.shared.reloadAllTimelines()
-            await refreshRuntimeStatus()
-        }
-
-        // 2. If another card was mid-veil when the user rapidly tapped this card,
-        //    promote that previous card smoothly as soon as its veil finishes draining (~320ms),
-        //    while this card waits for its full rise + hold + drain (~1240ms) before gliding to #1.
-        for (otherID, existingTask) in deferredPromotionTasks where otherID != promoted.id {
-            existingTask.cancel()
-            if let otherPromoted = pendingPromotedItems[otherID] {
-                deferredPromotionTasks[otherID] = Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(320))
-                    guard !Task.isCancelled, let self else { return }
-                    self.commitDeferredPromotion(otherPromoted)
+                markRecentlyCopied(item.id, title: cardTitle, subtitle: cardSubtitle)
+                successFeedbackCount += 1
+                if showBannerToast {
+                    showToast(cleanURL ? "已复制净化链接" : "已复制到本机剪贴板", systemImage: "doc.on.doc", tone: .success)
                 }
             }
         }
-
-        deferredPromotionTasks[promoted.id]?.cancel()
-        pendingPromotedItems[promoted.id] = promoted
-        deferredPromotionTasks[promoted.id] = Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(1240))
-            guard !Task.isCancelled, let self else { return }
-            self.commitDeferredPromotion(promoted)
-        }
     }
 
-    private func commitDeferredPromotion(_ promoted: ClipItem) {
-        deferredPromotionTasks.removeValue(forKey: promoted.id)
-        pendingPromotedItems.removeValue(forKey: promoted.id)
-        if let idx = items.firstIndex(where: { $0.id == promoted.id }) {
-            var next = items
-            var merged = promoted
-            // Preserve any pin change that occurred while the copy veil was animating.
-            merged.isPinned = next[idx].isPinned
-            next[idx] = merged
-            animate(ClipMotion.reorder) {
-                items = next
-            }
-        } else {
-            Task { await reload() }
-        }
-    }
-
-    func copyText(_ text: String, toastMessage: String = "已复制到剪贴板") {
+    func copyText(_ text: String, toastMessage: String = "已复制到本机剪贴板") {
         guard !text.isEmpty, !ClipItem.isExcludedSecretText(text) else { return }
-        UIPasteboard.general.string = text
-        markPasteboardHandled()
-        lastLocalUserCopyAt = Date()
-        successFeedbackCount += 1
-        showToast(toastMessage, systemImage: "doc.on.doc", tone: .success)
+        let hash = ClipItem.computeHash(kind: .text, text: text, payloadData: nil)
+        Task {
+            await coordinator.suppressLocalEcho(contentHash: hash, normalizedText: text)
+            writeStringToLocalPasteboard(text)
+            currentLocalPasteboardHash = nil
+            lastLocalUserCopyAt = Date()
+            successFeedbackCount += 1
+            showToast(toastMessage, systemImage: "doc.on.doc", tone: .success)
+        }
     }
 
     private func markRecentlyCopied(_ itemID: UUID, title: String, subtitle: String?) {
@@ -1604,9 +1714,7 @@ final class IOSClipViewModel {
         guard item.canUseContent() else { return }
         selectionFeedbackCount += 1
 
-        // Cancel any in-flight feedback/promotion for the deleted item and animate it out immediately.
-        deferredPromotionTasks.removeValue(forKey: item.id)?.cancel()
-        pendingPromotedItems.removeValue(forKey: item.id)
+        // Cancel any in-flight feedback for the deleted item and animate it out immediately.
         if copyFeedback?.itemID == item.id {
             copiedResetTask?.cancel()
             animate(ClipMotion.gentle) {
@@ -1640,15 +1748,23 @@ final class IOSClipViewModel {
 
     // MARK: - Private Coordinator & Helpers
 
-    private func reconnectTransports() async {
+    private func reconnectTransports(skipInitialCloudPull: Bool = false) async {
         // When running in iCloud-only mode, keep the existing CloudKitTransport alive so we preserve
         // KVS notifications and upload/pull diagnostics instead of tearing it down on every foreground resume.
         if !syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled,
            let activeCloudKit = cloudKitTransport,
            await activeCloudKit.isAvailable() {
-            _ = try? await activeCloudKit.pullRecentWithReport(limit: 20)
-            await reload()
-            await refreshRuntimeStatus()
+            if !skipInitialCloudPull {
+                if let report = try? await activeCloudKit.pullRecentWithReport(limit: Self.pullBatchLimit, userInitiated: false),
+                   !report.envelopes.isEmpty {
+                    let valid = filterRemoteEnvelopes(report.envelopes).valid
+                    if !valid.isEmpty {
+                        _ = await coordinator.handleIncomingBatch(valid, via: .cloudKit, source: .backfill)
+                    }
+                }
+                await reload()
+                await refreshRuntimeStatus()
+            }
             return
         }
         isReconnecting = true
@@ -1665,7 +1781,7 @@ final class IOSClipViewModel {
         coordinator = next
         cloudKitTransport = nextCloudKit
         await previous.stop()
-        await startCurrentCoordinator()
+        await startCurrentCoordinator(skipInitialCloudPull: skipInitialCloudPull)
     }
 
     private func restartCoordinator(
@@ -1705,11 +1821,11 @@ final class IOSClipViewModel {
         }
     }
 
-    private func startCurrentCoordinator() async {
+    private func startCurrentCoordinator(skipInitialCloudPull: Bool = false) async {
         let activeCoordinator = coordinator
         let activeCloudKit = cloudKitTransport
-        await activeCoordinator.setOnRemoteItemReceived { [weak self] item, channel in
-            await self?.handleRemoteItem(item, via: channel)
+        await activeCoordinator.setOnRemoteItemReceivedWithSource { [weak self] item, channel, source in
+            await self?.handleRemoteItem(item, via: channel, source: source)
         }
         await activeCoordinator.setOnDiagnosticEvent { [weak self] event in
             await self?.handleDiagnosticEvent(event)
@@ -1727,11 +1843,16 @@ final class IOSClipViewModel {
             }
         }
         await activeCoordinator.start()
-        if let activeCloudKit {
+        if let activeCloudKit, !skipInitialCloudPull {
             Task { [weak self] in
-                _ = try? await activeCloudKit.pullRecent(limit: 20)
-                await self?.reload()
-                await self?.refreshRuntimeStatus()
+                guard let self else { return }
+                let envelopes = (try? await activeCloudKit.pullRecent(limit: Self.pullBatchLimit, userInitiated: false)) ?? []
+                let valid = self.filterRemoteEnvelopes(envelopes).valid
+                if !valid.isEmpty {
+                    _ = await activeCoordinator.handleIncomingBatch(valid, via: .cloudKit, source: .backfill)
+                }
+                await self.reload()
+                await self.refreshRuntimeStatus()
             }
         }
     }
@@ -1746,15 +1867,17 @@ final class IOSClipViewModel {
             await reload()
             guard let item = items.first(where: { $0.id == itemID }), item.canUseContent(),
                   item.localMediaFileName == localFileName else { return }
-            // Only overwrite the system pasteboard if this downloaded media is still the latest item
-            // and the user does not have a newer manual local copy on the pasteboard.
-            if shouldAutoWriteRemoteItemToPasteboard(item),
-               items.first?.id == itemID,
+            // Only overwrite the system pasteboard if this downloaded media is the newest item by createdAt
+            // (never `items.first`, which could be a pinned item) and the user does not have an unhandled local copy.
+            let newestItemID = items.max(by: { $0.createdAt < $1.createdAt })?.id
+            if newestItemID == itemID,
+               shouldAutoWriteRemoteItemToPasteboard(item, source: .backfill),
                let data = mediaStore.loadData(fileName: localFileName),
                let image = UIImage(data: data),
                item.canUseContent() {
-                UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: image]], options: [.localOnly: true])
-                markPasteboardHandled()
+                await coordinator.suppressLocalEcho(for: item)
+                writeImageToLocalPasteboard(image)
+                currentLocalPasteboardHash = item.contentHash
             }
             guard item.canUseContent() else { return }
             successFeedbackCount += 1
@@ -1762,14 +1885,30 @@ final class IOSClipViewModel {
         case .mediaTransferFailed(_, let reason):
             warningFeedbackCount += 1
             showToast("媒体同步失败：\(reason)", systemImage: "exclamationmark.triangle", tone: .warning)
+        case .ocrCompleted:
+            await reload()
         }
     }
 
-    private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind) async {
+    private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind, source: SyncReceiveSource) async {
+        if item.isDeleted {
+            if !isUnifiedPullInProgress {
+                await reload()
+                await refreshRuntimeStatus()
+            }
+            return
+        }
         guard item.canUseContent() else { return }
         setKeyMismatchWarning(false)
+
+        // During a unified pull, suppress per-item toasts and pasteboard writes;
+        // performUnifiedPull emits ONE consolidated summary toast and writes only the single newest item.
+        if isUnifiedPullInProgress && source == .backfill {
+            return
+        }
+
         let ch = channelDisplayName(channel)
-        let canAutoWrite = shouldAutoWriteRemoteItemToPasteboard(item)
+        let canAutoWrite = shouldAutoWriteRemoteItemToPasteboard(item, source: source)
 
         if item.kind == .video {
             successFeedbackCount += 1
@@ -1780,8 +1919,9 @@ final class IOSClipViewModel {
                let image = UIImage(data: data),
                item.canUseContent() {
                 if canAutoWrite {
-                    UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: image]], options: [.localOnly: true])
-                    markPasteboardHandled()
+                    await coordinator.suppressLocalEcho(for: item)
+                    writeImageToLocalPasteboard(image)
+                    currentLocalPasteboardHash = item.contentHash
                     successFeedbackCount += 1
                     showToast("已接收图片并写入剪贴板（\(ch)）", systemImage: "photo", tone: .success)
                 } else {
@@ -1793,8 +1933,9 @@ final class IOSClipViewModel {
             }
         } else if let text = item.text {
             if canAutoWrite {
-                UIPasteboard.general.setItems([[UIPasteboard.typeAutomatic: text]], options: [.localOnly: true])
-                markPasteboardHandled()
+                await coordinator.suppressLocalEcho(for: item)
+                writeStringToLocalPasteboard(text)
+                currentLocalPasteboardHash = item.contentHash
                 successFeedbackCount += 1
                 showToast("已同步来自 \(item.originDeviceName)（\(ch)）", systemImage: "arrow.down", tone: .success)
             } else if syncPreferences.autoWriteRemoteToPasteboard {

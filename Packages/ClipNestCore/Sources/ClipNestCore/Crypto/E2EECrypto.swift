@@ -513,7 +513,7 @@ public struct E2EECrypto: Sendable {
         return decoder
     }
 
-    public func seal(item: ClipItem, senderDeviceID: String) throws -> SyncEnvelope {
+    public func seal(item: ClipItem, senderDeviceID: String, isBackfill: Bool? = nil) throws -> SyncEnvelope {
         let bundle = try derivedBundle()
         let plaintext = try Self.makeISOEncoder().encode(item)
 
@@ -532,7 +532,8 @@ public struct E2EECrypto: Sendable {
             version: SyncEnvelope.currentVersion,
             roomID: bundle.roomID,
             senderDeviceID: senderDeviceID,
-            ciphertext: combined
+            ciphertext: combined,
+            isBackfill: isBackfill
         )
     }
 

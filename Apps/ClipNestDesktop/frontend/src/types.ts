@@ -19,6 +19,14 @@ export interface ClipItemDTO {
   expiresAt?: string;
 }
 
+export interface DeviceSummaryDTO {
+  deviceID: string;
+  deviceName: string;
+  itemCount: number;
+  lastSeenAt: string;
+  isLocal: boolean;
+}
+
 export interface ChannelStatusDTO {
   lanEnabled: boolean;
   lanConnected: boolean;
@@ -36,12 +44,14 @@ export interface SettingsDTO {
   defaultRelayURL: string;
   startOnLogin: boolean;
   monitoringPaused: boolean;
+  deviceID: string;
   deviceName: string;
   platform: string;
 }
 
 export interface AppStateDTO {
   items: ClipItemDTO[];
+  devices: DeviceSummaryDTO[];
   channels: ChannelStatusDTO;
   settings: SettingsDTO;
   roomFingerprint: string;
