@@ -661,6 +661,7 @@ final class ShareViewController: UIViewController {
                     cloudItem.remoteBlobID = nil
                     cloudItem.payloadData = compactData
                     cloudItem.mediaByteSize = compactData.count
+                    cloudItem.contentHash = ClipItem.computeHash(kind: kind, text: cloudItem.text, payloadData: compactData)
                     kvsEnvelope = cloudItem.canUseContent()
                         ? (try? crypto.seal(item: cloudItem, senderDeviceID: deviceID))
                         : nil

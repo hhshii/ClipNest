@@ -256,6 +256,9 @@ struct SaveClipboardIntent: AppIntent {
                     ckItem.remoteBlobID = nil
                     ckItem.payloadData = ckData
                     ckItem.mediaByteSize = ckData.count
+                    if ckData.count != jpeg.count || ckData != jpeg {
+                        ckItem.contentHash = ClipItem.computeHash(kind: .image, text: ckItem.text, payloadData: ckData)
+                    }
                     ckEnvelopeToPublish = try? crypto.seal(item: ckItem, senderDeviceID: deviceID)
                 }
 
@@ -270,6 +273,7 @@ struct SaveClipboardIntent: AppIntent {
                     kvsItem.remoteBlobID = nil
                     kvsItem.payloadData = compactData
                     kvsItem.mediaByteSize = compactData.count
+                    kvsItem.contentHash = ClipItem.computeHash(kind: .image, text: kvsItem.text, payloadData: compactData)
                     if let kvsEnvelope = try? crypto.seal(item: kvsItem, senderDeviceID: deviceID) {
                         kvsSynced = CloudKitTransport.publishEnvelopeToKVS(
                             kvsEnvelope,
