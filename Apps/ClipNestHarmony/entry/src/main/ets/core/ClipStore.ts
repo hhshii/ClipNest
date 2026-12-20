@@ -3,9 +3,11 @@ import {
   ClipItem,
   cloneClipItem,
   deserializeClipItemJSON,
+  isDeletedClipItem,
   isExcludedSecretText,
   serializeClipItemJSON,
 } from './ClipItem';
+import { compareHLCTimestamps, HybridLogicalClock } from './HybridLogicalClock';
 
 export type UpsertOutcomeKind = 'inserted' | 'updated' | 'ignoredDuplicate';
 
@@ -43,24 +45,21 @@ export interface ClipStore {
     originDeviceID?: string
   ): Promise<ClipItem[]>;
   listDevices(now?: Date): Promise<ClipDeviceSummary[]>;
+  item(id: string, includeDeleted?: boolean, now?: Date): Promise<ClipItem | undefined>;
   togglePin(id: string, now?: Date): Promise<ClipItem | undefined>;
-  delete(id: string): Promise<void>;
+  delete(id: string, now?: Date): Promise<void>;
   pruneExpired(now?: Date, maxUnpinnedItems?: number): Promise<void>;
 }
 
 /**
- * In-memory clip history store with cross-device deduplication & origin preservation:
- * - Rejects excluded secret strings (`clipnest-key:...`) & expired items
- * - Deduplicates by UUID (updating only when `updatedAt` is strictly newer while preserving original non-empty origin),
- *   by newest `contentHash`, and across all devices by `contentHash` within a 30-second window (preserving earliest creator)
- * - Orders pinned items first, then descending by `createdAt`
- * - Supports full-text search across `text`, `tags`, and `originDeviceName`, plus `originDeviceID` filtering
- * - Supports JSON snapshot export/import for `@kit.ArkData` persistence
+ * In-memory clip history store with cross-device deduplication, HLC/tombstone convergence & origin preservation.
  */
 export class InMemoryClipStore implements ClipStore {
   static readonly RECENT_DEDUP_WINDOW_MS: number = 30_000;
+  static readonly TOMBSTONE_RETENTION_MS: number = 7 * 24 * 60 * 60 * 1000;
   private items: ClipItem[] = [];
   private readonly maxUnpinnedItems: number;
+  private readonly clock: HybridLogicalClock = new HybridLogicalClock('harmony-store');
   private onMutated?: (items: ClipItem[]) => Promise<void> | void;
 
   constructor(initialItems: ClipItem[] = [], maxUnpinnedItems: number = 200) {
@@ -76,12 +75,18 @@ export class InMemoryClipStore implements ClipStore {
     const byId = new Map<string, ClipItem>();
     for (let i = 0; i < rawItems.length; i++) {
       const candidate = rawItems[i];
-      if (candidate.text !== undefined && isExcludedSecretText(candidate.text)) {
+      if (
+        !isDeletedClipItem(candidate) &&
+        candidate.text !== undefined &&
+        isExcludedSecretText(candidate.text)
+      ) {
         continue;
       }
-      const existing = byId.get(candidate.id);
-      if (!existing || candidate.updatedAt.getTime() > existing.updatedAt.getTime()) {
-        byId.set(candidate.id, cloneClipItem(candidate));
+      const key = candidate.id.toLowerCase();
+      const existing = byId.get(key);
+      if (!existing || isNewerClipItem(candidate, existing)) {
+        const saved = existing ? preserveOrigin(existing, candidate) : cloneClipItem(candidate);
+        byId.set(key, saved);
       }
     }
     const list: ClipItem[] = [];
@@ -122,52 +127,85 @@ export class InMemoryClipStore implements ClipStore {
   }
 
   async upsert(item: ClipItem, now: Date = new Date()): Promise<UpsertOutcome> {
-    if (!canUseContent(item, now)) {
+    if (!isDeletedClipItem(item) && !canUseContent(item, now)) {
       return { kind: 'ignoredDuplicate', item: cloneClipItem(item) };
     }
 
-    const existingIdx = this.items.findIndex((it) => it.id === item.id);
-    if (existingIdx >= 0 && !isExpired(this.items[existingIdx], now)) {
+    if (item.hlcTimestamp && item.hlcTimestamp.length > 0) {
+      this.clock.receive(item.hlcTimestamp, now);
+    }
+
+    const itemIDLower = item.id.toLowerCase();
+    const existingIdx = this.items.findIndex((it) => it.id.toLowerCase() === itemIDLower);
+    if (existingIdx >= 0 && (isDeletedClipItem(this.items[existingIdx]) || !isExpired(this.items[existingIdx], now))) {
       const existing = this.items[existingIdx];
-      if (item.updatedAt.getTime() <= existing.updatedAt.getTime()) {
+      if (!isNewerClipItem(item, existing)) {
         return { kind: 'ignoredDuplicate', item: cloneClipItem(existing) };
       }
-      const saved = cloneClipItem(item);
-      // Preserve original non-empty creator metadata on same-UUID updates.
-      if (existing.originDeviceID.trim().length > 0) {
-        saved.originDeviceID = existing.originDeviceID;
-      }
-      if (existing.originDeviceName.trim().length > 0) {
-        saved.originDeviceName = existing.originDeviceName;
-      }
+      const saved = preserveOrigin(existing, item);
       this.replaceAndSort(saved, existingIdx);
+      if (isDeletedClipItem(saved)) {
+        this.purgeEchoesCoveredByTombstone(saved);
+      }
       this.pruneInPlace(now, this.maxUnpinnedItems);
       await this.notifyMutated();
       return { kind: 'updated', item: cloneClipItem(saved) };
     }
 
-    // Deduplicate against the newest non-expired item overall (pinned or unpinned).
-    const latestIdx = this.findLatestVisibleIndex(now);
-    if (latestIdx >= 0 && this.items[latestIdx].contentHash === item.contentHash) {
-      const resolved = await this.resolveCanonicalDuplicate(latestIdx, item, now);
-      return { kind: 'ignoredDuplicate', item: cloneClipItem(resolved) };
+    // Persist tombstones for unknown IDs so out-of-order older items cannot resurrect them,
+    // and purge any pre-deletion cross-device echoes already stored within the 30s window.
+    if (isDeletedClipItem(item)) {
+      const saved = cloneClipItem(item);
+      this.replaceAndSort(saved, existingIdx >= 0 ? existingIdx : undefined);
+      this.purgeEchoesCoveredByTombstone(saved);
+      this.pruneInPlace(now, this.maxUnpinnedItems);
+      await this.notifyMutated();
+      return { kind: 'inserted', item: cloneClipItem(saved) };
     }
 
-    // Cross-device deduplication for same contentHash within 30 seconds,
-    // preserving the earliest creator (`createdAt`, tie-break `originDeviceID`).
-    const recentSameIdx = this.items.findIndex((existing) => {
-      if (isExpired(existing, now)) {
-        return false;
+    // Reject late-arriving pre-deletion echoes covered by an already-persisted tombstone.
+    for (let i = 0; i < this.items.length; i++) {
+      if (isSuppressedByTombstone(item, this.items[i])) {
+        return { kind: 'ignoredDuplicate', item: cloneClipItem(this.items[i]) };
       }
-      if (existing.contentHash !== item.contentHash) {
-        return false;
+    }
+
+    // Cross-device & same-device deduplication within 30s window.
+    // Pick the canonical earliest matching active item so merges are commutative regardless of order.
+    const incomingHashLower = item.contentHash.toLowerCase();
+    let recentSameIdx = -1;
+    for (let i = 0; i < this.items.length; i++) {
+      const existing = this.items[i];
+      if (isDeletedClipItem(existing) || isExpired(existing, now)) {
+        continue;
+      }
+      if (existing.contentHash.toLowerCase() !== incomingHashLower) {
+        continue;
       }
       const diffMs = Math.abs(existing.createdAt.getTime() - item.createdAt.getTime());
-      return diffMs < InMemoryClipStore.RECENT_DEDUP_WINDOW_MS;
-    });
+      if (diffMs >= InMemoryClipStore.RECENT_DEDUP_WINDOW_MS) {
+        continue;
+      }
+      if (recentSameIdx < 0 || isEarlierCanonical(existing, this.items[recentSameIdx])) {
+        recentSameIdx = i;
+      }
+    }
     if (recentSameIdx >= 0) {
-      const resolved = await this.resolveCanonicalDuplicate(recentSameIdx, item, now);
-      return { kind: 'ignoredDuplicate', item: cloneClipItem(resolved) };
+      return this.resolveCanonicalDuplicate(recentSameIdx, item, now);
+    }
+
+    // Same-origin consecutive top-of-history dedup (> 30s cold re-capture) without breaking cross-device associativity.
+    const latestIdx = this.findLatestVisibleIndex(now);
+    if (latestIdx >= 0) {
+      const latest = this.items[latestIdx];
+      if (
+        latest.originDeviceID.trim().length > 0 &&
+        latest.originDeviceID === item.originDeviceID &&
+        item.createdAt.getTime() >= latest.createdAt.getTime() &&
+        latest.contentHash.toLowerCase() === incomingHashLower
+      ) {
+        return { kind: 'ignoredDuplicate', item: cloneClipItem(latest) };
+      }
     }
 
     const saved = cloneClipItem(item);
@@ -177,13 +215,43 @@ export class InMemoryClipStore implements ClipStore {
     return { kind: 'inserted', item: cloneClipItem(saved) };
   }
 
+  private purgeEchoesCoveredByTombstone(tombstone: ClipItem): void {
+    if (!isDeletedClipItem(tombstone) || tombstone.contentHash.trim().length === 0) {
+      return;
+    }
+    const tombIDLower = tombstone.id.toLowerCase();
+    this.items = this.items.filter(
+      (candidate) =>
+        candidate.id.toLowerCase() === tombIDLower || !isSuppressedByTombstone(candidate, tombstone)
+    );
+  }
+
+  async item(
+    id: string,
+    includeDeleted: boolean = false,
+    now: Date = new Date()
+  ): Promise<ClipItem | undefined> {
+    const idLower = id.toLowerCase();
+    const found = this.items.find((it) => it.id.toLowerCase() === idLower);
+    if (!found) {
+      return undefined;
+    }
+    if (!includeDeleted && (isDeletedClipItem(found) || isExpired(found, now))) {
+      return undefined;
+    }
+    return cloneClipItem(found);
+  }
+
   async updateLocalMedia(
     id: string,
     localMediaFileName: string,
     mediaByteSize: number,
     now: Date = new Date()
   ): Promise<ClipItem | undefined> {
-    const idx = this.items.findIndex((it) => it.id === id && !isExpired(it, now));
+    const idLower = id.toLowerCase();
+    const idx = this.items.findIndex(
+      (it) => it.id.toLowerCase() === idLower && !isDeletedClipItem(it) && !isExpired(it, now)
+    );
     if (idx < 0) {
       return undefined;
     }
@@ -202,14 +270,16 @@ export class InMemoryClipStore implements ClipStore {
     mediaByteSize: number,
     now: Date = new Date()
   ): Promise<ClipItem | undefined> {
-    const idx = this.items.findIndex((it) => it.id === expected.id);
+    const expectedIdLower = expected.id.toLowerCase();
+    const idx = this.items.findIndex((it) => it.id.toLowerCase() === expectedIdLower);
     if (idx < 0) {
       return undefined;
     }
     const current = this.items[idx];
     if (
+      isDeletedClipItem(current) ||
       current.kind !== expected.kind ||
-      current.contentHash !== expected.contentHash ||
+      current.contentHash.toLowerCase() !== expected.contentHash.toLowerCase() ||
       current.localMediaFileName !== undefined ||
       !canUseContent(current, now)
     ) {
@@ -243,7 +313,7 @@ export class InMemoryClipStore implements ClipStore {
       if (pinnedOnly && !item.isPinned) {
         break;
       }
-      if (!canUseContent(item, now)) {
+      if (isDeletedClipItem(item) || !canUseContent(item, now)) {
         continue;
       }
       if (hasOriginFilter && item.originDeviceID !== trimmedOrigin) {
@@ -264,7 +334,7 @@ export class InMemoryClipStore implements ClipStore {
     const byDevice = new Map<string, ClipDeviceSummary>();
     for (let i = 0; i < this.items.length; i++) {
       const item = this.items[i];
-      if (!canUseContent(item, now)) {
+      if (isDeletedClipItem(item) || !canUseContent(item, now)) {
         continue;
       }
       const deviceID = item.originDeviceID.trim();
@@ -311,24 +381,56 @@ export class InMemoryClipStore implements ClipStore {
   }
 
   async togglePin(id: string, now: Date = new Date()): Promise<ClipItem | undefined> {
-    const idx = this.items.findIndex((it) => it.id === id && !isExpired(it, now));
+    const idLower = id.toLowerCase();
+    const idx = this.items.findIndex(
+      (it) => it.id.toLowerCase() === idLower && !isDeletedClipItem(it) && !isExpired(it, now)
+    );
     if (idx < 0) {
       return undefined;
     }
-    const updated = cloneClipItem(this.items[idx]);
+    const existing = this.items[idx];
+    if (existing.hlcTimestamp && existing.hlcTimestamp.length > 0) {
+      this.clock.receive(existing.hlcTimestamp, now);
+    }
+    const updated = cloneClipItem(existing);
     updated.isPinned = !updated.isPinned;
-    updated.updatedAt = new Date(now.getTime());
+    const nextUpdatedMs = Math.max(now.getTime(), existing.updatedAt.getTime() + 1);
+    updated.updatedAt = new Date(nextUpdatedMs);
+    updated.hlcTimestamp = this.clock.tick(now);
     this.replaceAndSort(updated, idx);
     await this.notifyMutated();
     return cloneClipItem(updated);
   }
 
-  async delete(id: string): Promise<void> {
-    const idx = this.items.findIndex((it) => it.id === id);
-    if (idx >= 0) {
-      this.items.splice(idx, 1);
-      await this.notifyMutated();
+  async delete(id: string, now: Date = new Date()): Promise<void> {
+    const idLower = id.toLowerCase();
+    const idx = this.items.findIndex((it) => it.id.toLowerCase() === idLower);
+    if (idx < 0) {
+      return;
     }
+    const existing = this.items[idx];
+    if (isDeletedClipItem(existing)) {
+      return;
+    }
+    if (existing.hlcTimestamp && existing.hlcTimestamp.length > 0) {
+      this.clock.receive(existing.hlcTimestamp, now);
+    }
+    const freshHLC = this.clock.tick(now);
+    const nextUpdatedMs = Math.max(now.getTime(), existing.updatedAt.getTime() + 1);
+    const tombstone = cloneClipItem(existing);
+    tombstone.text = undefined;
+    tombstone.payloadData = undefined;
+    tombstone.thumbnailData = undefined;
+    tombstone.localMediaFileName = undefined;
+    tombstone.remoteBlobID = undefined;
+    tombstone.isPinned = false;
+    tombstone.tags = [];
+    tombstone.expiresAt = undefined;
+    tombstone.deletedAt = new Date(now.getTime());
+    tombstone.updatedAt = new Date(nextUpdatedMs);
+    tombstone.hlcTimestamp = freshHLC;
+    this.replaceAndSort(tombstone, idx);
+    await this.notifyMutated();
   }
 
   async pruneExpired(
@@ -349,6 +451,17 @@ export class InMemoryClipStore implements ClipStore {
 
     for (let i = 0; i < this.items.length; i++) {
       const item = this.items[i];
+      if (isDeletedClipItem(item)) {
+        if (
+          item.deletedAt !== undefined &&
+          now.getTime() - item.deletedAt.getTime() >= InMemoryClipStore.TOMBSTONE_RETENTION_MS
+        ) {
+          changed = true;
+        } else {
+          kept.push(item);
+        }
+        continue;
+      }
       if (!canUseContent(item, now)) {
         changed = true;
         continue;
@@ -381,45 +494,64 @@ export class InMemoryClipStore implements ClipStore {
   private async resolveCanonicalDuplicate(
     existingIdx: number,
     candidate: ClipItem,
-    _now: Date
-  ): Promise<ClipItem> {
+    now: Date
+  ): Promise<UpsertOutcome> {
     const existing = this.items[existingIdx];
-    const diffMs = Math.abs(existing.createdAt.getTime() - candidate.createdAt.getTime());
-    if (
-      diffMs < InMemoryClipStore.RECENT_DEDUP_WINDOW_MS &&
-      isEarlierCreator(candidate, existing)
-    ) {
-      const updated = cloneClipItem(existing);
-      if (candidate.originDeviceID.trim().length > 0) {
-        updated.originDeviceID = candidate.originDeviceID;
-      }
-      if (candidate.originDeviceName.trim().length > 0) {
-        updated.originDeviceName = candidate.originDeviceName;
-      }
-      updated.createdAt = new Date(candidate.createdAt.getTime());
-      if (!updated.remoteBlobID && candidate.remoteBlobID) {
-        updated.remoteBlobID = candidate.remoteBlobID;
-      }
-      if (!updated.thumbnailData && candidate.thumbnailData) {
-        updated.thumbnailData = candidate.thumbnailData.slice();
-      }
-      this.replaceAndSort(updated, existingIdx);
-      await this.notifyMutated();
-      return updated;
+    const incomingWins = isEarlierCanonical(candidate, existing);
+    const winner = incomingWins ? candidate : existing;
+    const loser = incomingWins ? existing : candidate;
+
+    const merged = cloneClipItem(winner);
+    if (merged.originDeviceID.trim().length === 0 && loser.originDeviceID.trim().length > 0) {
+      merged.originDeviceID = loser.originDeviceID;
     }
-    return existing;
+    if (merged.originDeviceName.trim().length === 0 && loser.originDeviceName.trim().length > 0) {
+      merged.originDeviceName = loser.originDeviceName;
+    }
+    if (loser.isPinned) {
+      merged.isPinned = true;
+    }
+    if (merged.localMediaFileName === undefined && loser.localMediaFileName !== undefined) {
+      merged.localMediaFileName = loser.localMediaFileName;
+    }
+    if (merged.remoteBlobID === undefined && loser.remoteBlobID !== undefined) {
+      merged.remoteBlobID = loser.remoteBlobID;
+    }
+    if (merged.mediaByteSize === undefined && loser.mediaByteSize !== undefined) {
+      merged.mediaByteSize = loser.mediaByteSize;
+    }
+    if (
+      (merged.thumbnailData === undefined || merged.thumbnailData.length === 0) &&
+      loser.thumbnailData !== undefined &&
+      loser.thumbnailData.length > 0
+    ) {
+      merged.thumbnailData = loser.thumbnailData.slice();
+    }
+    if (merged.tags.length === 0 && loser.tags.length > 0) {
+      merged.tags = loser.tags.slice();
+    }
+
+    if (incomingWins || !equalMergedMetadata(merged, existing)) {
+      this.replaceAndSort(merged, existingIdx);
+      this.pruneInPlace(now, this.maxUnpinnedItems);
+      await this.notifyMutated();
+      return { kind: 'updated', item: cloneClipItem(merged) };
+    }
+    return { kind: 'ignoredDuplicate', item: cloneClipItem(existing) };
   }
 
   private findLatestVisibleIndex(now: Date): number {
     let newestIdx = -1;
     for (let i = 0; i < this.items.length; i++) {
       const candidate = this.items[i];
-      if (isExpired(candidate, now)) {
+      if (isDeletedClipItem(candidate) || isExpired(candidate, now)) {
         continue;
       }
       if (
         newestIdx < 0 ||
-        candidate.createdAt.getTime() > this.items[newestIdx].createdAt.getTime()
+        candidate.createdAt.getTime() > this.items[newestIdx].createdAt.getTime() ||
+        (candidate.createdAt.getTime() === this.items[newestIdx].createdAt.getTime() &&
+          isEarlierCanonical(candidate, this.items[newestIdx]))
       ) {
         newestIdx = i;
       }
@@ -441,19 +573,161 @@ function compareClipItems(lhs: ClipItem, rhs: ClipItem): number {
   return rhs.createdAt.getTime() - lhs.createdAt.getTime();
 }
 
-function isEarlierCreator(candidate: ClipItem, existing: ClipItem): boolean {
+function isNewerClipItem(candidate: ClipItem, existing: ClipItem): boolean {
+  const candHLC = candidate.hlcTimestamp && candidate.hlcTimestamp.length > 0 ? candidate.hlcTimestamp : undefined;
+  const existHLC = existing.hlcTimestamp && existing.hlcTimestamp.length > 0 ? existing.hlcTimestamp : undefined;
+  if (candHLC !== undefined && existHLC !== undefined) {
+    const cmp = compareHLCTimestamps(candHLC, existHLC);
+    if (cmp !== 0) {
+      return cmp > 0;
+    }
+    const candDel = isDeletedClipItem(candidate);
+    const existDel = isDeletedClipItem(existing);
+    if (candDel !== existDel) {
+      return candDel;
+    }
+    if (candidate.isPinned !== existing.isPinned) {
+      return candidate.isPinned;
+    }
+    return false;
+  }
+  const candTs = candidate.updatedAt.getTime();
+  const existTs = existing.updatedAt.getTime();
+  if (candTs !== existTs) {
+    return candTs > existTs;
+  }
+  const candDel = isDeletedClipItem(candidate);
+  const existDel = isDeletedClipItem(existing);
+  if (candDel !== existDel) {
+    return candDel;
+  }
+  if (candHLC !== undefined && existHLC === undefined) {
+    return true;
+  }
+  if (candHLC === undefined && existHLC !== undefined) {
+    return false;
+  }
+  if (candidate.isPinned !== existing.isPinned) {
+    return candidate.isPinned;
+  }
+  return false;
+}
+
+function preserveOrigin(existing: ClipItem, incoming: ClipItem): ClipItem {
+  const saved = cloneClipItem(incoming);
+  if (isDeletedClipItem(existing)) {
+    return saved;
+  }
+  if (existing.originDeviceID.trim().length > 0) {
+    saved.originDeviceID = existing.originDeviceID;
+  }
+  if (existing.originDeviceName.trim().length > 0) {
+    saved.originDeviceName = existing.originDeviceName;
+  }
+  if (
+    !isDeletedClipItem(saved) &&
+    existing.contentHash.toLowerCase() === saved.contentHash.toLowerCase()
+  ) {
+    if (saved.localMediaFileName === undefined && existing.localMediaFileName !== undefined) {
+      saved.localMediaFileName = existing.localMediaFileName;
+    }
+    if (saved.mediaByteSize === undefined && existing.mediaByteSize !== undefined) {
+      saved.mediaByteSize = existing.mediaByteSize;
+    }
+    if (saved.remoteBlobID === undefined && existing.remoteBlobID !== undefined) {
+      saved.remoteBlobID = existing.remoteBlobID;
+    }
+    if (
+      (saved.thumbnailData === undefined || saved.thumbnailData.length === 0) &&
+      existing.thumbnailData !== undefined &&
+      existing.thumbnailData.length > 0
+    ) {
+      saved.thumbnailData = existing.thumbnailData.slice();
+    }
+    if (
+      saved.kind === 'image' &&
+      (saved.text === undefined || saved.text.trim().length === 0) &&
+      existing.text !== undefined &&
+      existing.text.trim().length > 0
+    ) {
+      saved.text = existing.text;
+    }
+  }
+  return saved;
+}
+
+function isSuppressedByTombstone(activeItem: ClipItem, tombstone: ClipItem): boolean {
+  if (
+    isDeletedClipItem(activeItem) ||
+    tombstone.deletedAt === undefined ||
+    tombstone.contentHash.trim().length === 0
+  ) {
+    return false;
+  }
+  if (activeItem.contentHash.toLowerCase() !== tombstone.contentHash.toLowerCase()) {
+    return false;
+  }
+  const diffMs = Math.abs(activeItem.createdAt.getTime() - tombstone.createdAt.getTime());
+  if (diffMs >= InMemoryClipStore.RECENT_DEDUP_WINDOW_MS) {
+    return false;
+  }
+  return activeItem.createdAt.getTime() <= tombstone.deletedAt.getTime();
+}
+
+function isEarlierCanonical(candidate: ClipItem, existing: ClipItem): boolean {
   const candTs = candidate.createdAt.getTime();
   const existTs = existing.createdAt.getTime();
   if (candTs !== existTs) {
     return candTs < existTs;
   }
-  if (candidate.originDeviceID.trim().length === 0) {
+  const candOrigin = candidate.originDeviceID.trim();
+  const existOrigin = existing.originDeviceID.trim();
+  if (candOrigin !== existOrigin) {
+    if (candOrigin.length === 0) {
+      return false;
+    }
+    if (existOrigin.length === 0) {
+      return true;
+    }
+    return candOrigin < existOrigin;
+  }
+  return candidate.id.toLowerCase() < existing.id.toLowerCase();
+}
+
+function equalMergedMetadata(a: ClipItem, b: ClipItem): boolean {
+  if (
+    a.id.toLowerCase() !== b.id.toLowerCase() ||
+    a.originDeviceID !== b.originDeviceID ||
+    a.originDeviceName !== b.originDeviceName ||
+    a.isPinned !== b.isPinned ||
+    a.createdAt.getTime() !== b.createdAt.getTime() ||
+    a.localMediaFileName !== b.localMediaFileName ||
+    a.remoteBlobID !== b.remoteBlobID ||
+    a.mediaByteSize !== b.mediaByteSize
+  ) {
     return false;
   }
-  if (existing.originDeviceID.trim().length === 0) {
-    return true;
+  const thumbA = a.thumbnailData;
+  const thumbB = b.thumbnailData;
+  if ((thumbA?.length ?? 0) !== (thumbB?.length ?? 0)) {
+    return false;
   }
-  return candidate.originDeviceID < existing.originDeviceID;
+  if (thumbA && thumbB) {
+    for (let i = 0; i < thumbA.length; i++) {
+      if (thumbA[i] !== thumbB[i]) {
+        return false;
+      }
+    }
+  }
+  if (a.tags.length !== b.tags.length) {
+    return false;
+  }
+  for (let i = 0; i < a.tags.length; i++) {
+    if (a.tags[i] !== b.tags[i]) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function isExpired(item: ClipItem, now: Date): boolean {

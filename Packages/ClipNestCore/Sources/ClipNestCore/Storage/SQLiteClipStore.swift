@@ -388,11 +388,12 @@ public actor SQLiteClipStore: ClipStore {
                 return nil
             }
             let wasPinned = item.isPinned
-            item.isPinned.toggle()
-            item.updatedAt = now
-            if item.hlcTimestamp != nil {
-                item.hlcTimestamp = clock.tick(now: now)
+            if let existingHLC = item.hlcTimestamp {
+                _ = clock.receive(existingHLC, now: now)
             }
+            item.isPinned.toggle()
+            item.updatedAt = max(now, item.updatedAt.addingTimeInterval(0.001))
+            item.hlcTimestamp = clock.tick(now: now)
             try writeRowLocked(item, db: db)
             if let count = trackedUnpinnedCount {
                 trackedUnpinnedCount = max(0, count + (wasPinned ? 1 : -1))
@@ -827,7 +828,7 @@ public actor SQLiteClipStore: ClipStore {
     }
 
     private func upsertLocked(_ item: ClipItem, now: Date, db: OpaquePointer) throws -> UpsertOutcome {
-        guard item.canUseContent(at: now) else {
+        guard item.isDeleted || item.canUseContent(at: now) else {
             return .ignoredDuplicate(item)
         }
 
@@ -835,6 +836,7 @@ public actor SQLiteClipStore: ClipStore {
             _ = clock.receive(remoteHLC, now: now)
         }
 
+        var replacingExpiredSameID = false
         if let existing = try fetchItemLocked(id: item.id, db: db) {
             if existing.isDeleted || !Self.isExpired(existing, at: now) {
                 guard ClipConflictResolver.isNewer(item, than: existing) else {
@@ -844,6 +846,7 @@ public actor SQLiteClipStore: ClipStore {
                 try writeRowLocked(merged, db: db)
                 if merged.isDeleted {
                     try deleteFTSRowLocked(id: merged.id, db: db)
+                    try purgeEchoesCoveredByTombstoneLocked(merged, db: db)
                 } else {
                     try upsertFTSRowLocked(merged, isUpdate: true, db: db)
                 }
@@ -859,24 +862,17 @@ public actor SQLiteClipStore: ClipStore {
                 }
                 return .updated(merged)
             }
-            // Existing row was expired and non-deleted; replacing it cleanly.
-            try writeRowLocked(item, db: db)
-            if item.isDeleted {
-                try deleteFTSRowLocked(id: item.id, db: db)
-            } else {
-                try upsertFTSRowLocked(item, isUpdate: true, db: db)
-            }
-            trackedUnpinnedCount = nil
-            trackedEarliestExpiresAt = .unknown
-            if item.isDeleted, let del = item.deletedAt?.timeIntervalSince1970 {
-                recordTombstoneTimestamp(del)
-            }
-            return .inserted(item)
+            replacingExpiredSameID = true
         }
 
         if item.isDeleted {
             try writeRowLocked(item, db: db)
             try deleteFTSRowLocked(id: item.id, db: db)
+            try purgeEchoesCoveredByTombstoneLocked(item, db: db)
+            if replacingExpiredSameID {
+                trackedUnpinnedCount = nil
+                trackedEarliestExpiresAt = .unknown
+            }
             if let del = item.deletedAt?.timeIntervalSince1970 {
                 recordTombstoneTimestamp(del)
             }
@@ -885,48 +881,76 @@ public actor SQLiteClipStore: ClipStore {
 
         let nowSec = now.timeIntervalSince1970
 
+        if let coveringTombstone = try fetchCoveringTombstoneLocked(
+            contentHash: item.contentHash,
+            createdAt: item.createdAt.timeIntervalSince1970,
+            db: db
+        ) {
+            return .ignoredDuplicate(coveringTombstone)
+        }
+
         if let recentSame = try fetchRecentSameLocked(
             contentHash: item.contentHash,
             createdAt: item.createdAt.timeIntervalSince1970,
             now: nowSec,
             db: db
         ) {
-            if ClipConflictResolver.incomingWinsCrossDeviceDedup(item, over: recentSame) {
-                let merged = ClipConflictResolver.mergeCrossDeviceWinner(item, replacing: recentSame)
-                try deleteFTSRowLocked(id: recentSame.id, db: db)
-                try withCachedStatement(.deleteClipByID, db: db) { stmt in
-                    bindText(stmt, index: 1, value: recentSame.id.uuidString)
-                    try stepDone(stmt, db: db)
-                }
-                try writeRowLocked(merged, db: db)
-                try upsertFTSRowLocked(merged, isUpdate: false, db: db)
-                if let count = trackedUnpinnedCount {
-                    let wasActiveUnpinned = !recentSame.isPinned
-                    let isActiveUnpinned = !merged.isPinned
-                    trackedUnpinnedCount = max(0, count + (isActiveUnpinned ? 1 : 0) - (wasActiveUnpinned ? 1 : 0))
-                }
-                if let exp = merged.expiresAt?.timeIntervalSince1970 {
-                    recordExpiryTimestamp(exp)
-                }
-                return .updated(merged)
-            }
-            return .ignoredDuplicate(recentSame)
+            return try applyCanonicalDuplicateLocked(incoming: item, existing: recentSame, db: db)
         }
 
         if let latest = try fetchLatestActiveLocked(now: nowSec, db: db),
-           latest.contentHash == item.contentHash {
+           !latest.originDeviceID.isEmpty,
+           latest.originDeviceID == item.originDeviceID,
+           item.createdAt >= latest.createdAt,
+           ClipConflictResolver.contentHashesEqual(latest.contentHash, item.contentHash) {
             return .ignoredDuplicate(latest)
         }
 
         try writeRowLocked(item, db: db)
-        try upsertFTSRowLocked(item, isUpdate: false, db: db)
-        if !item.isPinned, let count = trackedUnpinnedCount {
+        try upsertFTSRowLocked(item, isUpdate: replacingExpiredSameID, db: db)
+        if replacingExpiredSameID {
+            trackedUnpinnedCount = nil
+            trackedEarliestExpiresAt = .unknown
+        } else if !item.isPinned, let count = trackedUnpinnedCount {
             trackedUnpinnedCount = count + 1
         }
         if let exp = item.expiresAt?.timeIntervalSince1970 {
             recordExpiryTimestamp(exp)
         }
         return .inserted(item)
+    }
+
+    private func applyCanonicalDuplicateLocked(
+        incoming: ClipItem,
+        existing: ClipItem,
+        db: OpaquePointer
+    ) throws -> UpsertOutcome {
+        let resolved = ClipConflictResolver.resolveCrossDeviceDuplicate(incoming: incoming, existing: existing)
+        guard resolved.changed else {
+            return .ignoredDuplicate(existing)
+        }
+        let merged = resolved.merged
+        if merged.id != existing.id {
+            try deleteFTSRowLocked(id: existing.id, db: db)
+            try withCachedStatement(.deleteClipByID, db: db) { stmt in
+                bindText(stmt, index: 1, value: existing.id.uuidString)
+                try stepDone(stmt, db: db)
+            }
+            try writeRowLocked(merged, db: db)
+            try upsertFTSRowLocked(merged, isUpdate: false, db: db)
+        } else {
+            try writeRowLocked(merged, db: db)
+            try upsertFTSRowLocked(merged, isUpdate: true, db: db)
+        }
+        if let count = trackedUnpinnedCount {
+            let wasActiveUnpinned = !existing.isPinned
+            let isActiveUnpinned = !merged.isPinned
+            trackedUnpinnedCount = max(0, count + (isActiveUnpinned ? 1 : 0) - (wasActiveUnpinned ? 1 : 0))
+        }
+        if let exp = merged.expiresAt?.timeIntervalSince1970 {
+            recordExpiryTimestamp(exp)
+        }
+        return .updated(merged)
     }
 
     private func updateLocalMediaLocked(
@@ -1094,6 +1118,8 @@ public actor SQLiteClipStore: ClipStore {
         case fetchByID
         case fetchLatestActive
         case fetchRecentSame
+        case fetchCoveringTombstone
+        case selectEchoIDsCoveredByTombstone
         case writeRow
         case insertFTS
         case deleteFTS
@@ -1145,7 +1171,10 @@ public actor SQLiteClipStore: ClipStore {
                 return """
                     SELECT \(SQLiteClipStore.selectColumns) FROM clips
                     WHERE deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?)
-                    ORDER BY created_at DESC
+                    ORDER BY created_at DESC,
+                             CASE WHEN TRIM(origin_device_id) = '' THEN 1 ELSE 0 END ASC,
+                             origin_device_id ASC,
+                             LOWER(id) ASC
                     LIMIT 1;
                     """
             case .fetchRecentSame:
@@ -1153,10 +1182,33 @@ public actor SQLiteClipStore: ClipStore {
                     SELECT \(SQLiteClipStore.selectColumns) FROM clips
                     WHERE deleted_at IS NULL
                       AND (expires_at IS NULL OR expires_at > ?)
-                      AND content_hash = ?
+                      AND LOWER(content_hash) = LOWER(?)
                       AND ABS(created_at - ?) < 30.0
-                    ORDER BY created_at ASC, origin_device_id ASC
+                    ORDER BY created_at ASC,
+                             CASE WHEN TRIM(origin_device_id) = '' THEN 1 ELSE 0 END ASC,
+                             origin_device_id ASC,
+                             LOWER(id) ASC
                     LIMIT 1;
+                    """
+            case .fetchCoveringTombstone:
+                return """
+                    SELECT \(SQLiteClipStore.selectColumns) FROM clips
+                    WHERE deleted_at IS NOT NULL
+                      AND content_hash != ''
+                      AND LOWER(content_hash) = LOWER(?)
+                      AND ABS(created_at - ?) < 30.0
+                      AND ? <= deleted_at
+                    ORDER BY deleted_at DESC
+                    LIMIT 1;
+                    """
+            case .selectEchoIDsCoveredByTombstone:
+                return """
+                    SELECT id, is_pinned FROM clips
+                    WHERE deleted_at IS NULL
+                      AND id != ?
+                      AND LOWER(content_hash) = LOWER(?)
+                      AND ABS(created_at - ?) < 30.0
+                      AND created_at <= ?;
                     """
             case .writeRow:
                 return """
@@ -1663,6 +1715,80 @@ public actor SQLiteClipStore: ClipStore {
             } else {
                 throw statementError(db, code: rc)
             }
+        }
+    }
+
+    private func fetchCoveringTombstoneLocked(
+        contentHash: String,
+        createdAt: Double,
+        db: OpaquePointer
+    ) throws -> ClipItem? {
+        guard !contentHash.isEmpty else { return nil }
+        return try withCachedStatement(.fetchCoveringTombstone, db: db) { stmt in
+            bindText(stmt, index: 1, value: contentHash)
+            sqlite3_bind_double(stmt, 2, createdAt)
+            sqlite3_bind_double(stmt, 3, createdAt)
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_ROW {
+                return decodeRow(stmt)
+            } else if rc == SQLITE_DONE {
+                return nil
+            } else {
+                throw statementError(db, code: rc)
+            }
+        }
+    }
+
+    private func purgeEchoesCoveredByTombstoneLocked(_ tombstone: ClipItem, db: OpaquePointer) throws {
+        guard let deletedAt = tombstone.deletedAt?.timeIntervalSince1970,
+              !tombstone.contentHash.isEmpty else {
+            return
+        }
+        var doomed: [(id: String, isPinned: Bool)] = []
+        try withCachedStatement(.selectEchoIDsCoveredByTombstone, db: db) { stmt in
+            bindText(stmt, index: 1, value: tombstone.id.uuidString)
+            bindText(stmt, index: 2, value: tombstone.contentHash)
+            sqlite3_bind_double(stmt, 3, tombstone.createdAt.timeIntervalSince1970)
+            sqlite3_bind_double(stmt, 4, deletedAt)
+            while true {
+                let rc = sqlite3_step(stmt)
+                if rc == SQLITE_ROW {
+                    if let idStr = columnString(stmt, index: 0) {
+                        let pinned = sqlite3_column_int(stmt, 1) != 0
+                        doomed.append((idStr, pinned))
+                    }
+                } else if rc == SQLITE_DONE {
+                    break
+                } else {
+                    throw statementError(db, code: rc)
+                }
+            }
+        }
+        guard !doomed.isEmpty else { return }
+        let ftsStmt = try prepareCachedStatement(.deleteFTS, db: db)
+        let clipStmt = try prepareCachedStatement(.deleteClipByID, db: db)
+        defer {
+            sqlite3_reset(ftsStmt)
+            sqlite3_clear_bindings(ftsStmt)
+            sqlite3_reset(clipStmt)
+            sqlite3_clear_bindings(clipStmt)
+        }
+        var removedUnpinned = 0
+        for entry in doomed {
+            sqlite3_reset(ftsStmt)
+            bindText(ftsStmt, index: 1, value: entry.id)
+            try stepDone(ftsStmt, db: db)
+
+            sqlite3_reset(clipStmt)
+            bindText(clipStmt, index: 1, value: entry.id)
+            try stepDone(clipStmt, db: db)
+
+            if !entry.isPinned {
+                removedUnpinned += 1
+            }
+        }
+        if removedUnpinned > 0, let count = trackedUnpinnedCount {
+            trackedUnpinnedCount = max(0, count - removedUnpinned)
         }
     }
 

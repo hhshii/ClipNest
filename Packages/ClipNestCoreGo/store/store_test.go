@@ -42,6 +42,8 @@ func TestFileClipStoreDedupPinExpirySecretExclusionAndConcurrency(t *testing.T) 
 		t.Fatalf("expected insert, got %+v err=%v", out, err)
 	}
 	dup := model.NewClipItem(model.KindText, &t1, nil, "mac-1", "Mac")
+	dup.CreatedAt = model.NewTimestamp(item1.CreatedAt.Time.Add(time.Second))
+	dup.UpdatedAt = dup.CreatedAt
 	out, err = fs.Upsert(dup)
 	if err != nil || out.Status != UpsertIgnoredDuplicate {
 		t.Fatalf("expected duplicate ignored, got %+v err=%v", out, err)

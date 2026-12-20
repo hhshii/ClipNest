@@ -2182,7 +2182,7 @@ final class MacAppViewModel {
         setStatus(becamePinned ? "已置顶该条记录" : "已取消置顶", tone: .neutral)
 
         Task {
-            _ = try? await store.togglePin(id: item.id)
+            _ = try? await coordinator.togglePinAndSync(id: item.id)
             await reload()
         }
     }

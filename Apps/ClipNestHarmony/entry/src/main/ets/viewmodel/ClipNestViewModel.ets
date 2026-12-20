@@ -416,16 +416,22 @@ export class ClipNestViewModel {
   }
 
   async togglePin(item: ClipItem): Promise<void> {
-    const updated = await this.clipStore.togglePin(item.id);
+    const updated = this.coordinator
+      ? await this.coordinator.togglePinAndSync(item.id)
+      : await this.clipStore.togglePin(item.id);
     if (updated) {
       this.showToast(updated.isPinned ? '已置顶收藏' : '已取消置顶');
     }
   }
 
   async deleteItem(item: ClipItem): Promise<void> {
-    await this.clipStore.delete(item.id);
-    if (item.localMediaFileName) {
-      await this.mediaStore.delete(item.localMediaFileName);
+    if (this.coordinator) {
+      await this.coordinator.deleteAndSync(item.id);
+    } else {
+      await this.clipStore.delete(item.id);
+      if (item.localMediaFileName) {
+        await this.mediaStore.delete(item.localMediaFileName);
+      }
     }
     this.showToast('已删除记录');
   }
@@ -605,6 +611,10 @@ export class ClipNestViewModel {
     source: ReceiveSource = 'realtime'
   ): Promise<void> {
     this.keyMismatchWarning = false;
+    if (item.deletedAt !== undefined) {
+      await this.refreshItemsFromStore();
+      return;
+    }
     if (this.shouldAutoWriteToPasteboard(item, source)) {
       if (item.text !== undefined && item.text.length > 0) {
         if (

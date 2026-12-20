@@ -502,17 +502,17 @@ func (s *ClipNestService) CopyItem(id string) ActionResultDTO {
 	return ActionResultDTO{OK: true, Message: msg, State: s.GetState()}
 }
 
-// TogglePin toggles the pinned status of a clipboard item.
+// TogglePin toggles the pinned status of a clipboard item and syncs the change across devices.
 func (s *ClipNestService) TogglePin(id string) ActionResultDTO {
-	item, err := s.coord.TogglePin(id)
+	item, err := s.coord.TogglePinAndSync(s.ctx, id)
 	ok := err == nil && item != nil
 	s.broadcastCurrentState()
 	return ActionResultDTO{OK: ok, State: s.GetState()}
 }
 
-// DeleteItem deletes an item from local history and prunes orphaned media files.
+// DeleteItem marks an item as deleted, broadcasts its tombstone across devices, and prunes orphaned media files.
 func (s *ClipNestService) DeleteItem(id string) ActionResultDTO {
-	if err := s.coord.Delete(id); err != nil {
+	if err := s.coord.DeleteAndSync(s.ctx, id); err != nil {
 		return ActionResultDTO{OK: false, Message: err.Error(), State: s.GetState()}
 	}
 	s.coord.PruneOrphanMediaFiles()
@@ -662,6 +662,10 @@ func (s *ClipNestService) deliveryStatusText(report coordinator.DeliveryReport, 
 const backfillAutoCopyMaxAge = 2 * time.Minute
 
 func (s *ClipNestService) handleRemoteItem(item model.ClipItem, channel model.SyncChannelKind, source coordinator.ReceiveSource) {
+	if item.IsDeleted() {
+		s.broadcastCurrentState()
+		return
+	}
 	if !item.CanUseContent(time.Now()) {
 		return
 	}

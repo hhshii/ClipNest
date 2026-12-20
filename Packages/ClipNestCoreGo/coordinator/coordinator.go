@@ -176,6 +176,7 @@ type SyncCoordinator struct {
 
 	inFlightDownloads map[string]*inFlightDownload
 	lastRelaySeenAt   time.Time
+	hlcClock          model.HybridLogicalClock
 
 	echoMu    sync.Mutex
 	echoCache map[string]time.Time
@@ -237,6 +238,7 @@ func New(cfg Config) (*SyncCoordinator, error) {
 		disableMDNS:          cfg.DisableMDNS,
 		httpClient:           cfg.HTTPClient,
 		inFlightDownloads:              make(map[string]*inFlightDownload),
+		hlcClock:                       model.NewHybridLogicalClock(deviceID),
 		echoCache:                      make(map[string]time.Time),
 		onRemoteItemReceived:           cfg.OnRemoteItemReceived,
 		onRemoteItemReceivedWithSource: cfg.OnRemoteItemReceivedWithSource,
@@ -1004,6 +1006,9 @@ func (c *SyncCoordinator) CaptureLocalMedia(
 	if c.isEchoSuppressed(item.ContentHash, nil, rawHash) {
 		return DeliveryReport{Item: item, Suppressed: true}, nil
 	}
+	if latest := c.latestActiveItem(); latest != nil && strings.EqualFold(latest.ContentHash, item.ContentHash) {
+		return DeliveryReport{Item: *latest}, nil
+	}
 
 	var savedLocalName string
 	if c.mediaStore != nil {
@@ -1020,6 +1025,11 @@ func (c *SyncCoordinator) CaptureLocalMedia(
 		}
 	}
 
+	c.mu.Lock()
+	hlc := c.hlcClock.Tick(item.UpdatedAt.Time)
+	c.mu.Unlock()
+	item.HLCTimestamp = &hlc
+
 	outcome, err := c.store.Upsert(item)
 	if err != nil {
 		if savedLocalName != "" && c.mediaStore != nil {
@@ -1029,6 +1039,13 @@ func (c *SyncCoordinator) CaptureLocalMedia(
 	}
 	if outcome.Status == store.UpsertIgnoredDuplicate {
 		if savedLocalName != "" && c.mediaStore != nil {
+			c.mediaStore.Delete(savedLocalName)
+		}
+		return DeliveryReport{Item: outcome.Item}, nil
+	}
+	if outcome.Status == store.UpsertUpdated && !strings.EqualFold(outcome.Item.ID, item.ID) {
+		if savedLocalName != "" && c.mediaStore != nil &&
+			(outcome.Item.LocalMediaFileName == nil || *outcome.Item.LocalMediaFileName != savedLocalName) {
 			c.mediaStore.Delete(savedLocalName)
 		}
 		return DeliveryReport{Item: outcome.Item}, nil
@@ -1180,11 +1197,30 @@ func (c *SyncCoordinator) CaptureLocalItem(ctx context.Context, item model.ClipI
 	if c.isEchoSuppressed(item.ContentHash, textCandidates, rawHash) {
 		return DeliveryReport{Item: item, Suppressed: true}, nil
 	}
+	if latest := c.latestActiveItem(); latest != nil &&
+		!strings.EqualFold(latest.ID, item.ID) &&
+		strings.EqualFold(latest.ContentHash, item.ContentHash) {
+		return DeliveryReport{Item: *latest}, nil
+	}
+	nowTS := time.Now().UTC()
+	tickAt := nowTS
+	if item.UpdatedAt.Time.After(tickAt) {
+		tickAt = item.UpdatedAt.Time
+	}
+	c.mu.Lock()
+	if item.HLCTimestamp != nil && *item.HLCTimestamp != "" {
+		c.hlcClock.Receive(*item.HLCTimestamp, tickAt)
+	}
+	hlc := c.hlcClock.Tick(tickAt)
+	c.mu.Unlock()
+	item.HLCTimestamp = &hlc
+
 	outcome, err := c.store.Upsert(item)
 	if err != nil {
 		return DeliveryReport{}, err
 	}
-	if outcome.Status == store.UpsertIgnoredDuplicate {
+	if outcome.Status == store.UpsertIgnoredDuplicate ||
+		(outcome.Status == store.UpsertUpdated && !strings.EqualFold(outcome.Item.ID, item.ID)) {
 		return DeliveryReport{Item: outcome.Item}, nil
 	}
 
@@ -1350,18 +1386,58 @@ func (c *SyncCoordinator) processIncomingOne(
 	}
 
 	now := time.Now().UTC()
-	if item.OriginDeviceID == c.deviceID || !item.CanUseContent(now) {
-		return nil, false
-	}
 
-	// Clock-skew guard: clamp future peer timestamps to <= now + 5s so a fast peer clock
-	// cannot pin pulled/replayed items above newer local captures.
+	// Clock-skew guard: clamp future peer createdAt to <= now + 5s so a fast peer clock
+	// cannot pin pulled/replayed items above newer local captures. Never clamp updatedAt,
+	// so LWW ordering across out-of-order updates remains monotonic.
 	maxAllowed := now.Add(maxFutureClockSkew)
 	if item.CreatedAt.Time.After(maxAllowed) {
 		item.CreatedAt = model.NewTimestamp(maxAllowed)
 	}
-	if item.UpdatedAt.Time.After(maxAllowed) {
-		item.UpdatedAt = model.NewTimestamp(maxAllowed)
+
+	if item.HLCTimestamp != nil && *item.HLCTimestamp != "" {
+		c.mu.Lock()
+		c.hlcClock.Receive(*item.HLCTimestamp, now)
+		c.mu.Unlock()
+	}
+
+	// Process tombstones BEFORE originDeviceID self-check because a remote peer can delete
+	// an item originally created by this device.
+	if item.IsDeleted() {
+		item.LocalMediaFileName = nil
+		item.PayloadData = nil
+		item.ThumbnailData = nil
+		item.IsPinned = false
+		var previousMedia string
+		if prev, err := c.store.Item(item.ID, false); err == nil && prev != nil && prev.LocalMediaFileName != nil {
+			previousMedia = *prev.LocalMediaFileName
+		}
+		outcome, err := c.store.Upsert(item)
+		if err != nil {
+			return nil, false
+		}
+		if outcome.Status == store.UpsertInserted || outcome.Status == store.UpsertUpdated {
+			if previousMedia != "" && c.mediaStore != nil {
+				c.mediaStore.Delete(previousMedia)
+			}
+			saved := outcome.Item
+			return &saved, true
+		}
+		return nil, false
+	}
+
+	if item.OriginDeviceID == c.deviceID {
+		// Allow newer remote metadata updates (e.g. TogglePinAndSync from another device)
+		// targeting an existing local active item, while still blocking stale/unknown echoes.
+		if !item.CanUseContent(now) {
+			return nil, false
+		}
+		existing, err := c.store.Item(item.ID, false)
+		if err != nil || existing == nil {
+			return nil, false
+		}
+	} else if !item.CanUseContent(now) {
+		return nil, false
 	}
 
 	// Strip remote localMediaFileName to prevent path injection.
@@ -1402,12 +1478,12 @@ func (c *SyncCoordinator) processIncomingOne(
 	switch outcome.Status {
 	case store.UpsertIgnoredDuplicate:
 		existing := outcome.Item
-		sameContent := existing.Kind == item.Kind && existing.ContentHash == item.ContentHash
-		if sameContent {
+		sameContent := existing.Kind == item.Kind && strings.EqualFold(existing.ContentHash, item.ContentHash)
+		if sameContent && !existing.IsDeleted() {
 			c.SuppressLocalEchoHash(existing.ContentHash, normText, rawPayloadHash)
 		}
 		if freshlySavedFile != "" {
-			if sameContent && existing.LocalMediaFileName == nil && item.MediaByteSize != nil {
+			if !existing.IsDeleted() && sameContent && existing.LocalMediaFileName == nil && item.MediaByteSize != nil {
 				updated, err := c.store.AttachLocalMedia(existing, freshlySavedFile, *item.MediaByteSize)
 				if err == nil && updated != nil {
 					c.emitDiagnostic(DiagnosticEvent{
@@ -1422,7 +1498,7 @@ func (c *SyncCoordinator) processIncomingOne(
 				c.mediaStore.Delete(freshlySavedFile)
 			}
 		}
-		if sameContent && existing.CanUseContent(time.Now().UTC()) {
+		if !existing.IsDeleted() && sameContent && existing.CanUseContent(time.Now().UTC()) {
 			return &existing, false
 		}
 		return nil, false
@@ -1441,7 +1517,13 @@ func (c *SyncCoordinator) processIncomingOne(
 	case store.UpsertUpdated:
 		saved := outcome.Item
 		c.SuppressLocalEchoHash(saved.ContentHash, normText, rawPayloadHash)
-		return &saved, false
+		if downloadRemoteMedia && saved.HasBinaryMedia() && saved.LocalMediaFileName == nil && saved.RemoteBlobID != nil {
+			blobID := *saved.RemoteBlobID
+			go func() {
+				_, _ = c.ensureCoalescedBlobDownload(ctx, saved, blobID)
+			}()
+		}
+		return &saved, true
 	}
 	return nil, false
 }
@@ -1546,12 +1628,195 @@ func (c *SyncCoordinator) TogglePin(id string) (*model.ClipItem, error) {
 	return c.store.TogglePin(id)
 }
 
+// TogglePinAndSync toggles the pinned status of an active item with a fresh HLC timestamp
+// and broadcasts the metadata update as a silent backfill envelope across enabled channels.
+func (c *SyncCoordinator) TogglePinAndSync(ctx context.Context, id string) (*model.ClipItem, error) {
+	now := time.Now().UTC()
+	existing, err := c.store.Item(id, false)
+	if err != nil || existing == nil || !existing.CanUseContent(now) {
+		return nil, err
+	}
+
+	c.mu.Lock()
+	if existing.HLCTimestamp != nil && *existing.HLCTimestamp != "" {
+		c.hlcClock.Receive(*existing.HLCTimestamp, now)
+	}
+	freshHLC := c.hlcClock.Tick(now)
+	c.mu.Unlock()
+
+	updated := existing.Clone()
+	updated.IsPinned = !updated.IsPinned
+	nextUpdated := now
+	if minUpdated := existing.UpdatedAt.Time.Add(time.Millisecond); minUpdated.After(nextUpdated) {
+		nextUpdated = minUpdated
+	}
+	updated.UpdatedAt = model.Timestamp{Time: nextUpdated}
+	updated.HLCTimestamp = &freshHLC
+
+	outcome, err := c.store.Upsert(updated)
+	if err != nil {
+		return nil, err
+	}
+	persisted := outcome.Item
+
+	wireItem := persisted.Clone()
+	wireItem.LocalMediaFileName = nil
+	wireItem.PayloadData = nil
+	env, err := c.crypto.Seal(wireItem, c.deviceID)
+	if err != nil {
+		return &persisted, err
+	}
+	env.IsBackfill = true
+	c.broadcastEnvelope(ctx, env)
+	return &persisted, nil
+}
+
+func (c *SyncCoordinator) latestActiveItem() *model.ClipItem {
+	items, err := c.store.List(0, "", false)
+	if err != nil || len(items) == 0 {
+		return nil
+	}
+	best := items[0]
+	for i := 1; i < len(items); i++ {
+		if items[i].CreatedAt.Time.After(best.CreatedAt.Time) {
+			best = items[i]
+		}
+	}
+	return &best
+}
+
+func (c *SyncCoordinator) broadcastEnvelope(ctx context.Context, env model.SyncEnvelope) {
+	c.mu.Lock()
+	lanT := c.lanTransport
+	relayT := c.relayTransport
+	blobC := c.blobClient
+	lanEnabled := c.prefs.IsLANEnabled
+	relayEnabled := c.prefs.IsRelayEnabled
+	c.mu.Unlock()
+
+	var wg sync.WaitGroup
+	if lanEnabled && lanT != nil && lanT.IsAvailable() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = lanT.Send(ctx, env)
+		}()
+	}
+	if relayEnabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if relayT != nil && relayT.IsAvailable() {
+				if err := relayT.Send(ctx, env); err == nil {
+					return
+				}
+			}
+			if blobC != nil {
+				token, _ := c.crypto.DeriveRoomAuthToken()
+				_ = blobC.PublishEnvelope(ctx, env, token)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 // Delete removes an item from ClipStore and prunes orphaned media files.
 func (c *SyncCoordinator) Delete(id string) error {
 	if err := c.store.Delete(id); err != nil {
 		return err
 	}
 	c.PruneOrphanMediaFiles()
+	return nil
+}
+
+// DeleteAndSync marks an item as a tombstone with a fresh HLC timestamp, cleans up local media,
+// and broadcasts the tombstone envelope across all enabled transports.
+func (c *SyncCoordinator) DeleteAndSync(ctx context.Context, id string) error {
+	now := time.Now().UTC()
+	existing, _ := c.store.Item(id, true)
+
+	c.mu.Lock()
+	if existing != nil && existing.HLCTimestamp != nil && *existing.HLCTimestamp != "" {
+		c.hlcClock.Receive(*existing.HLCTimestamp, now)
+	}
+	freshHLC := c.hlcClock.Tick(now)
+	lanT := c.lanTransport
+	relayT := c.relayTransport
+	blobC := c.blobClient
+	lanEnabled := c.prefs.IsLANEnabled
+	relayEnabled := c.prefs.IsRelayEnabled
+	c.mu.Unlock()
+
+	var tombstone model.ClipItem
+	if existing != nil {
+		tombstone = existing.Clone()
+	} else {
+		tombstone = model.ClipItem{
+			ID:               id,
+			Kind:             model.KindText,
+			OriginDeviceID:   c.deviceID,
+			OriginDeviceName: c.deviceName,
+			Tags:             []string{},
+			CreatedAt:        model.Timestamp{Time: now},
+			UpdatedAt:        model.Timestamp{Time: now},
+		}
+	}
+	delTS := model.Timestamp{Time: now}
+	nextUpdated := now
+	if existing != nil {
+		minUpdated := existing.UpdatedAt.Time.Add(time.Millisecond)
+		if minUpdated.After(nextUpdated) {
+			nextUpdated = minUpdated
+		}
+	}
+	tombstone.Text = nil
+	tombstone.PayloadData = nil
+	tombstone.ThumbnailData = nil
+	tombstone.LocalMediaFileName = nil
+	tombstone.RemoteBlobID = nil
+	tombstone.IsPinned = false
+	tombstone.Tags = []string{}
+	tombstone.ExpiresAt = nil
+	tombstone.DeletedAt = &delTS
+	tombstone.UpdatedAt = model.Timestamp{Time: nextUpdated}
+	tombstone.HLCTimestamp = &freshHLC
+
+	if existing != nil && existing.LocalMediaFileName != nil && c.mediaStore != nil {
+		c.mediaStore.Delete(*existing.LocalMediaFileName)
+	}
+	if _, err := c.store.Upsert(tombstone); err != nil {
+		return err
+	}
+
+	env, err := c.crypto.Seal(tombstone, c.deviceID)
+	if err != nil {
+		return err
+	}
+
+	var wg sync.WaitGroup
+	if lanEnabled && lanT != nil && lanT.IsAvailable() {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = lanT.Send(ctx, env)
+		}()
+	}
+	if relayEnabled {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if relayT != nil && relayT.IsAvailable() {
+				if err := relayT.Send(ctx, env); err == nil {
+					return
+				}
+			}
+			if blobC != nil {
+				token, _ := c.crypto.DeriveRoomAuthToken()
+				_ = blobC.PublishEnvelope(ctx, env, token)
+			}
+		}()
+	}
+	wg.Wait()
 	return nil
 }
 

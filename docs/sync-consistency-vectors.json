@@ -1,0 +1,839 @@
+{
+  "version": 1,
+  "description": "ClipNest cross-platform sync consistency & convergence test vectors verified across Swift (InMemory/File/SQLite), Go (Memory/File), Kotlin (Android FileClipStore), and TypeScript (HarmonyOS InMemoryClipStore).",
+  "hashVectors": [
+    {
+      "name": "text_unicode",
+      "kind": "text",
+      "text": "Cross-device hello 剪存 2026!",
+      "expectedContentHash": "c694ab91e742ada699dac2823c15ae52fafaa76a7ea3e34185daaa95df7915da"
+    },
+    {
+      "name": "url_sample",
+      "kind": "url",
+      "text": "https://clipnest.app/sync?v=18",
+      "expectedContentHash": "29e9618b20db3a856e22eb1aaeeb00d439d6c0ac80edf8637ce7a5543f3f458f"
+    },
+    {
+      "name": "image_raw_bytes",
+      "kind": "image",
+      "payloadBase64": "iVBORw0KGgoAAQIDBAUGBxAgMEBQYHCA3q2+78r+ur4=",
+      "expectedContentHash": "4a127be6ea1161ac3db05323387d1c6bcf434de61fb75ee2eb4c924df5a0cfff"
+    }
+  ],
+  "mediaHashMatchVectors": [
+    {
+      "name": "image_exact_without_ocr",
+      "kind": "image",
+      "contentHash": "4a127be6ea1161ac3db05323387d1c6bcf434de61fb75ee2eb4c924df5a0cfff",
+      "payloadBase64": "iVBORw0KGgoAAQIDBAUGBxAgMEBQYHCA3q2+78r+ur4=",
+      "expectedMatch": true
+    },
+    {
+      "name": "image_async_ocr_text_fallback",
+      "kind": "image",
+      "text": "Invoice #2026-04",
+      "contentHash": "4a127be6ea1161ac3db05323387d1c6bcf434de61fb75ee2eb4c924df5a0cfff",
+      "payloadBase64": "iVBORw0KGgoAAQIDBAUGBxAgMEBQYHCA3q2+78r+ur4=",
+      "expectedMatch": true
+    },
+    {
+      "name": "image_with_ocr_hash_exact",
+      "kind": "image",
+      "text": "Invoice #2026-04",
+      "contentHash": "60c5626b1502afbc02be136c335c87d73592007650625305b7d06dbf57318e63",
+      "payloadBase64": "iVBORw0KGgoAAQIDBAUGBxAgMEBQYHCA3q2+78r+ur4=",
+      "expectedMatch": true
+    },
+    {
+      "name": "image_tampered_bytes_rejected",
+      "kind": "image",
+      "text": "Invoice #2026-04",
+      "contentHash": "4a127be6ea1161ac3db05323387d1c6bcf434de61fb75ee2eb4c924df5a0cfff",
+      "payloadBase64": "iVBORw0KGgoAAQIDBAUGBxAgMEBQYHCA3q2+78r+ur0=",
+      "expectedMatch": false
+    }
+  ],
+  "secretExclusionVectors": {
+    "excluded": [
+      "clipnest-key:abc123",
+      "  CLIPNEST-KEY:XYZ==\n",
+      "clipnest-pair://v2?k=abc",
+      "  CLIPNEST-PAIR://v2?k=XYZ  ",
+      "clipnest-kdf2:AAAAAAAAAAAAAAAAAAAAAA",
+      "\tClipNest-KDF2:test"
+    ],
+    "allowed": [
+      "Hello clipnest-key: inside text",
+      "https://example.com/?ref=clipnest-pair://",
+      "normal clipboard text"
+    ]
+  },
+  "hlcOrderVectors": [
+    {
+      "name": "earlier_physical_ms",
+      "lhs": "1775000000000-000f-dev-z",
+      "rhs": "1775000000001-0000-dev-a",
+      "expectedSign": -1
+    },
+    {
+      "name": "same_ms_hex_counter",
+      "lhs": "1775000000000-0009-dev-z",
+      "rhs": "1775000000000-000a-dev-a",
+      "expectedSign": -1
+    },
+    {
+      "name": "same_ms_same_counter_device_tiebreak",
+      "lhs": "1775000000000-000a-dev-a",
+      "rhs": "1775000000000-000a-dev-b",
+      "expectedSign": -1
+    },
+    {
+      "name": "identical_hlc",
+      "lhs": "1775000000000-000a-dev-a",
+      "rhs": "1775000000000-000a-dev-a",
+      "expectedSign": 0
+    }
+  ],
+  "convergenceScenarios": [
+    {
+      "name": "cross_device_30s_uuid_and_origin_convergence",
+      "description": "Within 30s, earlier creator's UUID and origin win regardless of arrival order ([A,B] vs [B,A]).",
+      "events": {
+        "A": {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "kind": "text",
+          "text": "Cross-device hello 剪存 2026!",
+          "contentHash": "c694ab91e742ada699dac2823c15ae52fafaa76a7ea3e34185daaa95df7915da",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0
+        },
+        "B": {
+          "id": "22222222-2222-4222-8222-222222222222",
+          "kind": "text",
+          "text": "Cross-device hello 剪存 2026!",
+          "contentHash": "c694ab91e742ada699dac2823c15ae52fafaa76a7ea3e34185daaa95df7915da",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 2,
+          "updatedOffsetSec": 2
+        }
+      },
+      "permutations": [
+        ["A", "B"],
+        ["B", "A"]
+      ],
+      "expectedActive": [
+        {
+          "id": "11111111-1111-4111-8111-111111111111",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0
+        }
+      ]
+    },
+    {
+      "name": "cross_device_30s_pin_and_metadata_commutativity",
+      "description": "Commutative merge of isPinned, tags, and remoteBlobID across [A,B] and [B,A] within 30s window.",
+      "events": {
+        "A": {
+          "id": "11111111-2222-4333-8444-111111111111",
+          "kind": "text",
+          "text": "Pinned metadata race clip",
+          "contentHash": "b371887ab7b7fb053c7c4b2fb2aad7587f6cffa382c8247802753ee58ba103ba",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0
+        },
+        "B": {
+          "id": "22222222-3333-4444-8555-222222222222",
+          "kind": "text",
+          "text": "Pinned metadata race clip",
+          "contentHash": "b371887ab7b7fb053c7c4b2fb2aad7587f6cffa382c8247802753ee58ba103ba",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": true,
+          "tags": ["work"],
+          "remoteBlobID": "blob-from-b",
+          "createdOffsetSec": 5,
+          "updatedOffsetSec": 5
+        }
+      },
+      "permutations": [
+        ["A", "B"],
+        ["B", "A"]
+      ],
+      "expectedActive": [
+        {
+          "id": "11111111-2222-4333-8444-111111111111",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": true,
+          "tags": ["work"],
+          "remoteBlobID": "blob-from-b",
+          "createdOffsetSec": 0
+        }
+      ]
+    },
+    {
+      "name": "cross_device_30s_equal_timestamp_tiebreak",
+      "description": "Equal createdAt breaks ties deterministically by smaller originDeviceID regardless of latest position or arrival order.",
+      "events": {
+        "A": {
+          "id": "33333333-1111-4111-8111-333333333333",
+          "kind": "text",
+          "text": "Equal timestamp tie clip",
+          "contentHash": "9962e8a4663d10da46bb39cddfe448a27dc47d9d19b31794f4525847ce021844",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 10,
+          "updatedOffsetSec": 10
+        },
+        "Z": {
+          "id": "44444444-1111-4111-8111-444444444444",
+          "kind": "text",
+          "text": "Equal timestamp tie clip",
+          "contentHash": "9962e8a4663d10da46bb39cddfe448a27dc47d9d19b31794f4525847ce021844",
+          "originDeviceID": "dev-z",
+          "originDeviceName": "Win Z",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 10,
+          "updatedOffsetSec": 10
+        }
+      },
+      "permutations": [
+        ["A", "Z"],
+        ["Z", "A"]
+      ],
+      "expectedActive": [
+        {
+          "id": "33333333-1111-4111-8111-333333333333",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 10
+        }
+      ]
+    },
+    {
+      "name": "same_device_30s_out_of_order_dedup",
+      "description": "Same originDeviceID duplicates within 30s also converge to the earlier UUID regardless of arrival order.",
+      "events": {
+        "E1": {
+          "id": "55555555-1111-4111-8111-555555555555",
+          "kind": "text",
+          "text": "Same device out of order",
+          "contentHash": "ec171a95dd9ec681994af5d48716e8ce845f728ad55331759ca07a7a2ecf75ce",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 20,
+          "updatedOffsetSec": 20
+        },
+        "E2": {
+          "id": "66666666-1111-4111-8111-666666666666",
+          "kind": "text",
+          "text": "Same device out of order",
+          "contentHash": "ec171a95dd9ec681994af5d48716e8ce845f728ad55331759ca07a7a2ecf75ce",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 24,
+          "updatedOffsetSec": 24
+        }
+      },
+      "permutations": [
+        ["E1", "E2"],
+        ["E2", "E1"]
+      ],
+      "expectedActive": [
+        {
+          "id": "55555555-1111-4111-8111-555555555555",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 20
+        }
+      ]
+    },
+    {
+      "name": "window_boundary_30s_exact_with_spacer",
+      "description": "Exact 30s separation with an intervening spacer is outside the strict < 30s dedup window.",
+      "events": {
+        "A": {
+          "id": "77777777-1111-4111-8111-777777777771",
+          "kind": "text",
+          "text": "Window boundary clip",
+          "contentHash": "e44f3a2dc8a52acd76b116f83f384cbfb4ad3136059ec821dd33668ebe57c0ee",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0
+        },
+        "M": {
+          "id": "77777777-1111-4111-8111-777777777772",
+          "kind": "text",
+          "text": "Unrelated spacer clip",
+          "contentHash": "7b491b38e74c644966144edd3dd69c81019bfe1e1aa4bea6e862b350b9c760ae",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 15,
+          "updatedOffsetSec": 15
+        },
+        "B": {
+          "id": "77777777-1111-4111-8111-777777777773",
+          "kind": "text",
+          "text": "Window boundary clip",
+          "contentHash": "e44f3a2dc8a52acd76b116f83f384cbfb4ad3136059ec821dd33668ebe57c0ee",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 30,
+          "updatedOffsetSec": 30
+        }
+      },
+      "permutations": [
+        ["A", "M", "B"],
+        ["B", "M", "A"]
+      ],
+      "expectedActive": [
+        {
+          "id": "77777777-1111-4111-8111-777777777773",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 30
+        },
+        {
+          "id": "77777777-1111-4111-8111-777777777772",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 15
+        },
+        {
+          "id": "77777777-1111-4111-8111-777777777771",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0
+        }
+      ]
+    },
+    {
+      "name": "beyond_30s_three_item_all_6_permutations",
+      "description": "Two identical-hash copies > 30s apart plus an intervening item converge identically across all 6 (3!) arrival permutations without associativity loss.",
+      "events": {
+        "A": {
+          "id": "88888888-1111-4111-8111-888888888881",
+          "kind": "text",
+          "text": "Beyond 30s latest clip",
+          "contentHash": "ffbdcf160aa5f31f84084f61c04e8cef9a3b4eded3f96cb7acc61dbdd17df01c",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0
+        },
+        "M": {
+          "id": "88888888-1111-4111-8111-888888888883",
+          "kind": "text",
+          "text": "Unrelated spacer clip",
+          "contentHash": "7b491b38e74c644966144edd3dd69c81019bfe1e1aa4bea6e862b350b9c760ae",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 30,
+          "updatedOffsetSec": 30
+        },
+        "B": {
+          "id": "88888888-1111-4111-8111-888888888882",
+          "kind": "text",
+          "text": "Beyond 30s latest clip",
+          "contentHash": "ffbdcf160aa5f31f84084f61c04e8cef9a3b4eded3f96cb7acc61dbdd17df01c",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 60,
+          "updatedOffsetSec": 60
+        }
+      },
+      "permutations": [
+        ["A", "M", "B"],
+        ["A", "B", "M"],
+        ["M", "A", "B"],
+        ["M", "B", "A"],
+        ["B", "A", "M"],
+        ["B", "M", "A"]
+      ],
+      "expectedActive": [
+        {
+          "id": "88888888-1111-4111-8111-888888888882",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 60
+        },
+        {
+          "id": "88888888-1111-4111-8111-888888888883",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 30
+        },
+        {
+          "id": "88888888-1111-4111-8111-888888888881",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0
+        }
+      ]
+    },
+    {
+      "name": "uuid_case_insensitive_and_origin_preservation",
+      "description": "Lowercase UUID update matches uppercase original, updates pin/tags, and preserves original creator provenance.",
+      "events": {
+        "ORIG": {
+          "id": "A1B2C3D4-E5F6-4789-ABCD-EF0123456789",
+          "kind": "text",
+          "text": "UUID case sensitivity clip",
+          "contentHash": "85aa66dfd15d8b2cb880137a6c9268e557eba878c5c07484678e137e26a7c212",
+          "originDeviceID": "mac-author",
+          "originDeviceName": "Mac Author",
+          "isPinned": false,
+          "tags": ["v1"],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0,
+          "hlcTimestamp": "1775000000000-0000-mac-author"
+        },
+        "UPD": {
+          "id": "a1b2c3d4-e5f6-4789-abcd-ef0123456789",
+          "kind": "text",
+          "text": "UUID case sensitivity clip",
+          "contentHash": "85aa66dfd15d8b2cb880137a6c9268e557eba878c5c07484678e137e26a7c212",
+          "originDeviceID": "iphone-peer",
+          "originDeviceName": "Peer iPhone",
+          "isPinned": true,
+          "tags": ["v1", "fav"],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 10,
+          "hlcTimestamp": "1775000010000-0000-iphone-peer"
+        }
+      },
+      "permutations": [
+        ["ORIG", "UPD"]
+      ],
+      "expectedActive": [
+        {
+          "id": "A1B2C3D4-E5F6-4789-ABCD-EF0123456789",
+          "originDeviceID": "mac-author",
+          "originDeviceName": "Mac Author",
+          "isPinned": true,
+          "tags": ["v1", "fav"],
+          "createdOffsetSec": 0
+        }
+      ]
+    },
+    {
+      "name": "tombstone_out_of_order_and_anti_resurrection",
+      "description": "Tombstone (even lowercase UUID arriving before original or replayed) deletes item and prevents resurrection.",
+      "events": {
+        "ORIG": {
+          "id": "DDDDDDDD-1111-4111-8111-DDDDDDDDDDDD",
+          "kind": "text",
+          "text": "Delete anti-resurrection clip",
+          "contentHash": "53f6dca985de7088a1cd35a59233b489854962171d8ad52d692366af8ac31fca",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": true,
+          "tags": ["secret"],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0,
+          "hlcTimestamp": "1775000000000-0000-dev-a"
+        },
+        "TOMB": {
+          "id": "dddddddd-1111-4111-8111-dddddddddddd",
+          "kind": "text",
+          "contentHash": "53f6dca985de7088a1cd35a59233b489854962171d8ad52d692366af8ac31fca",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 5,
+          "deletedOffsetSec": 5,
+          "hlcTimestamp": "1775000005000-0000-dev-b"
+        }
+      },
+      "permutations": [
+        ["ORIG", "TOMB"],
+        ["TOMB", "ORIG"],
+        ["ORIG", "TOMB", "ORIG"]
+      ],
+      "expectedActive": [],
+      "expectedDeletedIDs": ["DDDDDDDD-1111-4111-8111-DDDDDDDDDDDD"]
+    },
+    {
+      "name": "delete_then_recopy_fresh_uuid_allowed",
+      "description": "Deleting an item creates a tombstone for its UUID, while re-copying the same content with a fresh UUID is accepted.",
+      "events": {
+        "ORIG": {
+          "id": "EEEEEEEE-1111-4111-8111-EEEEEEEEEEE1",
+          "kind": "text",
+          "text": "Delete then recopy clip",
+          "contentHash": "3962d55874dbfb6e3782c522a80a9e696be6271a8eb003c7c2d762976ff39cda",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0,
+          "hlcTimestamp": "1775000000000-0000-dev-a"
+        },
+        "TOMB": {
+          "id": "EEEEEEEE-1111-4111-8111-EEEEEEEEEEE1",
+          "kind": "text",
+          "contentHash": "3962d55874dbfb6e3782c522a80a9e696be6271a8eb003c7c2d762976ff39cda",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 2,
+          "deletedOffsetSec": 2,
+          "hlcTimestamp": "1775000002000-0000-dev-a"
+        },
+        "RECOPY": {
+          "id": "EEEEEEEE-1111-4111-8111-EEEEEEEEEEE2",
+          "kind": "text",
+          "text": "Delete then recopy clip",
+          "contentHash": "3962d55874dbfb6e3782c522a80a9e696be6271a8eb003c7c2d762976ff39cda",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 5,
+          "updatedOffsetSec": 5,
+          "hlcTimestamp": "1775000005000-0000-dev-a"
+        }
+      },
+      "permutations": [
+        ["ORIG", "TOMB", "RECOPY"],
+        ["TOMB", "ORIG", "RECOPY"],
+        ["RECOPY", "TOMB", "ORIG"]
+      ],
+      "expectedActive": [
+        {
+          "id": "EEEEEEEE-1111-4111-8111-EEEEEEEEEEE2",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 5
+        }
+      ],
+      "expectedDeletedIDs": ["EEEEEEEE-1111-4111-8111-EEEEEEEEEEE1"]
+    },
+    {
+      "name": "tombstone_suppresses_pre_delete_cross_device_echo_all_6_permutations",
+      "description": "A pre-deletion cross-device echo (t+2s <= deletedAt t+5s, within 30s) converges to empty active set across all 6 (3!) arrival orders.",
+      "events": {
+        "A": {
+          "id": "AAAAAAAA-9999-4111-8111-AAAAAAAAAAA1",
+          "kind": "text",
+          "text": "Merge then delete clip",
+          "contentHash": "53ee9e191ff8aebeef7f1d7138d6cfff16bfe2d0374ff7b44dc6d84c4c75ef64",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0,
+          "hlcTimestamp": "1775000000000-0000-dev-a"
+        },
+        "B": {
+          "id": "BBBBBBBB-9999-4111-8111-BBBBBBBBBBB1",
+          "kind": "text",
+          "text": "Merge then delete clip",
+          "contentHash": "53ee9e191ff8aebeef7f1d7138d6cfff16bfe2d0374ff7b44dc6d84c4c75ef64",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": true,
+          "tags": [],
+          "createdOffsetSec": 2,
+          "updatedOffsetSec": 2,
+          "hlcTimestamp": "1775000002000-0000-dev-b"
+        },
+        "T": {
+          "id": "AAAAAAAA-9999-4111-8111-AAAAAAAAAAA1",
+          "kind": "text",
+          "contentHash": "53ee9e191ff8aebeef7f1d7138d6cfff16bfe2d0374ff7b44dc6d84c4c75ef64",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 5,
+          "deletedOffsetSec": 5,
+          "hlcTimestamp": "1775000005000-0000-dev-a"
+        }
+      },
+      "permutations": [
+        ["A", "B", "T"],
+        ["B", "A", "T"],
+        ["A", "T", "B"],
+        ["T", "A", "B"],
+        ["B", "T", "A"],
+        ["T", "B", "A"]
+      ],
+      "expectedActive": [],
+      "expectedDeletedIDs": ["AAAAAAAA-9999-4111-8111-AAAAAAAAAAA1"]
+    },
+    {
+      "name": "cross_device_merge_then_same_uuid_delete_converges",
+      "description": "Because canonical merge preserves winner UUID and does not inflate winner updatedAt from loser, a subsequent same-UUID delete (at t+1s < loser t+2s) deletes cleanly in both [A,B,T] and [B,A,T].",
+      "events": {
+        "A": {
+          "id": "AAAAAAAA-9999-4111-8111-AAAAAAAAAAAA",
+          "kind": "text",
+          "text": "Merge then delete clip",
+          "contentHash": "53ee9e191ff8aebeef7f1d7138d6cfff16bfe2d0374ff7b44dc6d84c4c75ef64",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0,
+          "hlcTimestamp": "1775000000000-0000-dev-a"
+        },
+        "B": {
+          "id": "BBBBBBBB-9999-4111-8111-BBBBBBBBBBBB",
+          "kind": "text",
+          "text": "Merge then delete clip",
+          "contentHash": "53ee9e191ff8aebeef7f1d7138d6cfff16bfe2d0374ff7b44dc6d84c4c75ef64",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": true,
+          "tags": [],
+          "createdOffsetSec": 2,
+          "updatedOffsetSec": 2,
+          "hlcTimestamp": "1775000002000-0000-dev-b"
+        },
+        "T": {
+          "id": "AAAAAAAA-9999-4111-8111-AAAAAAAAAAAA",
+          "kind": "text",
+          "contentHash": "53ee9e191ff8aebeef7f1d7138d6cfff16bfe2d0374ff7b44dc6d84c4c75ef64",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 1,
+          "deletedOffsetSec": 1,
+          "hlcTimestamp": "1775000001000-0000-dev-a"
+        }
+      },
+      "permutations": [
+        ["A", "B", "T"],
+        ["B", "A", "T"]
+      ],
+      "expectedActive": [],
+      "expectedDeletedIDs": ["AAAAAAAA-9999-4111-8111-AAAAAAAAAAAA"]
+    },
+    {
+      "name": "pin_unpin_same_second_hlc_lww",
+      "description": "Same-second pin then unpin with strictly increasing HLC converges to unpinned regardless of arrival order.",
+      "events": {
+        "PIN": {
+          "id": "CCCCCCCC-1111-4111-8111-CCCCCCCCCCC1",
+          "kind": "text",
+          "text": "Pin LWW and tiebreak clip",
+          "contentHash": "52468db8464dbb78717c4040e46548ed5a039a9d56b63e53d410f2381c59e3d0",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": true,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0,
+          "hlcTimestamp": "1775000000000-0001-dev-a"
+        },
+        "UNPIN": {
+          "id": "CCCCCCCC-1111-4111-8111-CCCCCCCCCCC1",
+          "kind": "text",
+          "text": "Pin LWW and tiebreak clip",
+          "contentHash": "52468db8464dbb78717c4040e46548ed5a039a9d56b63e53d410f2381c59e3d0",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0,
+          "hlcTimestamp": "1775000000000-0002-dev-a"
+        }
+      },
+      "permutations": [
+        ["PIN", "UNPIN"],
+        ["UNPIN", "PIN"]
+      ],
+      "expectedActive": [
+        {
+          "id": "CCCCCCCC-1111-4111-8111-CCCCCCCCCCC1",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0
+        }
+      ]
+    },
+    {
+      "name": "pin_same_timestamp_no_hlc_deterministic_tiebreak",
+      "description": "Concurrent same-UUID updates with identical updatedAt and no HLC deterministically converge to isPinned=true instead of first-writer-wins.",
+      "events": {
+        "PIN": {
+          "id": "CCCCCCCC-1111-4111-8111-CCCCCCCCCCC2",
+          "kind": "text",
+          "text": "Pin LWW and tiebreak clip",
+          "contentHash": "52468db8464dbb78717c4040e46548ed5a039a9d56b63e53d410f2381c59e3d0",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": true,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 5
+        },
+        "UNPIN": {
+          "id": "CCCCCCCC-1111-4111-8111-CCCCCCCCCCC2",
+          "kind": "text",
+          "text": "Pin LWW and tiebreak clip",
+          "contentHash": "52468db8464dbb78717c4040e46548ed5a039a9d56b63e53d410f2381c59e3d0",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 5
+        }
+      },
+      "permutations": [
+        ["PIN", "UNPIN"],
+        ["UNPIN", "PIN"]
+      ],
+      "expectedActive": [
+        {
+          "id": "CCCCCCCC-1111-4111-8111-CCCCCCCCCCC2",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": true,
+          "tags": [],
+          "createdOffsetSec": 0
+        }
+      ]
+    },
+    {
+      "name": "ordering_pinned_first_then_created_at_desc",
+      "description": "All stores sort by isPinned DESC, createdAt DESC (not updatedAt DESC).",
+      "events": {
+        "PINNED_OLD": {
+          "id": "99999999-1111-4111-8111-999999999991",
+          "kind": "text",
+          "text": "Order pinned old",
+          "contentHash": "90bb9d5e8e5b3a4c95879f89d43df2f8a918ac514eac2d65ba31899246d81737",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": true,
+          "tags": [],
+          "createdOffsetSec": 0,
+          "updatedOffsetSec": 0
+        },
+        "UNPINNED_NEWER": {
+          "id": "99999999-1111-4111-8111-999999999992",
+          "kind": "text",
+          "text": "Order unpinned newer",
+          "contentHash": "db80215abaa372cce60184d5757a2c07516b868f20ba4d5188cd32a0d64d10ac",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 20,
+          "updatedOffsetSec": 20
+        },
+        "UNPINNED_OLDER_EDITED": {
+          "id": "99999999-1111-4111-8111-999999999993",
+          "kind": "text",
+          "text": "Order unpinned older edited",
+          "contentHash": "4a11a4114bd9a2021c3d6568f0e313e7e84979590a9bbf5e7c0044a2d474776d",
+          "originDeviceID": "dev-c",
+          "originDeviceName": "Win C",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 10,
+          "updatedOffsetSec": 50
+        }
+      },
+      "permutations": [
+        ["PINNED_OLD", "UNPINNED_NEWER", "UNPINNED_OLDER_EDITED"],
+        ["UNPINNED_OLDER_EDITED", "UNPINNED_NEWER", "PINNED_OLD"]
+      ],
+      "expectedActive": [
+        {
+          "id": "99999999-1111-4111-8111-999999999991",
+          "originDeviceID": "dev-a",
+          "originDeviceName": "Mac A",
+          "isPinned": true,
+          "tags": [],
+          "createdOffsetSec": 0
+        },
+        {
+          "id": "99999999-1111-4111-8111-999999999992",
+          "originDeviceID": "dev-b",
+          "originDeviceName": "Phone B",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 20
+        },
+        {
+          "id": "99999999-1111-4111-8111-999999999993",
+          "originDeviceID": "dev-c",
+          "originDeviceName": "Win C",
+          "isPinned": false,
+          "tags": [],
+          "createdOffsetSec": 10
+        }
+      ]
+    }
+  ]
+}

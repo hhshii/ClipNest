@@ -15,6 +15,7 @@ export interface SyncEnvelopeInit {
   senderDeviceID: string;
   sentAt?: Date;
   ciphertext: Uint8Array;
+  isBackfill?: boolean;
 }
 
 export interface SyncEnvelope {
@@ -24,6 +25,7 @@ export interface SyncEnvelope {
   senderDeviceID: string;
   sentAt: Date;
   ciphertext: Uint8Array;
+  isBackfill?: boolean;
 }
 
 interface RawSyncEnvelopeJSON {
@@ -33,10 +35,11 @@ interface RawSyncEnvelopeJSON {
   senderDeviceID?: string;
   sentAt?: string;
   ciphertext?: string;
+  isBackfill?: boolean;
 }
 
 export function createSyncEnvelope(init: SyncEnvelopeInit): SyncEnvelope {
-  return {
+  const env: SyncEnvelope = {
     version: init.version ?? SYNC_ENVELOPE_CURRENT_VERSION,
     messageID: init.messageID ?? generateUUID(),
     roomID: init.roomID,
@@ -44,6 +47,10 @@ export function createSyncEnvelope(init: SyncEnvelopeInit): SyncEnvelope {
     sentAt: init.sentAt ? new Date(init.sentAt.getTime()) : new Date(),
     ciphertext: init.ciphertext,
   };
+  if (init.isBackfill === true) {
+    env.isBackfill = true;
+  }
+  return env;
 }
 
 /**
@@ -53,12 +60,15 @@ export function createSyncEnvelope(init: SyncEnvelopeInit): SyncEnvelope {
 export function serializeSyncEnvelopeJSON(envelope: SyncEnvelope): string {
   const entries: string[] = [
     `"ciphertext":${JSON.stringify(bytesToBase64(envelope.ciphertext))}`,
-    `"messageID":${JSON.stringify(envelope.messageID)}`,
-    `"roomID":${JSON.stringify(envelope.roomID)}`,
-    `"senderDeviceID":${JSON.stringify(envelope.senderDeviceID)}`,
-    `"sentAt":${JSON.stringify(formatIso8601UTC(envelope.sentAt))}`,
-    `"version":${Math.trunc(envelope.version)}`,
   ];
+  if (envelope.isBackfill === true) {
+    entries.push(`"isBackfill":true`);
+  }
+  entries.push(`"messageID":${JSON.stringify(envelope.messageID)}`);
+  entries.push(`"roomID":${JSON.stringify(envelope.roomID)}`);
+  entries.push(`"senderDeviceID":${JSON.stringify(envelope.senderDeviceID)}`);
+  entries.push(`"sentAt":${JSON.stringify(formatIso8601UTC(envelope.sentAt))}`);
+  entries.push(`"version":${Math.trunc(envelope.version)}`);
   return `{${entries.join(',')}}`;
 }
 
@@ -78,7 +88,7 @@ export function parseRawSyncEnvelope(raw: RawSyncEnvelopeJSON): SyncEnvelope {
   ) {
     throw new Error('Invalid SyncEnvelope JSON payload');
   }
-  return {
+  const env: SyncEnvelope = {
     version: raw.version,
     messageID: raw.messageID,
     roomID: raw.roomID,
@@ -86,4 +96,8 @@ export function parseRawSyncEnvelope(raw: RawSyncEnvelopeJSON): SyncEnvelope {
     sentAt: parseIso8601Date(raw.sentAt),
     ciphertext: base64ToBytes(raw.ciphertext),
   };
+  if (raw.isBackfill === true) {
+    env.isBackfill = true;
+  }
+  return env;
 }

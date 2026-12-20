@@ -420,8 +420,9 @@ class RelayAndCoordinatorTests {
             updatedAt = t0
         )
         val deduped = store.upsert(earlierA)
-        assertTrue(deduped is UpsertOutcome.IgnoredDuplicate)
-        assertEquals("dev-a", (deduped as UpsertOutcome.IgnoredDuplicate).existing.originDeviceID)
+        assertTrue(deduped is UpsertOutcome.Updated)
+        assertEquals(earlierA.id, (deduped as UpsertOutcome.Updated).item.id)
+        assertEquals("dev-a", deduped.item.originDeviceID)
 
         // listDevices() and list(originDeviceID=...)
         val devices = store.listDevices()

@@ -14,7 +14,8 @@ public enum ClipStoreDefaults {
 
 enum ClipConflictResolver {
     /// Returns `true` when `candidate` is strictly newer than `existing` according to HLC order
-    /// (when both carry `hlcTimestamp`), falling back to `updatedAt` with tombstone-wins tie-breaking.
+    /// (when both carry `hlcTimestamp`), falling back to `updatedAt` with deterministic
+    /// tombstone-wins and pinned-wins tie-breaking.
     static func isNewer(_ candidate: ClipItem, than existing: ClipItem) -> Bool {
         if let candidateHLC = candidate.hlcTimestamp,
            let existingHLC = existing.hlcTimestamp {
@@ -24,7 +25,13 @@ enum ClipConflictResolver {
             case .orderedAscending:
                 return false
             case .orderedSame:
-                return candidate.isDeleted && !existing.isDeleted
+                if candidate.isDeleted != existing.isDeleted {
+                    return candidate.isDeleted
+                }
+                if candidate.isPinned != existing.isPinned {
+                    return candidate.isPinned
+                }
+                return false
             }
         }
         if candidate.updatedAt > existing.updatedAt {
@@ -33,14 +40,17 @@ enum ClipConflictResolver {
         if candidate.updatedAt < existing.updatedAt {
             return false
         }
-        if candidate.isDeleted && !existing.isDeleted {
-            return true
-        }
-        if !candidate.isDeleted && existing.isDeleted {
-            return false
+        if candidate.isDeleted != existing.isDeleted {
+            return candidate.isDeleted
         }
         if candidate.hlcTimestamp != nil && existing.hlcTimestamp == nil {
             return true
+        }
+        if candidate.hlcTimestamp == nil && existing.hlcTimestamp != nil {
+            return false
+        }
+        if candidate.isPinned != existing.isPinned {
+            return candidate.isPinned
         }
         return false
     }
@@ -68,7 +78,8 @@ enum ClipConflictResolver {
 
     static let crossDeviceDedupWindow: TimeInterval = 30.0
 
-    /// Preserves the original creator's non-empty device provenance when updating an existing non-deleted item.
+    /// Preserves the original creator's non-empty device provenance and local-only media/OCR fields
+    /// when applying a same-UUID non-deleted metadata update (such as `togglePinAndSync`).
     static func preserveOrigin(from existing: ClipItem, into incoming: ClipItem) -> ClipItem {
         guard !existing.isDeleted else { return incoming }
         var merged = incoming
@@ -78,41 +89,118 @@ enum ClipConflictResolver {
         if !existing.originDeviceName.isEmpty {
             merged.originDeviceName = existing.originDeviceName
         }
+        if !merged.isDeleted && contentHashesEqual(existing.contentHash, merged.contentHash) {
+            if merged.localMediaFileName == nil, let localMedia = existing.localMediaFileName {
+                merged.localMediaFileName = localMedia
+            }
+            if merged.mediaByteSize == nil, let byteSize = existing.mediaByteSize {
+                merged.mediaByteSize = byteSize
+            }
+            if merged.remoteBlobID == nil, let blobID = existing.remoteBlobID {
+                merged.remoteBlobID = blobID
+            }
+            if (merged.thumbnailData?.isEmpty ?? true),
+               let thumb = existing.thumbnailData, !thumb.isEmpty {
+                merged.thumbnailData = thumb
+            }
+            if merged.kind == .image,
+               (merged.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true),
+               let existingOCR = existing.text,
+               !existingOCR.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                merged.text = existingOCR
+            }
+        }
         return merged
     }
 
-    /// Canonical winner predicate for cross-device content-hash duplicates within the 30-second window.
-    /// The strictly earlier creator wins; ties break deterministically by smaller `originDeviceID`.
-    static func incomingWinsCrossDeviceDedup(_ incoming: ClipItem, over existing: ClipItem) -> Bool {
-        guard incoming.originDeviceID != existing.originDeviceID else { return false }
-        if incoming.createdAt < existing.createdAt {
-            return true
-        }
-        if incoming.createdAt > existing.createdAt {
+    /// Returns `true` when `activeItem` is a pre-deletion cross-device echo covered by `tombstone`:
+    /// same non-empty `contentHash`, within the 30s dedup window of `tombstone.createdAt`,
+    /// and created at or before `tombstone.deletedAt`. Fresh re-copies (`createdAt > deletedAt`) are NOT suppressed.
+    static func isSuppressedByTombstone(_ activeItem: ClipItem, tombstone: ClipItem) -> Bool {
+        guard !activeItem.isDeleted,
+              let deletedAt = tombstone.deletedAt,
+              !tombstone.contentHash.isEmpty,
+              contentHashesEqual(activeItem.contentHash, tombstone.contentHash) else {
             return false
         }
-        return incoming.originDeviceID < existing.originDeviceID
+        guard abs(activeItem.createdAt.timeIntervalSince(tombstone.createdAt)) < crossDeviceDedupWindow else {
+            return false
+        }
+        return activeItem.createdAt <= deletedAt
     }
 
-    /// Merges useful local metadata from a displaced cross-device duplicate into the canonical earlier winner.
-    static func mergeCrossDeviceWinner(_ incoming: ClipItem, replacing existing: ClipItem) -> ClipItem {
-        var merged = incoming
-        if existing.isPinned {
+    /// Strict total-order canonical creator predicate for content-hash duplicates.
+    /// Earlier `createdAt` wins; ties break by non-empty & smaller `originDeviceID`,
+    /// then by smaller lowercased UUID so merges are commutative regardless of arrival order.
+    static func isEarlierCanonical(_ candidate: ClipItem, than existing: ClipItem) -> Bool {
+        if candidate.createdAt < existing.createdAt {
+            return true
+        }
+        if candidate.createdAt > existing.createdAt {
+            return false
+        }
+        let candOrigin = candidate.originDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let existOrigin = existing.originDeviceID.trimmingCharacters(in: .whitespacesAndNewlines)
+        if candOrigin != existOrigin {
+            if candOrigin.isEmpty { return false }
+            if existOrigin.isEmpty { return true }
+            return candOrigin < existOrigin
+        }
+        return candidate.id.uuidString.lowercased() < existing.id.uuidString.lowercased()
+    }
+
+    /// Canonical winner predicate for content-hash duplicates.
+    static func incomingWinsCrossDeviceDedup(_ incoming: ClipItem, over existing: ClipItem) -> Bool {
+        isEarlierCanonical(incoming, than: existing)
+    }
+
+    /// Deterministically merges metadata from a displaced content-hash duplicate (`loser`) into the
+    /// canonical earlier `winner`. Because `(winner, loser)` is chosen by a strict total order,
+    /// `resolveCrossDeviceDuplicate(incoming: A, existing: B)` and `(incoming: B, existing: A)`
+    /// always produce the exact same record.
+    static func mergeCrossDeviceWinner(_ winner: ClipItem, replacing loser: ClipItem) -> ClipItem {
+        var merged = winner
+        if merged.originDeviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !loser.originDeviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            merged.originDeviceID = loser.originDeviceID
+        }
+        if merged.originDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           !loser.originDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            merged.originDeviceName = loser.originDeviceName
+        }
+        if loser.isPinned {
             merged.isPinned = true
         }
-        if merged.localMediaFileName == nil, let existingLocal = existing.localMediaFileName {
-            merged.localMediaFileName = existingLocal
+        if merged.localMediaFileName == nil, let otherLocal = loser.localMediaFileName {
+            merged.localMediaFileName = otherLocal
         }
-        if merged.remoteBlobID == nil, let existingBlob = existing.remoteBlobID {
-            merged.remoteBlobID = existingBlob
+        if merged.remoteBlobID == nil, let otherBlob = loser.remoteBlobID {
+            merged.remoteBlobID = otherBlob
         }
-        if merged.thumbnailData == nil, let existingThumb = existing.thumbnailData {
-            merged.thumbnailData = existingThumb
+        if merged.mediaByteSize == nil, let otherSize = loser.mediaByteSize {
+            merged.mediaByteSize = otherSize
         }
-        if merged.tags.isEmpty && !existing.tags.isEmpty {
-            merged.tags = existing.tags
+        if (merged.thumbnailData?.isEmpty ?? true), let otherThumb = loser.thumbnailData, !otherThumb.isEmpty {
+            merged.thumbnailData = otherThumb
+        }
+        if merged.tags.isEmpty && !loser.tags.isEmpty {
+            merged.tags = loser.tags
         }
         return merged
+    }
+
+    /// Commutatively resolves a content-hash duplicate pair `(incoming, existing)` and reports
+    /// whether the stored record changed relative to `existing`.
+    static func resolveCrossDeviceDuplicate(incoming: ClipItem, existing: ClipItem) -> (merged: ClipItem, changed: Bool) {
+        let incomingWins = isEarlierCanonical(incoming, than: existing)
+        let winner = incomingWins ? incoming : existing
+        let loser = incomingWins ? existing : incoming
+        let merged = mergeCrossDeviceWinner(winner, replacing: loser)
+        return (merged, incomingWins || merged != existing)
+    }
+
+    static func contentHashesEqual(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.caseInsensitiveCompare(rhs) == .orderedSame
     }
 
     static func isTombstoneExpired(_ item: ClipItem, now: Date, retention: TimeInterval) -> Bool {
@@ -539,7 +627,7 @@ private struct ClipHistory {
     }
 
     mutating func upsert(_ item: ClipItem, now: Date) -> UpsertOutcome {
-        guard item.canUseContent(at: now) else {
+        guard item.isDeleted || item.canUseContent(at: now) else {
             return .ignoredDuplicate(item)
         }
 
@@ -556,30 +644,38 @@ private struct ClipHistory {
                 }
                 let merged = ClipConflictResolver.preserveOrigin(from: existing, into: item)
                 insert(merged, replacing: existingIndex)
+                if merged.isDeleted {
+                    purgeEchoesCoveredByTombstone(merged)
+                }
                 return .updated(merged)
             }
         }
 
-        // Always persist tombstones for unknown IDs so out-of-order older items cannot resurrect them.
+        // Always persist tombstones for unknown IDs so out-of-order older items cannot resurrect them,
+        // and purge any pre-deletion cross-device echoes already stored within the 30s window.
         if item.isDeleted {
             insert(item, replacing: existingIndex)
+            purgeEchoesCoveredByTombstone(item)
             return .inserted(item)
         }
 
+        // Reject late-arriving pre-deletion echoes covered by an already-persisted tombstone.
+        if let coveringTombstone = items.first(where: { ClipConflictResolver.isSuppressedByTombstone(item, tombstone: $0) }) {
+            return .ignoredDuplicate(coveringTombstone)
+        }
+
         // Cross-device & same-device recent content-hash dedup (30s window).
-        // Checked before `latest` so an earlier true creator can replace a slightly later Universal Clipboard echo.
         var recentMatchIndex: Int?
         for (idx, candidate) in items.enumerated() {
             guard !candidate.isDeleted,
                   !Self.isExpired(candidate, at: now),
-                  candidate.contentHash == item.contentHash,
+                  ClipConflictResolver.contentHashesEqual(candidate.contentHash, item.contentHash),
                   abs(candidate.createdAt.timeIntervalSince(item.createdAt)) < ClipConflictResolver.crossDeviceDedupWindow else {
                 continue
             }
             if let bestIdx = recentMatchIndex {
                 let best = items[bestIdx]
-                if candidate.createdAt < best.createdAt
-                    || (candidate.createdAt == best.createdAt && candidate.originDeviceID < best.originDeviceID) {
+                if ClipConflictResolver.isEarlierCanonical(candidate, than: best) {
                     recentMatchIndex = idx
                 }
             } else {
@@ -588,23 +684,49 @@ private struct ClipHistory {
         }
         if let recentMatchIndex {
             let recentSame = items[recentMatchIndex]
-            if ClipConflictResolver.incomingWinsCrossDeviceDedup(item, over: recentSame) {
-                let merged = ClipConflictResolver.mergeCrossDeviceWinner(item, replacing: recentSame)
-                insert(merged, replacing: recentMatchIndex)
-                return .updated(merged)
+            let resolved = ClipConflictResolver.resolveCrossDeviceDuplicate(incoming: item, existing: recentSame)
+            if resolved.changed {
+                insert(resolved.merged, replacing: recentMatchIndex)
+                return .updated(resolved.merged)
             }
             return .ignoredDuplicate(recentSame)
         }
 
-        let newestPinned = items.prefix(pinnedCount).first { !$0.isDeleted && !Self.isExpired($0, at: now) }
-        let newestUnpinned = items.dropFirst(pinnedCount).first { !$0.isDeleted && !Self.isExpired($0, at: now) }
-        let latest = [newestPinned, newestUnpinned].compactMap { $0 }.max { $0.createdAt < $1.createdAt }
-        if let latest, latest.contentHash == item.contentHash {
-            return .ignoredDuplicate(latest)
+        // Same-origin consecutive top-of-history dedup (e.g. host app + extension cold re-capture > 30s later).
+        // Restricted to identical originDeviceID with incoming.createdAt >= latest.createdAt so cross-device
+        // out-of-order sync beyond 30s remains strictly associative across all permutations.
+        var latestIndex: Int?
+        for (idx, candidate) in items.enumerated() {
+            guard !candidate.isDeleted, !Self.isExpired(candidate, at: now) else { continue }
+            if let bestIdx = latestIndex {
+                let best = items[bestIdx]
+                if candidate.createdAt > best.createdAt
+                    || (candidate.createdAt == best.createdAt && ClipConflictResolver.isEarlierCanonical(candidate, than: best)) {
+                    latestIndex = idx
+                }
+            } else {
+                latestIndex = idx
+            }
+        }
+        if let latestIndex {
+            let latest = items[latestIndex]
+            if !latest.originDeviceID.isEmpty,
+               latest.originDeviceID == item.originDeviceID,
+               item.createdAt >= latest.createdAt,
+               ClipConflictResolver.contentHashesEqual(latest.contentHash, item.contentHash) {
+                return .ignoredDuplicate(latest)
+            }
         }
 
         insert(item, replacing: existingIndex)
         return .inserted(item)
+    }
+
+    private mutating func purgeEchoesCoveredByTombstone(_ tombstone: ClipItem) {
+        guard tombstone.isDeleted, !tombstone.contentHash.isEmpty else { return }
+        items.removeAll { candidate in
+            candidate.id != tombstone.id && ClipConflictResolver.isSuppressedByTombstone(candidate, tombstone: tombstone)
+        }
     }
 
     mutating func updateLocalMedia(id: UUID, localMediaFileName: String, mediaByteSize: Int, now: Date) -> ClipItem? {
@@ -713,11 +835,12 @@ private struct ClipHistory {
     mutating func togglePin(id: UUID, now: Date) -> ClipItem? {
         guard let index = visibleIndex(for: id, now: now) else { return nil }
         var item = items[index]
-        item.isPinned.toggle()
-        item.updatedAt = now
-        if item.hlcTimestamp != nil {
-            item.hlcTimestamp = clock.tick(now: now)
+        if let existingHLC = item.hlcTimestamp {
+            _ = clock.receive(existingHLC, now: now)
         }
+        item.isPinned.toggle()
+        item.updatedAt = max(now, item.updatedAt.addingTimeInterval(0.001))
+        item.hlcTimestamp = clock.tick(now: now)
         insert(item, replacing: index)
         return item
     }

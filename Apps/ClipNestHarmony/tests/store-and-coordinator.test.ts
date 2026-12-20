@@ -232,7 +232,8 @@ describe('InMemoryClipStore deduplication, expiry, secret filter & sorting', () 
       createdAt: t0,
     });
     const dedupOutcome = await store.upsert(creatorFromA, tPlus15s);
-    expect(dedupOutcome.kind).toBe('ignoredDuplicate');
+    expect(dedupOutcome.kind).toBe('updated');
+    expect(dedupOutcome.item.id).toBe(creatorFromA.id);
     expect(dedupOutcome.item.originDeviceID).toBe('dev-a');
     expect(dedupOutcome.item.originDeviceName).toBe('Mac A');
     expect(dedupOutcome.item.createdAt.getTime()).toBe(t0.getTime());
@@ -254,7 +255,8 @@ describe('InMemoryClipStore deduplication, expiry, secret filter & sorting', () 
       createdAt: tPlus5s,
     });
     const tieOutcome = await store.upsert(tieLow, tPlus15s);
-    expect(tieOutcome.kind).toBe('ignoredDuplicate');
+    expect(tieOutcome.kind).toBe('updated');
+    expect(tieOutcome.item.id).toBe(tieLow.id);
     expect(tieOutcome.item.originDeviceID).toBe('dev-a');
 
     // Same-UUID update preserves original non-empty originDeviceID / originDeviceName

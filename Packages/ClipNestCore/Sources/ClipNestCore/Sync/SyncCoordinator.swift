@@ -568,6 +568,10 @@ public actor SyncCoordinator {
         if echo.suppressed {
             return SyncDeliveryReport(item: echo.existing ?? item, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
+        if let latest = await latestActiveItem(),
+           ClipConflictResolver.contentHashesEqual(latest.contentHash, hash) {
+            return SyncDeliveryReport(item: latest, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
 
         guard item.canUseContent() else {
             return SyncDeliveryReport(item: item, realtimeChannelUsed: nil, archivedToCloudKit: false)
@@ -592,6 +596,12 @@ public actor SyncCoordinator {
         }
         if case .ignoredDuplicate(let existing) = outcome {
             mediaStore.delete(fileName: savedLocalName)
+            return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
+        if case .updated(let existing) = outcome, existing.id != storedItem.id {
+            if existing.localMediaFileName != savedLocalName {
+                mediaStore.delete(fileName: savedLocalName)
+            }
             return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
 
@@ -733,6 +743,11 @@ public actor SyncCoordinator {
         if echo.suppressed {
             return SyncDeliveryReport(item: echo.existing ?? item, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
+        if let latest = await latestActiveItem(),
+           latest.id != item.id,
+           ClipConflictResolver.contentHashesEqual(latest.contentHash, item.contentHash) {
+            return SyncDeliveryReport(item: latest, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
         var stampedItem = item
         if let existingHLC = stampedItem.hlcTimestamp {
             _ = hlcClock.receive(existingHLC, now: max(Date(), stampedItem.updatedAt))
@@ -742,6 +757,9 @@ public actor SyncCoordinator {
 
         let outcome = try await store.upsert(persistedItem)
         if case .ignoredDuplicate(let existing) = outcome {
+            return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        }
+        if case .updated(let existing) = outcome, existing.id != persistedItem.id {
             return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
 
@@ -815,6 +833,89 @@ public actor SyncCoordinator {
             archivedToCloudKit: archived,
             cloudError: cloudErr
         )
+    }
+
+    /// Toggles the pinned status of an active item with a fresh HLC timestamp and broadcasts
+    /// the metadata update across all active transports as a silent backfill envelope so peers
+    /// converge pin state without overwriting their system pasteboard.
+    @discardableResult
+    public func togglePinAndSync(id: UUID) async throws -> ClipItem? {
+        let now = Date()
+        guard let existing = try await store.item(id: id, includeDeleted: false),
+              existing.canUseContent(at: now) else {
+            return nil
+        }
+        if let existingHLC = existing.hlcTimestamp {
+            _ = hlcClock.receive(existingHLC, now: now)
+        }
+        let freshHLC = hlcClock.tick(now: now)
+        var updated = existing
+        updated.isPinned.toggle()
+        updated.updatedAt = max(now, existing.updatedAt.addingTimeInterval(0.001))
+        updated.hlcTimestamp = freshHLC
+
+        let outcome = try await store.upsert(updated)
+        let persisted: ClipItem
+        switch outcome {
+        case .inserted(let saved), .updated(let saved):
+            persisted = saved
+        case .ignoredDuplicate(let current):
+            persisted = current
+        }
+
+        var wireItem = persisted
+        wireItem.localMediaFileName = nil
+        wireItem.payloadData = nil
+        let envelope = try crypto.seal(item: wireItem, senderDeviceID: deviceID, isBackfill: true)
+        await broadcastEnvelope(envelope)
+        return persisted
+    }
+
+    private func latestActiveItem() async -> ClipItem? {
+        guard let active = try? await store.list(limit: nil, query: nil, pinnedOnly: false, originDeviceID: nil) else {
+            return nil
+        }
+        return active.max { lhs, rhs in
+            if lhs.createdAt != rhs.createdAt {
+                return lhs.createdAt < rhs.createdAt
+            }
+            return ClipConflictResolver.isEarlierCanonical(rhs, than: lhs)
+        }
+    }
+
+    private func broadcastEnvelope(_ envelope: SyncEnvelope) async {
+        let lan = lanTransport
+        let relay = relayTransport
+        let activeBlobClient = blobClient
+        let activeCrypto = crypto
+        let cloud = cloudKitTransport
+
+        async let sendLAN: Void = {
+            guard let lan, await lan.isAvailable() else { return }
+            try? await lan.send(envelope)
+        }()
+
+        async let sendRelay: Void = {
+            if let relay, await relay.isAvailable() {
+                do {
+                    try await relay.send(envelope)
+                    return
+                } catch {
+                    // Fall through to HTTPS /publish if WebSocket failed mid-flight.
+                }
+            }
+            if let activeBlobClient {
+                let roomAuth = try? activeCrypto.deriveRoomAuthToken()
+                try? await activeBlobClient.publishEnvelope(envelope, roomAuthToken: roomAuth)
+            }
+        }()
+
+        async let sendCloud: Void = {
+            guard let cloud, await cloud.isAvailable() else { return }
+            try? await cloud.send(envelope)
+        }()
+
+        _ = await (sendLAN, sendRelay, sendCloud)
     }
 
     /// Marks the specified item as a tombstone with a fresh HLC timestamp in the local store,
@@ -939,7 +1040,17 @@ public actor SyncCoordinator {
             )
         }
 
-        guard item.originDeviceID != deviceID, item.canUseContent() else { return nil }
+        if item.originDeviceID == deviceID {
+            // Allow newer remote metadata updates (e.g. togglePinAndSync from another device)
+            // targeting an existing local active item, while still blocking stale/unknown echoes.
+            guard item.canUseContent(),
+                  let existing = try? await store.item(id: item.id, includeDeleted: false),
+                  ClipConflictResolver.isNewer(item, than: existing) else {
+                return nil
+            }
+        } else {
+            guard item.canUseContent() else { return nil }
+        }
         item.localMediaFileName = nil
 
         var freshlySavedFileName: String?
@@ -1022,6 +1133,9 @@ public actor SyncCoordinator {
             if channel == .lan {
                 lanDeliveryCounter += 1
                 lastLANDeliveryInstant = ContinuousClock.now
+            }
+            if saved.localMediaFileName != nil {
+                cancelMediaDownload(for: saved.id)
             }
             if downloadRemoteMedia, saved.hasBinaryMedia, saved.localMediaFileName == nil, let blobID = saved.remoteBlobID {
                 startCoalescedBlobDownload(for: saved, blobID: blobID)

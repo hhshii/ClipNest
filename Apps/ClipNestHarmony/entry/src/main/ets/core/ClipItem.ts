@@ -11,7 +11,15 @@ import { sha256HexParts } from './Sha256';
 export type ClipContentKind = 'text' | 'url' | 'image' | 'video' | 'color' | 'file';
 
 export const SYNC_KEY_PREFIX: string = 'clipnest-key:';
+export const PAIRING_URI_PREFIX: string = 'clipnest-pair://';
+export const KDF2_SALT_PREFIX: string = 'clipnest-kdf2:';
 export const SYNC_KEY_PASTEBOARD_LIFETIME_MS: number = 120_000;
+
+const EXCLUDED_SECRET_PREFIXES: string[] = [
+  SYNC_KEY_PREFIX,
+  PAIRING_URI_PREFIX,
+  KDF2_SALT_PREFIX,
+];
 
 export interface ClipItemInit {
   id?: string;
@@ -32,6 +40,8 @@ export interface ClipItemInit {
   createdAt?: Date;
   updatedAt?: Date;
   expiresAt?: Date;
+  deletedAt?: Date;
+  hlcTimestamp?: string;
 }
 
 export interface ClipItem {
@@ -53,6 +63,8 @@ export interface ClipItem {
   createdAt: Date;
   updatedAt: Date;
   expiresAt?: Date;
+  deletedAt?: Date;
+  hlcTimestamp?: string;
 }
 
 interface RawClipItemJSON {
@@ -74,6 +86,8 @@ interface RawClipItemJSON {
   createdAt?: string;
   updatedAt?: string;
   expiresAt?: string;
+  deletedAt?: string;
+  hlcTimestamp?: string;
 }
 
 const VALID_KINDS: string[] = ['text', 'url', 'image', 'video', 'color', 'file'];
@@ -127,6 +141,12 @@ export function createClipItem(init: ClipItemInit): ClipItem {
   if (init.expiresAt !== undefined) {
     item.expiresAt = new Date(init.expiresAt.getTime());
   }
+  if (init.deletedAt !== undefined) {
+    item.deletedAt = new Date(init.deletedAt.getTime());
+  }
+  if (init.hlcTimestamp !== undefined) {
+    item.hlcTimestamp = init.hlcTimestamp;
+  }
 
   return item;
 }
@@ -151,7 +171,13 @@ export function cloneClipItem(item: ClipItem): ClipItem {
     createdAt: item.createdAt,
     updatedAt: item.updatedAt,
     expiresAt: item.expiresAt,
+    deletedAt: item.deletedAt,
+    hlcTimestamp: item.hlcTimestamp,
   });
+}
+
+export function isDeletedClipItem(item: ClipItem): boolean {
+  return item.deletedAt !== undefined;
 }
 
 /**
@@ -179,7 +205,13 @@ export function computeClipHash(
  */
 export function isExcludedSecretText(text: string): boolean {
   const trimmed = text.trim();
-  return trimmed.slice(0, SYNC_KEY_PREFIX.length).toLowerCase() === SYNC_KEY_PREFIX;
+  const lower = trimmed.toLowerCase();
+  for (let i = 0; i < EXCLUDED_SECRET_PREFIXES.length; i++) {
+    if (lower.startsWith(EXCLUDED_SECRET_PREFIXES[i])) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function canUseContent(item: ClipItem, now: Date = new Date()): boolean {
@@ -197,7 +229,15 @@ export function hasBinaryMedia(item: ClipItem): boolean {
 }
 
 export function matchesMediaHash(item: ClipItem, data: Uint8Array): boolean {
-  return computeClipHash(item.kind, item.text, data) === item.contentHash;
+  const expected = item.contentHash.toLowerCase();
+  if (computeClipHash(item.kind, item.text, data).toLowerCase() === expected) {
+    return true;
+  }
+  return (
+    item.kind === 'image' &&
+    item.text !== undefined &&
+    computeClipHash(item.kind, undefined, data).toLowerCase() === expected
+  );
 }
 
 /**
@@ -209,8 +249,14 @@ export function serializeClipItemJSON(item: ClipItem): string {
 
   entries.push(`"contentHash":${JSON.stringify(item.contentHash)}`);
   entries.push(`"createdAt":${JSON.stringify(formatIso8601UTC(item.createdAt))}`);
+  if (item.deletedAt !== undefined) {
+    entries.push(`"deletedAt":${JSON.stringify(formatIso8601UTC(item.deletedAt))}`);
+  }
   if (item.expiresAt !== undefined) {
     entries.push(`"expiresAt":${JSON.stringify(formatIso8601UTC(item.expiresAt))}`);
+  }
+  if (item.hlcTimestamp !== undefined) {
+    entries.push(`"hlcTimestamp":${JSON.stringify(item.hlcTimestamp)}`);
   }
   entries.push(`"id":${JSON.stringify(item.id)}`);
   entries.push(`"isPinned":${item.isPinned ? 'true' : 'false'}`);
@@ -295,6 +341,8 @@ export function parseRawClipItem(raw: RawClipItemJSON): ClipItem {
     createdAt: parseIso8601Date(raw.createdAt),
     updatedAt: parseIso8601Date(raw.updatedAt),
     expiresAt: typeof raw.expiresAt === 'string' ? parseIso8601Date(raw.expiresAt) : undefined,
+    deletedAt: typeof raw.deletedAt === 'string' ? parseIso8601Date(raw.deletedAt) : undefined,
+    hlcTimestamp: typeof raw.hlcTimestamp === 'string' ? raw.hlcTimestamp : undefined,
   });
 }
 

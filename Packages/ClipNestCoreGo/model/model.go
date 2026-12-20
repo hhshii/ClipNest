@@ -38,7 +38,9 @@ const (
 const (
 	// SyncKeyPrefix is the clipboard prefix used for manual E2EE key export.
 	// Items starting with this prefix (case-insensitive) are never stored or synced.
-	SyncKeyPrefix = "clipnest-key:"
+	SyncKeyPrefix    = "clipnest-key:"
+	PairingURIPrefix = "clipnest-pair://"
+	KDF2SaltPrefix   = "clipnest-kdf2:"
 
 	// DefaultRelayURL is empty in distributed builds; local developers may inject
 	// CLIPNEST_DEFAULT_RELAY_URL via environment variables (see DefaultRelayURLFromEnv).
@@ -126,6 +128,13 @@ type ClipItem struct {
 	CreatedAt          Timestamp       `json:"createdAt"`
 	UpdatedAt          Timestamp       `json:"updatedAt"`
 	ExpiresAt          *Timestamp      `json:"expiresAt,omitempty"`
+	DeletedAt          *Timestamp      `json:"deletedAt,omitempty"`
+	HLCTimestamp       *string         `json:"hlcTimestamp,omitempty"`
+}
+
+// IsDeleted reports whether this ClipItem is a deletion tombstone.
+func (c ClipItem) IsDeleted() bool {
+	return c.DeletedAt != nil
 }
 
 // MarshalJSON ensures Tags is never encoded as JSON null (Swift expects a JSON array).
@@ -190,13 +199,15 @@ func ComputeHash(kind ClipContentKind, text *string, payloadData []byte) string 
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// IsExcludedSecretText returns true if trimmed text begins with "clipnest-key:" (case-insensitive).
+// IsExcludedSecretText returns true if trimmed text begins with any ClipNest secret prefix (case-insensitive).
 func IsExcludedSecretText(text string) bool {
 	trimmed := strings.TrimSpace(text)
-	if len(trimmed) < len(SyncKeyPrefix) {
-		return false
+	for _, prefix := range []string{SyncKeyPrefix, PairingURIPrefix, KDF2SaltPrefix} {
+		if len(trimmed) >= len(prefix) && strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			return true
+		}
 	}
-	return strings.EqualFold(trimmed[:len(SyncKeyPrefix)], SyncKeyPrefix)
+	return false
 }
 
 // CanUseContent reports whether the item is not expired and does not contain excluded secret text.
@@ -215,9 +226,14 @@ func (c ClipItem) HasBinaryMedia() bool {
 	return c.Kind == KindImage || c.Kind == KindVideo || c.Kind == KindFile
 }
 
-// MatchesMediaHash checks whether raw media bytes match the item's authenticated ContentHash.
+// MatchesMediaHash checks whether raw media bytes match the item's authenticated ContentHash,
+// including the Build 18 async-OCR fallback where image items carry OCR text while contentHash
+// was computed over `(kind, nil, rawBytes)`.
 func (c ClipItem) MatchesMediaHash(data []byte) bool {
-	return ComputeHash(c.Kind, c.Text, data) == c.ContentHash
+	if strings.EqualFold(ComputeHash(c.Kind, c.Text, data), c.ContentHash) {
+		return true
+	}
+	return c.Kind == KindImage && c.Text != nil && strings.EqualFold(ComputeHash(c.Kind, nil, data), c.ContentHash)
 }
 
 // Clone returns a deep copy of the ClipItem so callers cannot mutate stored slices/pointers.
@@ -261,6 +277,14 @@ func (c ClipItem) Clone() ClipItem {
 	if c.ExpiresAt != nil {
 		v := *c.ExpiresAt
 		out.ExpiresAt = &v
+	}
+	if c.DeletedAt != nil {
+		v := *c.DeletedAt
+		out.DeletedAt = &v
+	}
+	if c.HLCTimestamp != nil {
+		v := *c.HLCTimestamp
+		out.HLCTimestamp = &v
 	}
 	return out
 }

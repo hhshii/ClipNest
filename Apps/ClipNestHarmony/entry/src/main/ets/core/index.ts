@@ -3,6 +3,7 @@ export * from './Sha256';
 export * from './CryptoEngine';
 export * from './WebCryptoEngine';
 export * from './ClipItem';
+export * from './HybridLogicalClock';
 export * from './SyncEnvelope';
 export * from './LANFrameCodec';
 export * from './E2EECrypto';

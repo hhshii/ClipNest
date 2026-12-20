@@ -1705,7 +1705,7 @@ final class IOSClipViewModel {
             }
         }
         Task {
-            _ = try? await store.togglePin(id: item.id)
+            _ = try? await coordinator.togglePinAndSync(id: item.id)
             await reload()
         }
     }

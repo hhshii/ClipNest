@@ -119,7 +119,7 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
             coordinator.events.collect { event ->
                 when (event) {
                     is SyncDiagnosticEvent.RemoteItemReceived -> {
-                        if (event.source == ReceiveSource.REALTIME || !_isPulling.value) {
+                        if (!event.item.isDeleted && (event.source == ReceiveSource.REALTIME || !_isPulling.value)) {
                             showToast("已同步来自 ${event.item.originDeviceName} 的剪贴板")
                         }
                     }
@@ -391,7 +391,7 @@ class ClipNestViewModel(application: Application) : AndroidViewModel(application
 
     fun deleteItem(item: ClipItem) {
         viewModelScope.launch {
-            coordinator.deleteItem(item.id)
+            coordinator.deleteAndSync(item.id)
             showToast("已删除")
         }
     }

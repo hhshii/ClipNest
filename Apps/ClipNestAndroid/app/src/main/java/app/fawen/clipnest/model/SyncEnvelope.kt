@@ -15,7 +15,8 @@ data class SyncEnvelope(
     @Serializable(with = IsoInstantSerializer::class)
     val sentAt: Instant = Instant.now().truncatedTo(ChronoUnit.SECONDS),
     @Serializable(with = Base64ByteArraySerializer::class)
-    val ciphertext: ByteArray
+    val ciphertext: ByteArray,
+    val isBackfill: Boolean? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -25,7 +26,8 @@ data class SyncEnvelope(
             roomID == other.roomID &&
             senderDeviceID == other.senderDeviceID &&
             sentAt == other.sentAt &&
-            ciphertext.contentEquals(other.ciphertext)
+            ciphertext.contentEquals(other.ciphertext) &&
+            (isBackfill == true) == (other.isBackfill == true)
     }
 
     override fun hashCode(): Int {

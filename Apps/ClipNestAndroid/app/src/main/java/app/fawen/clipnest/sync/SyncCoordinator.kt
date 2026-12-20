@@ -4,6 +4,7 @@ import app.fawen.clipnest.crypto.E2EECrypto
 import app.fawen.clipnest.detection.ContentClassifier
 import app.fawen.clipnest.model.ClipContentKind
 import app.fawen.clipnest.model.ClipItem
+import app.fawen.clipnest.model.HybridLogicalClock
 import app.fawen.clipnest.model.SyncChannelKind
 import app.fawen.clipnest.model.SyncEnvelope
 import app.fawen.clipnest.model.SyncSettings
@@ -98,6 +99,9 @@ class SyncCoordinator(
     // Bounded multi-entry TTL echo-suppression cache (30s, max 64 entries).
     private val echoCacheLock = Any()
     private val echoCache = LinkedHashMap<String, Long>(64, 0.75f, false)
+
+    private val hlcLock = Any()
+    private val hlcClock = HybridLogicalClock(deviceID)
 
     // Bounded fast-path deduplication for multi-channel (LAN + Relay) arrival.
     private val completedMessageIDs = Collections.synchronizedMap(
@@ -486,9 +490,15 @@ class SyncCoordinator(
             )
             return SyncDeliveryReport(skipped, sentViaLan = false, sentViaRelay = false, skippedReason = "媒体刚同步，无需重复发送")
         }
+        latestActiveItem()?.let { latest ->
+            if (latest.contentHash.equals(hash, ignoreCase = true)) {
+                return SyncDeliveryReport(latest, sentViaLan = false, sentViaRelay = false, skippedReason = "已存在相同媒体")
+            }
+        }
         val ext = MediaFileStore.fileExtension(kind, mimeType, fileName)
         val savedLocalName = mediaStore.save(data, itemID, ext)
 
+        val freshHlc = synchronized(hlcLock) { hlcClock.tick(Instant.now()) }
         val storedItem = ClipItem(
             id = itemID,
             kind = kind,
@@ -501,7 +511,8 @@ class SyncCoordinator(
             contentHash = hash,
             originDeviceID = deviceID,
             originDeviceName = deviceName,
-            tags = tags
+            tags = tags,
+            hlcTimestamp = freshHlc
         )
 
         val outcome = try {
@@ -514,6 +525,13 @@ class SyncCoordinator(
             mediaStore.delete(savedLocalName)
             reloadItems()
             return SyncDeliveryReport(outcome.existing, sentViaRelay = false, skippedReason = "已存在相同媒体")
+        }
+        if (outcome is UpsertOutcome.Updated && !outcome.item.id.equals(storedItem.id, ignoreCase = true)) {
+            if (outcome.item.localMediaFileName != savedLocalName) {
+                mediaStore.delete(savedLocalName)
+            }
+            reloadItems()
+            return SyncDeliveryReport(outcome.item, sentViaRelay = false, skippedReason = "已存在相同媒体")
         }
 
         reloadItems()
@@ -593,20 +611,42 @@ class SyncCoordinator(
         if (isEchoSuppressed(item)) {
             return SyncDeliveryReport(item, sentViaLan = false, sentViaRelay = false, skippedReason = "内容刚同步，无需重复发送")
         }
-        val outcome = store.upsert(item)
+        latestActiveItem()?.let { latest ->
+            if (!latest.id.equals(item.id, ignoreCase = true) &&
+                latest.contentHash.equals(item.contentHash, ignoreCase = true)
+            ) {
+                return SyncDeliveryReport(latest, sentViaLan = false, sentViaRelay = false, skippedReason = "内容未变化")
+            }
+        }
+        val tickAt = maxOf(Instant.now(), item.updatedAt)
+        val stampedHlc = synchronized(hlcLock) {
+            item.hlcTimestamp?.takeIf { it.isNotEmpty() }?.let { hlcClock.receive(it, tickAt) }
+            hlcClock.tick(tickAt)
+        }
+        val stampedItem = item.copy(hlcTimestamp = stampedHlc)
+        val outcome = store.upsert(stampedItem)
         reloadItems()
         if (outcome is UpsertOutcome.IgnoredDuplicate) {
             return SyncDeliveryReport(outcome.existing, sentViaLan = false, sentViaRelay = false, skippedReason = "内容未变化")
+        }
+        if (outcome is UpsertOutcome.Updated && !outcome.item.id.equals(stampedItem.id, ignoreCase = true)) {
+            return SyncDeliveryReport(outcome.item, sentViaLan = false, sentViaRelay = false, skippedReason = "内容未变化")
+        }
+
+        val persisted = when (outcome) {
+            is UpsertOutcome.Inserted -> outcome.item
+            is UpsertOutcome.Updated -> outcome.item
+            is UpsertOutcome.IgnoredDuplicate -> outcome.existing
         }
 
         val activeLan = lanTransport
         val lanEnabled = _settings.value.isLanEnabled
         val relayEnabled = _settings.value.isRelayEnabled
         if (!lanEnabled && !relayEnabled) {
-            return SyncDeliveryReport(item, sentViaLan = false, sentViaRelay = false)
+            return SyncDeliveryReport(persisted, sentViaLan = false, sentViaRelay = false)
         }
 
-        val wireItem = item.copy(localMediaFileName = null)
+        val wireItem = persisted.copy(localMediaFileName = null)
         val envelope = crypto.seal(wireItem, deviceID)
         var sentViaLan = false
         var sentViaRelay = false
@@ -630,7 +670,7 @@ class SyncCoordinator(
             sentViaLan = lanDeferred.await()
             sentViaRelay = relayDeferred.await()
         }
-        return SyncDeliveryReport(item, sentViaLan = sentViaLan, sentViaRelay = sentViaRelay)
+        return SyncDeliveryReport(persisted, sentViaLan = sentViaLan, sentViaRelay = sentViaRelay)
     }
 
     private suspend fun sendOverRelayOrPublish(envelope: SyncEnvelope, authToken: String?): Boolean {
@@ -867,17 +907,63 @@ class SyncCoordinator(
             _events.tryEmit(SyncDiagnosticEvent.DecryptionFailed(envelope.senderDeviceID, channel))
             return IncomingResult(null, false)
         }
-        if (opened.originDeviceID == deviceID || !opened.canUseContent()) return IncomingResult(null, false)
 
-        // Clock-skew guard: clamp future remote timestamps to <= now + 5000ms.
-        val maxAllowedInstant = Instant.now().plusMillis(MAX_CLOCK_SKEW_MS)
+        // Clock-skew guard: clamp future remote createdAt to <= now + 5000ms.
+        // Never clamp updatedAt so LWW ordering across out-of-order updates stays monotonic.
+        val now = Instant.now()
+        val maxAllowedInstant = now.plusMillis(MAX_CLOCK_SKEW_MS)
         val clampedCreatedAt = if (opened.createdAt.isAfter(maxAllowedInstant)) maxAllowedInstant else opened.createdAt
-        val clampedUpdatedAt = if (opened.updatedAt.isAfter(maxAllowedInstant)) maxAllowedInstant else opened.updatedAt
+
+        opened.hlcTimestamp?.takeIf { it.isNotEmpty() }?.let { remoteHlc ->
+            synchronized(hlcLock) { hlcClock.receive(remoteHlc, now) }
+        }
+
+        // Process tombstones BEFORE originDeviceID self-check because another device may delete
+        // an item originally created by this device.
+        if (opened.isDeleted) {
+            val tombstone = opened.copy(
+                createdAt = clampedCreatedAt,
+                localMediaFileName = null,
+                payloadData = null,
+                thumbnailData = null,
+                isPinned = false
+            )
+            val previousMedia = store.item(tombstone.id, includeDeleted = false)?.localMediaFileName
+            val outcome = store.upsert(tombstone)
+            return when (outcome) {
+                is UpsertOutcome.Inserted, is UpsertOutcome.Updated -> {
+                    val saved = if (outcome is UpsertOutcome.Inserted) outcome.item else (outcome as UpsertOutcome.Updated).item
+                    inFlightBlobDownloads.remove(saved.id.lowercase(Locale.US))?.cancel()
+                    inFlightBlobDownloads.remove(saved.id)?.cancel()
+                    previousMedia?.let { mediaStore.delete(it) }
+                    completedMessageIDs[msgKey] = true
+                    if (channel == SyncChannelKind.LAN) lanDeliveryCounter.incrementAndGet()
+                    if (reloadAfter) reloadItems()
+                    if (emitEvent && activePullBatchDepth.get() == 0) {
+                        _events.tryEmit(SyncDiagnosticEvent.RemoteItemReceived(saved, channel, source))
+                    }
+                    IncomingResult(saved, true)
+                }
+                is UpsertOutcome.IgnoredDuplicate -> {
+                    if (outcome.existing.isDeleted) {
+                        completedMessageIDs[msgKey] = true
+                    }
+                    IncomingResult(null, false)
+                }
+            }
+        }
+
+        if (opened.originDeviceID == deviceID) {
+            if (!opened.canUseContent() || store.item(opened.id, includeDeleted = false) == null) {
+                return IncomingResult(null, false)
+            }
+        } else if (!opened.canUseContent()) {
+            return IncomingResult(null, false)
+        }
 
         var sanitized = opened.copy(
             localMediaFileName = null,
-            createdAt = clampedCreatedAt,
-            updatedAt = clampedUpdatedAt
+            createdAt = clampedCreatedAt
         )
         var freshlySavedFile: String? = null
         var rawMediaPayload: ByteArray? = null
@@ -898,10 +984,12 @@ class SyncCoordinator(
         when (val outcome = store.upsert(sanitized)) {
             is UpsertOutcome.IgnoredDuplicate -> {
                 val existing = outcome.existing
-                suppressLocalEcho(existing)
-                rawMediaPayload?.let { suppressLocalEchoMedia(it, existing.contentHash) }
+                if (!existing.isDeleted) {
+                    suppressLocalEcho(existing)
+                    rawMediaPayload?.let { suppressLocalEchoMedia(it, existing.contentHash) }
+                }
                 if (freshlySavedFile != null) {
-                    if (existing.localMediaFileName == null && existing.kind == sanitized.kind &&
+                    if (!existing.isDeleted && existing.localMediaFileName == null && existing.kind == sanitized.kind &&
                         existing.contentHash.equals(sanitized.contentHash, ignoreCase = true)
                     ) {
                         val attached = store.attachLocalMedia(existing, freshlySavedFile, sanitized.mediaByteSize ?: 0)
@@ -925,15 +1013,20 @@ class SyncCoordinator(
                 if (channel == SyncChannelKind.LAN) lanDeliveryCounter.incrementAndGet()
                 if (outcome is UpsertOutcome.Inserted) _keyMismatchWarning.value = false
                 if (reloadAfter) reloadItems()
+                if (saved.localMediaFileName != null) {
+                    inFlightBlobDownloads.remove(saved.id.lowercase(Locale.US))?.cancel()
+                    inFlightBlobDownloads.remove(saved.id)?.cancel()
+                }
                 if (outcome is UpsertOutcome.Inserted) {
+                    val effectiveSource = if (envelope.isBackfill == true) ReceiveSource.BACKFILL else source
                     if (activePullBatchDepth.get() > 0) {
                         recordPullBatchCandidate(saved, channel)
                     } else if (emitEvent) {
-                        _events.tryEmit(SyncDiagnosticEvent.RemoteItemReceived(saved, channel, source))
+                        _events.tryEmit(SyncDiagnosticEvent.RemoteItemReceived(saved, channel, effectiveSource))
                     }
-                    if (downloadRemoteMedia && saved.hasBinaryMedia && saved.localMediaFileName == null && saved.remoteBlobID != null) {
-                        scheduleBlobDownload(saved, saved.remoteBlobID)
-                    }
+                }
+                if (downloadRemoteMedia && saved.hasBinaryMedia && saved.localMediaFileName == null && saved.remoteBlobID != null) {
+                    scheduleBlobDownload(saved, saved.remoteBlobID)
                 }
                 return IncomingResult(saved, outcome is UpsertOutcome.Inserted)
             }
@@ -957,6 +1050,9 @@ class SyncCoordinator(
         item.localMediaFileName?.let { local ->
             mediaStore.fileFor(local)?.let { return it }
         }
+        store.item(item.id, includeDeleted = false)?.localMediaFileName?.let { local ->
+            mediaStore.fileFor(local)?.let { return it }
+        }
         val blobID = item.remoteBlobID ?: return null
         return downloadAndAttachBlob(item, blobID)
     }
@@ -964,6 +1060,9 @@ class SyncCoordinator(
     private suspend fun downloadAndAttachBlob(item: ClipItem, blobID: String): File? {
         val client = blobClient ?: return null
         val creds = runCatching { crypto.sessionCredentials() }.getOrNull() ?: return null
+        store.item(item.id, includeDeleted = false)?.localMediaFileName?.let { existingLocal ->
+            mediaStore.fileFor(existingLocal)?.let { return it }
+        }
         return try {
             val encrypted = client.downloadEncryptedBlob(creds.roomID, blobID, creds.roomAuthToken)
             val aad = E2EECrypto.blobAAD(creds.roomID, blobID)
@@ -977,6 +1076,9 @@ class SyncCoordinator(
             val attached = store.attachLocalMedia(item, savedName, plaintext.size)
             if (attached == null) {
                 mediaStore.delete(savedName)
+                store.item(item.id, includeDeleted = false)?.localMediaFileName?.let { existingLocal ->
+                    return mediaStore.fileFor(existingLocal)
+                }
                 return null
             }
             suppressLocalEchoMedia(plaintext, item.contentHash)
@@ -989,16 +1091,126 @@ class SyncCoordinator(
         }
     }
 
-    suspend fun togglePin(id: String) {
-        store.togglePin(id)
+    suspend fun togglePin(id: String): ClipItem? {
+        return togglePinAndSync(id)
+    }
+
+    suspend fun togglePinAndSync(id: String): ClipItem? {
+        val now = Instant.now()
+        val existing = store.item(id, includeDeleted = false) ?: return null
+        if (!existing.canUseContent(now)) return null
+        val freshHlc = synchronized(hlcLock) {
+            existing.hlcTimestamp?.takeIf { it.isNotEmpty() }?.let { hlcClock.receive(it, now) }
+            hlcClock.tick(now)
+        }
+        val nextUpdatedAt = maxOf(now, existing.updatedAt.plusMillis(1))
+        val updated = existing.copy(
+            isPinned = !existing.isPinned,
+            updatedAt = nextUpdatedAt,
+            hlcTimestamp = freshHlc
+        )
+        val outcome = store.upsert(updated)
+        val persisted = when (outcome) {
+            is UpsertOutcome.Inserted -> outcome.item
+            is UpsertOutcome.Updated -> outcome.item
+            is UpsertOutcome.IgnoredDuplicate -> outcome.existing
+        }
         reloadItems()
+
+        val activeLan = lanTransport
+        val lanEnabled = _settings.value.isLanEnabled
+        val relayEnabled = _settings.value.isRelayEnabled
+        if (lanEnabled || relayEnabled) {
+            val wireItem = persisted.copy(localMediaFileName = null, payloadData = null)
+            val envelope = crypto.seal(wireItem, deviceID).copy(isBackfill = true)
+            coroutineScope {
+                val lanDeferred = async {
+                    if (lanEnabled && activeLan != null && activeLan.isAvailable) {
+                        runCatching { activeLan.send(envelope) }
+                    }
+                }
+                val relayDeferred = async {
+                    if (relayEnabled) {
+                        val authToken = runCatching { crypto.deriveRoomAuthToken() }.getOrNull()
+                        runCatching { sendOverRelayOrPublish(envelope, authToken) }
+                    }
+                }
+                lanDeferred.await()
+                relayDeferred.await()
+            }
+        }
+        return persisted
+    }
+
+    private suspend fun latestActiveItem(): ClipItem? {
+        return store.list(limit = null, query = null, pinnedOnly = false)
+            .maxByOrNull { it.createdAt }
     }
 
     suspend fun deleteItem(id: String) {
+        inFlightBlobDownloads.remove(id.lowercase(Locale.US))?.cancel()
         inFlightBlobDownloads.remove(id)?.cancel()
         val removed = store.delete(id)
         removed?.localMediaFileName?.let { mediaStore.delete(it) }
         reloadItems()
+    }
+
+    suspend fun deleteAndSync(id: String) {
+        val now = Instant.now()
+        val existing = store.item(id, includeDeleted = true)
+        val freshHlc = synchronized(hlcLock) {
+            existing?.hlcTimestamp?.takeIf { it.isNotEmpty() }?.let { hlcClock.receive(it, now) }
+            hlcClock.tick(now)
+        }
+        val nextUpdatedAt = maxOf(now, (existing?.updatedAt ?: now).plusMillis(1))
+        val tombstone = (existing ?: ClipItem(
+            id = id,
+            kind = ClipContentKind.TEXT,
+            text = null,
+            originDeviceID = deviceID,
+            originDeviceName = deviceName,
+            createdAt = now,
+            updatedAt = now
+        )).copy(
+            text = null,
+            payloadData = null,
+            thumbnailData = null,
+            localMediaFileName = null,
+            remoteBlobID = null,
+            isPinned = false,
+            tags = emptyList(),
+            expiresAt = null,
+            deletedAt = now,
+            updatedAt = nextUpdatedAt,
+            hlcTimestamp = freshHlc
+        )
+        inFlightBlobDownloads.remove(id.lowercase(Locale.US))?.cancel()
+        inFlightBlobDownloads.remove(id)?.cancel()
+        existing?.localMediaFileName?.let { mediaStore.delete(it) }
+        store.upsert(tombstone)
+        reloadItems()
+
+        val activeLan = lanTransport
+        val lanEnabled = _settings.value.isLanEnabled
+        val relayEnabled = _settings.value.isRelayEnabled
+        if (!lanEnabled && !relayEnabled) return
+
+        val envelope = crypto.seal(tombstone, deviceID)
+        coroutineScope {
+            val lanDeferred = async {
+                if (lanEnabled && activeLan != null && activeLan.isAvailable) {
+                    runCatching { activeLan.send(envelope) }
+                }
+            }
+            val relayDeferred = async {
+                if (relayEnabled) {
+                    val authToken = runCatching { crypto.deriveRoomAuthToken() }.getOrNull()
+                    runCatching { sendOverRelayOrPublish(envelope, authToken) }
+                }
+            }
+            lanDeferred.await()
+            relayDeferred.await()
+        }
     }
 
     fun localMediaFile(item: ClipItem): File? {

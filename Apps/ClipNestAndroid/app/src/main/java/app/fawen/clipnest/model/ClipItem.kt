@@ -106,8 +106,14 @@ data class ClipItem(
     @Serializable(with = IsoInstantSerializer::class)
     val updatedAt: Instant = createdAt,
     @Serializable(with = IsoInstantSerializer::class)
-    val expiresAt: Instant? = null
+    val expiresAt: Instant? = null,
+    @Serializable(with = IsoInstantSerializer::class)
+    val deletedAt: Instant? = null,
+    val hlcTimestamp: String? = null
 ) {
+    val isDeleted: Boolean
+        get() = deletedAt != null
+
     val hasBinaryMedia: Boolean
         get() = kind == ClipContentKind.IMAGE || kind == ClipContentKind.VIDEO || kind == ClipContentKind.FILE
 
@@ -117,7 +123,12 @@ data class ClipItem(
     }
 
     fun matchesMediaHash(data: ByteArray): Boolean {
-        return computeHash(kind, text, data).equals(contentHash, ignoreCase = true)
+        if (computeHash(kind, text, data).equals(contentHash, ignoreCase = true)) {
+            return true
+        }
+        return kind == ClipContentKind.IMAGE &&
+            text != null &&
+            computeHash(kind, null, data).equals(contentHash, ignoreCase = true)
     }
 
     val formattedMediaSize: String?
@@ -168,7 +179,9 @@ data class ClipItem(
             tags == other.tags &&
             createdAt == other.createdAt &&
             updatedAt == other.updatedAt &&
-            expiresAt == other.expiresAt
+            expiresAt == other.expiresAt &&
+            deletedAt == other.deletedAt &&
+            hlcTimestamp == other.hlcTimestamp
     }
 
     override fun hashCode(): Int {
@@ -180,16 +193,28 @@ data class ClipItem(
         result = 31 * result + contentHash.hashCode()
         result = 31 * result + isPinned.hashCode()
         result = 31 * result + updatedAt.hashCode()
+        result = 31 * result + (deletedAt?.hashCode() ?: 0)
+        result = 31 * result + (hlcTimestamp?.hashCode() ?: 0)
         return result
     }
 
     companion object {
         const val SYNC_KEY_PREFIX = "clipnest-key:"
+        const val PAIRING_URI_PREFIX = "clipnest-pair://"
+        const val KDF2_SALT_PREFIX = "clipnest-kdf2:"
+
+        private val EXCLUDED_SECRET_PREFIXES = listOf(
+            SYNC_KEY_PREFIX,
+            PAIRING_URI_PREFIX,
+            KDF2_SALT_PREFIX
+        )
 
         fun isExcludedSecretText(text: String): Boolean {
             val trimmed = text.trim()
-            return trimmed.length >= SYNC_KEY_PREFIX.length &&
-                trimmed.substring(0, SYNC_KEY_PREFIX.length).lowercase(Locale.US) == SYNC_KEY_PREFIX
+            return EXCLUDED_SECRET_PREFIXES.any { prefix ->
+                trimmed.length >= prefix.length &&
+                    trimmed.substring(0, prefix.length).lowercase(Locale.US) == prefix
+            }
         }
 
         fun computeHash(

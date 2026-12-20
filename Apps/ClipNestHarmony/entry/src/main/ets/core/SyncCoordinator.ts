@@ -6,6 +6,7 @@ import {
   computeClipHash,
   createClipItem,
   hasBinaryMedia,
+  isDeletedClipItem,
   isExcludedSecretText,
   matchesMediaHash,
 } from './ClipItem';
@@ -13,6 +14,7 @@ import { ClipStore, UpsertOutcome } from './ClipStore';
 import { classifyText } from './ContentClassifier';
 import { E2EECrypto } from './E2EECrypto';
 import { generateUUID, utf8Encode } from './Encoding';
+import { HybridLogicalClock } from './HybridLogicalClock';
 import { sha256HexParts } from './Sha256';
 import { SyncEnvelope } from './SyncEnvelope';
 
@@ -394,6 +396,7 @@ export class SyncCoordinator {
     SyncCoordinator.ECHO_SUPPRESSION_TTL_MS,
     64
   );
+  private readonly hlcClock: HybridLogicalClock;
   private lastRelayCursorMs?: number;
 
   private readonly inFlightBlobDownloads: Map<string, Promise<string | undefined>> = new Map<
@@ -415,6 +418,7 @@ export class SyncCoordinator {
     this.onRemoteItemReceived = config.onRemoteItemReceived;
     this.onDiagnosticEvent = config.onDiagnosticEvent;
     this.onStatusChanged = config.onStatusChanged;
+    this.hlcClock = new HybridLogicalClock(config.deviceID);
   }
 
   setOnRemoteItemReceived(
@@ -604,11 +608,16 @@ export class SyncCoordinator {
     if (this.echoCache.hasHash(contentHash) || this.echoCache.hasMediaBytes(data, contentHash)) {
       return { item, realtimeChannelsUsed: [] };
     }
+    const latestMedia = await this.latestActiveItem();
+    if (latestMedia && latestMedia.contentHash.toLowerCase() === contentHash.toLowerCase()) {
+      return { item: latestMedia, realtimeChannelsUsed: [] };
+    }
 
     const ext = fileExtensionForMedia(kind, mimeType, fileName);
     const savedLocalName = await this.mediaStore.save(data, itemID, ext);
     item.localMediaFileName = savedLocalName;
     item.mediaFileName = fileName ?? savedLocalName;
+    item.hlcTimestamp = this.hlcClock.tick(item.updatedAt);
 
     let outcome: UpsertOutcome;
     try {
@@ -620,6 +629,12 @@ export class SyncCoordinator {
 
     if (outcome.kind === 'ignoredDuplicate') {
       await this.mediaStore.delete(savedLocalName);
+      return { item: outcome.item, realtimeChannelsUsed: [] };
+    }
+    if (outcome.kind === 'updated' && outcome.item.id.toLowerCase() !== item.id.toLowerCase()) {
+      if (outcome.item.localMediaFileName !== savedLocalName) {
+        await this.mediaStore.delete(savedLocalName);
+      }
       return { item: outcome.item, realtimeChannelsUsed: [] };
     }
 
@@ -660,18 +675,36 @@ export class SyncCoordinator {
     if (this.echoCache.hasItem(item)) {
       return { item, realtimeChannelsUsed: [] };
     }
+    const latest = await this.latestActiveItem();
+    if (
+      latest &&
+      latest.id.toLowerCase() !== item.id.toLowerCase() &&
+      latest.contentHash.toLowerCase() === item.contentHash.toLowerCase()
+    ) {
+      return { item: latest, realtimeChannelsUsed: [] };
+    }
 
-    const outcome = await this.store.upsert(item);
-    if (outcome.kind === 'ignoredDuplicate') {
+    const stamped = cloneClipItem(item);
+    const tickAt = new Date(Math.max(Date.now(), stamped.updatedAt.getTime()));
+    if (stamped.hlcTimestamp && stamped.hlcTimestamp.length > 0) {
+      this.hlcClock.receive(stamped.hlcTimestamp, tickAt);
+    }
+    stamped.hlcTimestamp = this.hlcClock.tick(tickAt);
+
+    const outcome = await this.store.upsert(stamped);
+    if (
+      outcome.kind === 'ignoredDuplicate' ||
+      (outcome.kind === 'updated' && outcome.item.id.toLowerCase() !== stamped.id.toLowerCase())
+    ) {
       return { item: outcome.item, realtimeChannelsUsed: [] };
     }
 
-    const wireItem = cloneClipItem(item);
+    const wireItem = cloneClipItem(outcome.item);
     wireItem.localMediaFileName = undefined;
     const envelope = await this.crypto.seal(wireItem, this.deviceID);
 
-    const lanPromise = this.sendEnvelopeOverLAN(envelope, item);
-    const relayPromise = this.sendEnvelopeOverRelay(envelope, item);
+    const lanPromise = this.sendEnvelopeOverLAN(envelope, outcome.item);
+    const relayPromise = this.sendEnvelopeOverRelay(envelope, outcome.item);
     const results = await Promise.all([lanPromise, relayPromise]);
 
     const channelsUsed: SyncChannelKind[] = [];
@@ -687,6 +720,92 @@ export class SyncCoordinator {
       realtimeChannelUsed: channelsUsed.length > 0 ? channelsUsed[0] : undefined,
       realtimeChannelsUsed: channelsUsed,
     };
+  }
+
+  async togglePinAndSync(id: string): Promise<ClipItem | undefined> {
+    const now = new Date();
+    const existing = await this.store.item(id, false, now);
+    if (!existing || !canUseContent(existing, now)) {
+      return undefined;
+    }
+    if (existing.hlcTimestamp && existing.hlcTimestamp.length > 0) {
+      this.hlcClock.receive(existing.hlcTimestamp, now);
+    }
+    const freshHLC = this.hlcClock.tick(now);
+    const updated = cloneClipItem(existing);
+    updated.isPinned = !updated.isPinned;
+    updated.updatedAt = new Date(Math.max(now.getTime(), existing.updatedAt.getTime() + 1));
+    updated.hlcTimestamp = freshHLC;
+
+    const outcome = await this.store.upsert(updated, now);
+    const persisted = outcome.item;
+
+    const wireItem = cloneClipItem(persisted);
+    wireItem.localMediaFileName = undefined;
+    wireItem.payloadData = undefined;
+    const envelope = await this.crypto.seal(wireItem, this.deviceID);
+    envelope.isBackfill = true;
+    await Promise.all([
+      this.sendEnvelopeOverLAN(envelope, persisted),
+      this.sendEnvelopeOverRelay(envelope, persisted),
+    ]);
+    return persisted;
+  }
+
+  private async latestActiveItem(): Promise<ClipItem | undefined> {
+    const active = await this.store.list();
+    if (active.length === 0) {
+      return undefined;
+    }
+    let best = active[0];
+    for (let i = 1; i < active.length; i++) {
+      if (active[i].createdAt.getTime() > best.createdAt.getTime()) {
+        best = active[i];
+      }
+    }
+    return best;
+  }
+
+  async deleteAndSync(id: string): Promise<void> {
+    const now = new Date();
+    const existing = await this.store.item(id, true, now);
+    if (existing?.hlcTimestamp && existing.hlcTimestamp.length > 0) {
+      this.hlcClock.receive(existing.hlcTimestamp, now);
+    }
+    const freshHLC = this.hlcClock.tick(now);
+    const nextUpdatedMs = Math.max(now.getTime(), (existing?.updatedAt.getTime() ?? now.getTime()) + 1);
+    const tombstone = existing
+      ? cloneClipItem(existing)
+      : createClipItem({
+          id,
+          kind: 'text',
+          originDeviceID: this.deviceID,
+          originDeviceName: this.deviceName,
+          createdAt: now,
+          updatedAt: now,
+        });
+    tombstone.text = undefined;
+    tombstone.payloadData = undefined;
+    tombstone.thumbnailData = undefined;
+    tombstone.localMediaFileName = undefined;
+    tombstone.remoteBlobID = undefined;
+    tombstone.isPinned = false;
+    tombstone.tags = [];
+    tombstone.expiresAt = undefined;
+    tombstone.deletedAt = now;
+    tombstone.updatedAt = new Date(nextUpdatedMs);
+    tombstone.hlcTimestamp = freshHLC;
+
+    if (existing?.localMediaFileName) {
+      await this.mediaStore.delete(existing.localMediaFileName);
+    }
+    await this.store.upsert(tombstone, now);
+
+    const envelope = await this.crypto.seal(tombstone, this.deviceID);
+    await Promise.all([
+      this.sendEnvelopeOverLAN(envelope, tombstone),
+      this.sendEnvelopeOverRelay(envelope, tombstone),
+    ]);
   }
 
   async handleIncoming(
@@ -790,17 +909,57 @@ export class SyncCoordinator {
       return { wasInserted: false };
     }
 
-    if (item.originDeviceID === this.deviceID || !canUseContent(item)) {
-      return { wasInserted: false };
-    }
-
-    // Clock-skew guard: clamp future timestamps to <= now + 5000ms.
-    const maxAllowedMs = Date.now() + SyncCoordinator.MAX_CLOCK_SKEW_MS;
+    // Clock-skew guard: clamp future createdAt to <= now + 5000ms.
+    // Never clamp updatedAt so LWW ordering across out-of-order updates stays monotonic.
+    const now = new Date();
+    const maxAllowedMs = now.getTime() + SyncCoordinator.MAX_CLOCK_SKEW_MS;
     if (item.createdAt.getTime() > maxAllowedMs) {
       item.createdAt = new Date(maxAllowedMs);
     }
-    if (item.updatedAt.getTime() > maxAllowedMs) {
-      item.updatedAt = new Date(maxAllowedMs);
+
+    if (item.hlcTimestamp && item.hlcTimestamp.length > 0) {
+      this.hlcClock.receive(item.hlcTimestamp, now);
+    }
+
+    // Process tombstones BEFORE originDeviceID self-check because another device may delete
+    // an item originally created by this device.
+    if (isDeletedClipItem(item)) {
+      item.localMediaFileName = undefined;
+      item.payloadData = undefined;
+      item.thumbnailData = undefined;
+      item.isPinned = false;
+      const previous = await this.store.item(item.id, false, now);
+      let outcome: UpsertOutcome;
+      try {
+        outcome = await this.store.upsert(item, now);
+      } catch {
+        return { wasInserted: false };
+      }
+      if (outcome.kind === 'inserted' || outcome.kind === 'updated') {
+        if (previous?.localMediaFileName) {
+          await this.mediaStore.delete(previous.localMediaFileName);
+        }
+        if (notifyCallback && this.onRemoteItemReceived && !this.isStopped) {
+          await this.onRemoteItemReceived(outcome.item, channel, source);
+        }
+        return {
+          item: !this.isStopped ? outcome.item : undefined,
+          wasInserted: true,
+        };
+      }
+      return { wasInserted: false };
+    }
+
+    if (item.originDeviceID === this.deviceID) {
+      if (!canUseContent(item)) {
+        return { wasInserted: false };
+      }
+      const existingLocal = await this.store.item(item.id, false, now);
+      if (!existingLocal) {
+        return { wasInserted: false };
+      }
+    } else if (!canUseContent(item)) {
+      return { wasInserted: false };
     }
 
     // Strip remote peer's local-only path to prevent path injection.
@@ -838,18 +997,22 @@ export class SyncCoordinator {
       return { wasInserted: false };
     }
 
-    // Populate echo-suppression cache for any accepted remote content.
-    this.echoCache.recordItem(outcome.item);
-    if (rawMediaPayload) {
-      this.echoCache.recordMediaBytes(rawMediaPayload, outcome.item.contentHash);
+    // Populate echo-suppression cache for any accepted active remote content.
+    if (!isDeletedClipItem(outcome.item)) {
+      this.echoCache.recordItem(outcome.item);
+      if (rawMediaPayload) {
+        this.echoCache.recordMediaBytes(rawMediaPayload, outcome.item.contentHash);
+      }
     }
 
     if (outcome.kind === 'ignoredDuplicate') {
       const existing = outcome.item;
       const sameContent =
-        existing.kind === item.kind && existing.contentHash === item.contentHash;
+        existing.kind === item.kind &&
+        existing.contentHash.toLowerCase() === item.contentHash.toLowerCase();
       if (freshlySavedFileName) {
         if (
+          !isDeletedClipItem(existing) &&
           sameContent &&
           canUseContent(existing) &&
           existing.localMediaFileName === undefined &&
@@ -875,7 +1038,7 @@ export class SyncCoordinator {
         await this.mediaStore.delete(freshlySavedFileName);
       }
       return {
-        item: sameContent && canUseContent(existing) && !this.isStopped ? existing : undefined,
+        item: !isDeletedClipItem(existing) && sameContent && canUseContent(existing) && !this.isStopped ? existing : undefined,
         wasInserted: false,
       };
     }
@@ -902,8 +1065,22 @@ export class SyncCoordinator {
       };
     }
 
+    const updated = outcome.item;
+    if (notifyCallback && this.onRemoteItemReceived && !this.isStopped && canUseContent(updated)) {
+      const effectiveSource: ReceiveSource = envelope.isBackfill === true ? 'backfill' : source;
+      await this.onRemoteItemReceived(updated, channel, effectiveSource);
+    }
+    if (
+      downloadRemoteMedia &&
+      !isDeletedClipItem(updated) &&
+      hasBinaryMedia(updated) &&
+      updated.localMediaFileName === undefined &&
+      updated.remoteBlobID !== undefined
+    ) {
+      await this.downloadAndAttachBlob(updated, updated.remoteBlobID);
+    }
     return {
-      item: canUseContent(outcome.item) && !this.isStopped ? outcome.item : undefined,
+      item: canUseContent(updated) && !this.isStopped ? updated : undefined,
       wasInserted: false,
     };
   }
