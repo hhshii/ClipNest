@@ -107,7 +107,7 @@ enum ClipNestIntentHelper {
                 return data
             }
         }
-        for maxDim in [1440.0, 1080.0, 800.0] {
+        for maxDim in [1440.0, 1080.0, 800.0, 640.0, 480.0] {
             let size = image.size
             let longest = max(size.width, size.height)
             guard longest > 0 else { return nil }
@@ -117,7 +117,7 @@ enum ClipNestIntentHelper {
             let resized = renderer.image { _ in
                 image.draw(in: CGRect(origin: .zero, size: target))
             }
-            for quality in [0.72, 0.55, 0.4] {
+            for quality in [0.72, 0.55, 0.4, 0.28] {
                 if let data = resized.jpegData(compressionQuality: quality),
                    data.count <= maxBytes {
                     return data
@@ -202,11 +202,12 @@ struct SaveClipboardIntent: AppIntent {
                     tags: classified.tags
                 )
                 let outcome = try await store.upsert(item)
-                if case .ignoredDuplicate = outcome {
-                    return .result(dialog: "当前内容已是最新，无需重复同步。")
+                let itemToBroadcast: ClipItem = switch outcome {
+                case .inserted(let saved), .updated(let saved), .ignoredDuplicate(let saved):
+                    saved
                 }
                 var synced = false
-                if let envelope = try? crypto.seal(item: item, senderDeviceID: deviceID) {
+                if let envelope = try? crypto.seal(item: itemToBroadcast, senderDeviceID: deviceID) {
                     let cloudEnabled = ClipNestIntentHelper.isCloudKitEnabled()
                     let kvsSynced = cloudEnabled && CloudKitTransport.publishEnvelopeToKVS(
                         envelope,
@@ -233,8 +234,7 @@ struct SaveClipboardIntent: AppIntent {
 
         let cloudEnabled = ClipNestIntentHelper.isCloudKitEnabled()
         let cloudKitMaxImageBytes = 10 * 1024 * 1024
-        let kvsMaxImageBytes = 280 * 1024
-        let kvsCompactTargetBytes = 260 * 1024
+        let kvsCompactTargetBytes = CloudKitTransport.maxKVSRawImageBytes
         let imageMaxBytes = (blobClient == nil && cloudEnabled)
             ? cloudKitMaxImageBytes
             : 25 * 1024 * 1024
@@ -244,7 +244,7 @@ struct SaveClipboardIntent: AppIntent {
             let localName = try mediaStore.save(data: jpeg, id: itemID, fileExtension: "jpg")
             let thumb = ClipNestIntentHelper.thumbnailJPEGData(from: image)
             let hash = ClipItem.computeHash(kind: .image, text: nil, payloadData: jpeg)
-            let localItem = ClipItem(
+            var localItem = ClipItem(
                 id: itemID,
                 kind: .image,
                 thumbnailData: thumb,
@@ -264,9 +264,9 @@ struct SaveClipboardIntent: AppIntent {
                 mediaStore.delete(fileName: localName)
                 throw error
             }
-            if case .ignoredDuplicate = outcome {
+            if case .ignoredDuplicate(let existing) = outcome {
                 mediaStore.delete(fileName: localName)
-                return .result(dialog: "该图片已同步，无需重复上传。")
+                localItem = existing
             }
 
             var kvsSynced = false
@@ -287,7 +287,9 @@ struct SaveClipboardIntent: AppIntent {
                     ckEnvelopeToPublish = try? crypto.seal(item: ckItem, senderDeviceID: deviceID)
                 }
 
-                if jpeg.count <= kvsMaxImageBytes, let envelope = ckEnvelopeToPublish {
+                if let envelope = ckEnvelopeToPublish,
+                   let encodedSize = CloudKitTransport.encodedEnvelopeByteCount(envelope),
+                   encodedSize <= CloudKitTransport.maxSingleEnvelopeBytes {
                     kvsSynced = CloudKitTransport.publishEnvelopeToKVS(
                         envelope,
                         cleanupPolicy: ICloudCleanupPolicy.load()
@@ -296,6 +298,7 @@ struct SaveClipboardIntent: AppIntent {
                     var kvsItem = localItem
                     kvsItem.localMediaFileName = nil
                     kvsItem.remoteBlobID = nil
+                    kvsItem.thumbnailData = nil
                     kvsItem.payloadData = compactData
                     kvsItem.mediaByteSize = compactData.count
                     kvsItem.contentHash = ClipItem.computeHash(kind: .image, text: kvsItem.text, payloadData: compactData)

@@ -1,7 +1,10 @@
 import CloudKit
+import CoreGraphics
 import CryptoKit
 import Foundation
+import ImageIO
 import Testing
+import UniformTypeIdentifiers
 @testable import ClipNestCore
 
 @Suite("CloudKit CKSyncEngine & WiFiAware Tests")
@@ -518,5 +521,194 @@ struct CloudKitAndWiFiAwareTests {
         #expect(rejectedReport.archivedToCloudKit == false)
         #expect(rejectedReport.cloudError == "图片超 10MB 暂不走 iCloud")
         #expect(await mockCloud.sentEnvelopes.count == 1)
+    }
+
+    @Test("CloudKitTransport + SyncCoordinator compact > 260 KiB images to fit 420 KiB double-Base64 KVS limit and deliver cleanly to receiver")
+    func kvsCompactImageFallbackRoundTrip() async throws {
+        let suiteName = "com.clipnest.tests.cksyncengine.kvs-img.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { UserDefaults(suiteName: suiteName)?.removePersistentDomain(forName: suiteName) }
+
+        let senderMediaDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipnest-kvs-sender-\(UUID().uuidString)", isDirectory: true)
+        let receiverMediaDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("clipnest-kvs-receiver-\(UUID().uuidString)", isDirectory: true)
+        defer {
+            try? FileManager.default.removeItem(at: senderMediaDir)
+            try? FileManager.default.removeItem(at: receiverMediaDir)
+        }
+
+        // Synthesize a noisy 900x900 PNG (> 350 KiB) whose double-Base64 envelope exceeds 420 KiB.
+        let width = 900
+        let height = 900
+        var pixels = [UInt8](repeating: 0, count: width * height * 4)
+        var state: UInt64 = 0x1234_5678_9ABC_DEF0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            state = state &* 6364136223846793005 &+ 1442695040888963407
+            pixels[i] = UInt8((state >> 24) & 0xFF)
+            pixels[i + 1] = UInt8((state >> 32) & 0xFF)
+            pixels[i + 2] = UInt8((state >> 40) & 0xFF)
+            pixels[i + 3] = 255
+        }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let cgContext = try #require(CGContext(
+            data: &pixels,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: colorSpace,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try #require(cgContext.makeImage())
+        let pngBuffer = NSMutableData()
+        let dest = try #require(CGImageDestinationCreateWithData(pngBuffer, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(dest, cgImage, nil)
+        #expect(CGImageDestinationFinalize(dest))
+        let largeImageData = pngBuffer as Data
+        #expect(largeImageData.count > 300 * 1024)
+
+        final class LockedKVSBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var published: [SyncEnvelope] = []
+
+            func publish(_ env: SyncEnvelope) -> KVSPublishResult {
+                guard let size = CloudKitTransport.encodedEnvelopeByteCount(env) else {
+                    return .encodingFailed
+                }
+                guard size <= CloudKitTransport.maxSingleEnvelopeBytes else {
+                    return .payloadTooLarge(encodedBytes: size, limit: CloudKitTransport.maxSingleEnvelopeBytes)
+                }
+                lock.lock()
+                published.append(env)
+                lock.unlock()
+                return .delivered(encodedBytes: size)
+            }
+
+            func snapshot() -> [SyncEnvelope] {
+                lock.lock()
+                defer { lock.unlock() }
+                return published
+            }
+        }
+
+        let kvsBox = LockedKVSBox()
+        let sharedKey = SymmetricKey(size: .bits256)
+        let senderCrypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
+        let receiverCrypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
+
+        // CloudKit account is unavailable (.noAccount) so delivery depends 100% on the KVS compact fallback.
+        let senderCloud = CloudKitTransport(
+            containerIdentifier: "iCloud.app.fawen.clipnest.unit",
+            cleanupPolicy: .disabled,
+            changeTokenDefaults: defaults,
+            kvsEnvelopeReader: { _ in kvsBox.snapshot() },
+            kvsSynchronizer: { true },
+            kvsPublisher: { kvsBox.publish($0) },
+            accountStatusProvider: { .noAccount },
+            testSyncEngineConfigurator: { _ in },
+            skipSettingsReconcileForTesting: true
+        )
+
+        let senderCoordinator = SyncCoordinator(
+            deviceID: "iphone-sender",
+            deviceName: "iPhone",
+            store: InMemoryClipStore(),
+            mediaStore: MediaFileStore(baseDirectory: senderMediaDir),
+            crypto: senderCrypto,
+            cloudKitTransport: senderCloud
+        )
+        await senderCoordinator.start()
+        defer { Task { await senderCoordinator.stop() } }
+
+        let report = try await senderCoordinator.captureLocalImage(
+            largeImageData,
+            fileName: "screenshot.png",
+            mimeType: "image/png"
+        )
+        #expect(report.archivedToCloudKit == true)
+        #expect(report.cloudError == nil)
+
+        let published = kvsBox.snapshot()
+        #expect(published.count == 1)
+        let encodedBytes = try #require(CloudKitTransport.encodedEnvelopeByteCount(published[0]))
+        #expect(encodedBytes <= CloudKitTransport.maxSingleEnvelopeBytes)
+
+        // Verify a Mac receiver decrypts, validates matchesMediaHash, and stores the compact KVS image.
+        let receiverStore = InMemoryClipStore()
+        let receiverCoordinator = SyncCoordinator(
+            deviceID: "mac-receiver",
+            deviceName: "Mac",
+            store: receiverStore,
+            mediaStore: MediaFileStore(baseDirectory: receiverMediaDir),
+            crypto: receiverCrypto
+        )
+        let received = await receiverCoordinator.handleIncoming(envelope: published[0], via: .cloudKit)
+        let receivedItem = try #require(received)
+        #expect(receivedItem.kind == .image)
+        #expect(receivedItem.originDeviceID == "iphone-sender")
+        #expect(receivedItem.localMediaFileName != nil)
+    }
+
+    @Test("forceBroadcast re-sends already-captured text and image items after an earlier upload failure")
+    func forceBroadcastRetriesAlreadyCapturedItems() async throws {
+        actor FlakyCloudTransport: SyncTransport {
+            nonisolated let channel: SyncChannelKind = .cloudKit
+            private var shouldFail = true
+            private(set) var sendCount = 0
+            private var stream: AsyncStream<SyncEnvelope>?
+            private var continuation: AsyncStream<SyncEnvelope>.Continuation?
+
+            func setShouldFail(_ fail: Bool) { shouldFail = fail }
+            func isAvailable() async -> Bool { true }
+            func start() async throws { ensureStream() }
+            func stop() async { continuation?.finish() }
+            func send(_ envelope: SyncEnvelope) async throws {
+                if shouldFail {
+                    throw SyncTransportError.sendFailed("temporary outage")
+                }
+                sendCount += 1
+            }
+            func incomingStream() async -> AsyncStream<SyncEnvelope> {
+                ensureStream()
+                return stream!
+            }
+            private func ensureStream() {
+                if stream == nil {
+                    let (s, c) = AsyncStream<SyncEnvelope>.makeStream()
+                    stream = s
+                    continuation = c
+                }
+            }
+        }
+
+        let sharedKey = SymmetricKey(size: .bits256)
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: sharedKey))
+        let cloud = FlakyCloudTransport()
+        let coordinator = SyncCoordinator(
+            deviceID: "iphone-retry",
+            deviceName: "iPhone",
+            store: InMemoryClipStore(),
+            crypto: crypto,
+            cloudKitTransport: cloud
+        )
+        await coordinator.start()
+        defer { Task { await coordinator.stop() } }
+
+        // First capture saves locally while cloud is failing.
+        let failedReport = try await coordinator.captureLocalText("hello retry")
+        #expect(failedReport.archivedToCloudKit == false)
+        #expect(await cloud.sendCount == 0)
+
+        // Cloud recovers. Automatic duplicate capture (forceBroadcast: false) stays deduped.
+        await cloud.setShouldFail(false)
+        let dedupedReport = try await coordinator.captureLocalText("hello retry", forceBroadcast: false)
+        #expect(dedupedReport.archivedToCloudKit == false)
+        #expect(await cloud.sendCount == 0)
+
+        // Explicit manual push (forceBroadcast: true) MUST re-broadcast the item.
+        let retriedReport = try await coordinator.captureLocalText("hello retry", forceBroadcast: true)
+        #expect(retriedReport.archivedToCloudKit == true)
+        #expect(await cloud.sendCount == 1)
     }
 }

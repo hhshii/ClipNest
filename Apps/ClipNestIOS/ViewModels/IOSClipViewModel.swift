@@ -848,7 +848,7 @@ final class IOSClipViewModel {
                           let jpeg = Self.compressedJPEGData(
                               from: image,
                               maxBytes: (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
-                                  ? 260 * 1024
+                                  ? CloudKitTransport.maxKVSRawImageBytes
                                   : Self.maxImageBytes
                           ) {
                     showToast("正在加密同步图片…", systemImage: "lock", tone: .info)
@@ -857,7 +857,8 @@ final class IOSClipViewModel {
                         jpeg,
                         thumbnailData: thumb,
                         fileName: "photo.jpg",
-                        mimeType: "image/jpeg"
+                        mimeType: "image/jpeg",
+                        forceBroadcast: true
                     )
                     await refreshRuntimeStatus()
                     if let report, let label = formattedChannelNames(for: report) {
@@ -1065,7 +1066,7 @@ final class IOSClipViewModel {
 
         if pasteboard.hasImages {
             let maxBytes = (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
-                ? 260 * 1024
+                ? CloudKitTransport.maxKVSRawImageBytes
                 : Self.maxImageBytes
             if let image = pasteboard.image,
                let data = Self.compressedJPEGData(from: image, maxBytes: maxBytes) {
@@ -1502,7 +1503,7 @@ final class IOSClipViewModel {
                     }
                     markPasteboardHandled(currentCount)
                     lastLocalUserCopyAt = Date()
-                    let report = try? await coordinator.captureLocalText(text)
+                    let report = try? await coordinator.captureLocalText(text, forceBroadcast: true)
                     if let hash = report?.item.contentHash {
                         currentLocalPasteboardHash = hash
                     }
@@ -1524,14 +1525,19 @@ final class IOSClipViewModel {
 
             if pasteboard.hasImages, let image = pasteboard.image {
                 let maxBytes = (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
-                    ? 260 * 1024
+                    ? CloudKitTransport.maxKVSRawImageBytes
                     : Self.maxImageBytes
                 if let data = Self.compressedJPEGData(from: image, maxBytes: maxBytes) {
                     markPasteboardHandled(currentCount)
                     lastLocalUserCopyAt = Date()
                     showToast("正在加密推送图片…", systemImage: "lock", tone: .info)
                     let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
-                    let report = try? await coordinator.captureLocalImage(data, thumbnailData: thumb, fileName: "clipboard.jpg")
+                    let report = try? await coordinator.captureLocalImage(
+                        data,
+                        thumbnailData: thumb,
+                        fileName: "clipboard.jpg",
+                        forceBroadcast: true
+                    )
                     if let hash = report?.item.contentHash {
                         currentLocalPasteboardHash = hash
                     }
@@ -1540,6 +1546,9 @@ final class IOSClipViewModel {
                     if let report, let label = formattedChannelNames(for: report) {
                         successFeedbackCount += 1
                         showToast("图片已推送（\(label)）", systemImage: "arrow.up", tone: .success)
+                    } else if report?.cloudError != nil {
+                        warningFeedbackCount += 1
+                        showToast("图片已保存到本地（云端暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
                     } else {
                         showToast("图片已保存到本地", systemImage: "tray.and.arrow.down", tone: .info)
                     }
@@ -1993,8 +2002,8 @@ final class IOSClipViewModel {
                 return data
             }
         }
-        // Downscale progressively when targeting compact channels (e.g. iCloud KVS <= 260 KiB).
-        for maxDim in [1440.0, 1080.0, 800.0] {
+        // Downscale progressively when targeting compact channels (e.g. iCloud KVS <= 210 KiB raw JPEG).
+        for maxDim in [1440.0, 1080.0, 800.0, 640.0, 480.0] {
             let size = image.size
             let longest = max(size.width, size.height)
             guard longest > 0 else { return nil }
@@ -2004,7 +2013,7 @@ final class IOSClipViewModel {
             let resized = renderer.image { _ in
                 image.draw(in: CGRect(origin: .zero, size: target))
             }
-            for quality in [0.72, 0.55, 0.4] {
+            for quality in [0.72, 0.55, 0.4, 0.28] {
                 if let data = resized.jpegData(compressionQuality: quality),
                    data.count <= maxBytes {
                     return data

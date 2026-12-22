@@ -11,7 +11,7 @@ import WidgetKit
 final class ShareViewController: UIViewController {
     private static let maxVideoBytes = 50 * 1024 * 1024
     private static let maxRelayImageBytes = 10 * 1024 * 1024
-    private static let maxICloudImageBytes = 260 * 1024
+    private static let maxICloudImageBytes = CloudKitTransport.maxKVSRawImageBytes
 
     private let store = SQLiteClipStore()
     private let mediaStore = MediaFileStore()
@@ -651,22 +651,26 @@ final class ShareViewController: UIViewController {
                 }
             }
 
-            if let compactData = compactICloudData ?? (data.count <= Self.maxICloudImageBytes ? data : nil) {
-                let kvsEnvelope: SyncEnvelope?
-                if data.count <= Self.maxICloudImageBytes, let ckEnvelopeToPublish {
-                    kvsEnvelope = ckEnvelopeToPublish
-                } else {
-                    var cloudItem = localItem
-                    cloudItem.localMediaFileName = nil
-                    cloudItem.remoteBlobID = nil
-                    cloudItem.payloadData = compactData
-                    cloudItem.mediaByteSize = compactData.count
-                    cloudItem.contentHash = ClipItem.computeHash(kind: kind, text: cloudItem.text, payloadData: compactData)
-                    kvsEnvelope = cloudItem.canUseContent()
-                        ? (try? crypto.seal(item: cloudItem, senderDeviceID: deviceID))
-                        : nil
-                }
-                if let kvsEnvelope,
+            if let ckEnvelopeToPublish,
+               let encodedSize = CloudKitTransport.encodedEnvelopeByteCount(ckEnvelopeToPublish),
+               encodedSize <= CloudKitTransport.maxSingleEnvelopeBytes {
+                kvsDelivered = CloudKitTransport.publishEnvelopeToKVS(
+                    ckEnvelopeToPublish,
+                    cleanupPolicy: ICloudCleanupPolicy.load(
+                        from: UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard,
+                        fallback: .standard
+                    )
+                )
+            } else if let compactData = compactICloudData ?? CloudKitTransport.compactImageDataForKVS(from: data, maxBytes: Self.maxICloudImageBytes) {
+                var cloudItem = localItem
+                cloudItem.localMediaFileName = nil
+                cloudItem.remoteBlobID = nil
+                cloudItem.thumbnailData = nil
+                cloudItem.payloadData = compactData
+                cloudItem.mediaByteSize = compactData.count
+                cloudItem.contentHash = ClipItem.computeHash(kind: kind, text: cloudItem.text, payloadData: compactData)
+                if cloudItem.canUseContent(),
+                   let kvsEnvelope = try? crypto.seal(item: cloudItem, senderDeviceID: deviceID),
                    CloudKitTransport.publishEnvelopeToKVS(
                     kvsEnvelope,
                     cleanupPolicy: ICloudCleanupPolicy.load(

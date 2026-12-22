@@ -761,6 +761,7 @@ final class MacAppViewModel {
     @ObservationIgnored private var copiedRowResetTask: Task<Void, Never>?
     @ObservationIgnored private var copiedTargetResetTask: Task<Void, Never>?
     @ObservationIgnored private var lastLocalUserCopyAt: Date?
+    @ObservationIgnored private var forceBroadcastNextLocalCapture = false
     @ObservationIgnored private var isManualPullInProgress = false
     @ObservationIgnored private var manualPullImportedItems: [ClipItem] = []
     @ObservationIgnored private var pendingManualPullMediaItemID: UUID?
@@ -849,9 +850,11 @@ final class MacAppViewModel {
         monitor.onLocalCopy = { [weak self] text in
             guard let self else { return }
             let capturedAt = Date()
+            let forceBroadcast = self.forceBroadcastNextLocalCapture
+            self.forceBroadcastNextLocalCapture = false
             Task { @MainActor in
                 do {
-                    let report = try await self.coordinator.captureLocalText(text)
+                    let report = try await self.coordinator.captureLocalText(text, forceBroadcast: forceBroadcast)
                     self.activeLocalPasteboardHash = report.item.contentHash
                     if report.item.originDeviceID != self.deviceID {
                         syncLogger.debug("Suppressed echoed remote text on local pasteboard")
@@ -882,6 +885,8 @@ final class MacAppViewModel {
         monitor.onLocalImageCopy = { [weak self] media in
             guard let self else { return }
             let capturedAt = Date()
+            let forceBroadcast = self.forceBroadcastNextLocalCapture
+            self.forceBroadcastNextLocalCapture = false
             Task { @MainActor in
                 self.setStatus("正在同步图片…", tone: .progress)
                 do {
@@ -889,7 +894,8 @@ final class MacAppViewModel {
                         media.data,
                         thumbnailData: media.thumbnailData,
                         fileName: media.fileName,
-                        mimeType: media.mimeType
+                        mimeType: media.mimeType,
+                        forceBroadcast: forceBroadcast
                     )
                     self.activeLocalPasteboardHash = report.item.contentHash
                     if report.item.originDeviceID != self.deviceID {
@@ -921,6 +927,8 @@ final class MacAppViewModel {
         monitor.onLocalVideoCopy = { [weak self] media in
             guard let self else { return }
             let capturedAt = Date()
+            let forceBroadcast = self.forceBroadcastNextLocalCapture
+            self.forceBroadcastNextLocalCapture = false
             Task { @MainActor in
                 self.setStatus("正在加密同步视频（\(media.fileName)）…", tone: .progress)
                 do {
@@ -928,7 +936,8 @@ final class MacAppViewModel {
                         media.data,
                         thumbnailData: media.thumbnailData,
                         fileName: media.fileName,
-                        mimeType: media.mimeType
+                        mimeType: media.mimeType,
+                        forceBroadcast: forceBroadcast
                     )
                     self.activeLocalPasteboardHash = report.item.contentHash
                     if report.item.originDeviceID != self.deviceID {
@@ -2114,7 +2123,9 @@ final class MacAppViewModel {
     }
 
     func captureCurrentPasteboardManually() {
+        forceBroadcastNextLocalCapture = true
         if !monitor.captureCurrentPasteboardNow() {
+            forceBroadcastNextLocalCapture = false
             setStatus("当前剪贴板没有可同步的内容", tone: .neutral)
         }
     }

@@ -160,12 +160,15 @@ public actor SyncCoordinator {
     private var lanActivityCounter: Int = 0
     private var lastLANActivityInstant: ContinuousClock.Instant?
     private var lastLANPullReplyByPeer: [String: ContinuousClock.Instant] = [:]
+    private var pendingLANEnvelopes: [(envelope: SyncEnvelope, queuedAt: ContinuousClock.Instant)] = []
 
     /// Bounded TTL echo suppression cache preventing locally re-observed remote writes or user re-copies
     /// from looping back into the store or network transports.
     private static let defaultEchoSuppressionTTL: TimeInterval = 30
     private static let maxEchoSuppressionEntries = 128
     private static let maxLANPullReplyItems = 5
+    private static let maxPendingLANEnvelopes = 5
+    private static let pendingLANEnvelopeTTL: Duration = .seconds(15)
     private static let maxFutureClockSkewSeconds: TimeInterval = 5.0
 
     private struct EchoSuppressionRecord {
@@ -420,7 +423,7 @@ public actor SyncCoordinator {
         isStopped = false
         if let concreteLAN = lanTransport as? LANTransport {
             await concreteLAN.setOnPeerReady { [weak self] in
-                await self?.sendLANPullRequestIfReady()
+                await self?.handleLANPeerReady()
             }
         }
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
@@ -466,6 +469,7 @@ public actor SyncCoordinator {
         echoSuppressionRecords.removeAll(keepingCapacity: true)
         echoSuppressionIndex.removeAll(keepingCapacity: true)
         lastLANPullReplyByPeer.removeAll(keepingCapacity: true)
+        pendingLANEnvelopes.removeAll(keepingCapacity: true)
         let allTransports: [any SyncTransport] = [lanTransport, relayTransport, cloudKitTransport].compactMap { $0 }
         for transport in allTransports {
             await transport.stop()
@@ -473,7 +477,13 @@ public actor SyncCoordinator {
     }
 
     /// Captures a new local text item, saves it locally, and routes it through available transports.
-    public func captureLocalText(_ text: String, expiresAt: Date? = nil) async throws -> SyncDeliveryReport {
+    /// Pass `forceBroadcast: true` for explicit user-triggered pushes so a retry still broadcasts
+    /// even when the item is already the latest local entry.
+    public func captureLocalText(
+        _ text: String,
+        expiresAt: Date? = nil,
+        forceBroadcast: Bool = false
+    ) async throws -> SyncDeliveryReport {
         if ClipItem.isExcludedSecretText(text) {
             let skipped = ClipItem(
                 kind: .text,
@@ -493,7 +503,7 @@ public actor SyncCoordinator {
             tags: classification.tags,
             expiresAt: expiresAt
         )
-        return try await captureLocalItem(item)
+        return try await captureLocalItem(item, forceBroadcast: forceBroadcast)
     }
 
     public func captureLocalImage(
@@ -501,7 +511,8 @@ public actor SyncCoordinator {
         thumbnailData: Data? = nil,
         fileName: String? = nil,
         mimeType: String = "image/jpeg",
-        expiresAt: Date? = nil
+        expiresAt: Date? = nil,
+        forceBroadcast: Bool = false
     ) async throws -> SyncDeliveryReport {
         try await captureLocalMedia(
             kind: .image,
@@ -510,7 +521,8 @@ public actor SyncCoordinator {
             fileName: fileName,
             mimeType: mimeType,
             tags: ["image"],
-            expiresAt: expiresAt
+            expiresAt: expiresAt,
+            forceBroadcast: forceBroadcast
         )
     }
 
@@ -519,7 +531,8 @@ public actor SyncCoordinator {
         thumbnailData: Data? = nil,
         fileName: String? = nil,
         mimeType: String = "video/mp4",
-        expiresAt: Date? = nil
+        expiresAt: Date? = nil,
+        forceBroadcast: Bool = false
     ) async throws -> SyncDeliveryReport {
         try await captureLocalMedia(
             kind: .video,
@@ -528,7 +541,8 @@ public actor SyncCoordinator {
             fileName: fileName,
             mimeType: mimeType,
             tags: ["video"],
-            expiresAt: expiresAt
+            expiresAt: expiresAt,
+            forceBroadcast: forceBroadcast
         )
     }
 
@@ -539,7 +553,8 @@ public actor SyncCoordinator {
         fileName: String? = nil,
         mimeType: String,
         tags: [String] = [],
-        expiresAt: Date? = nil
+        expiresAt: Date? = nil,
+        forceBroadcast: Bool = false
     ) async throws -> SyncDeliveryReport {
         let itemID = UUID()
         let rawPayloadHash = Self.sha256Hex(data)
@@ -564,13 +579,15 @@ public actor SyncCoordinator {
         )
 
         // Fast echo check on contentHash + raw media payload hash BEFORE touching disk.
-        let echo = await lookupSuppressedEcho(contentHash: hash, text: nil, rawPayloadHash: rawPayloadHash)
-        if echo.suppressed {
-            return SyncDeliveryReport(item: echo.existing ?? item, realtimeChannelUsed: nil, archivedToCloudKit: false)
-        }
-        if let latest = await latestActiveItem(),
-           ClipConflictResolver.contentHashesEqual(latest.contentHash, hash) {
-            return SyncDeliveryReport(item: latest, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        if !forceBroadcast {
+            let echo = await lookupSuppressedEcho(contentHash: hash, text: nil, rawPayloadHash: rawPayloadHash)
+            if echo.suppressed {
+                return SyncDeliveryReport(item: echo.existing ?? item, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
+            if let latest = await latestActiveItem(),
+               ClipConflictResolver.contentHashesEqual(latest.contentHash, hash) {
+                return SyncDeliveryReport(item: latest, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
         }
 
         guard item.canUseContent() else {
@@ -581,7 +598,7 @@ public actor SyncCoordinator {
         item.localMediaFileName = savedLocalName
         item.mediaFileName = fileName ?? savedLocalName
         item.hlcTimestamp = hlcClock.tick(now: item.updatedAt)
-        let storedItem = item
+        var storedItem = item
 
         let outcome: UpsertOutcome
         do {
@@ -594,20 +611,31 @@ public actor SyncCoordinator {
             mediaStore.delete(fileName: savedLocalName)
             throw error
         }
+        var shouldRunOCR = (kind == .image && !isStopped)
         if case .ignoredDuplicate(let existing) = outcome {
             mediaStore.delete(fileName: savedLocalName)
-            return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
-        }
-        if case .updated(let existing) = outcome, existing.id != storedItem.id {
+            guard forceBroadcast else {
+                return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
+            storedItem = existing
+            shouldRunOCR = false
+        } else if case .updated(let existing) = outcome, existing.id != storedItem.id {
             if existing.localMediaFileName != savedLocalName {
                 mediaStore.delete(fileName: savedLocalName)
             }
-            return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            guard forceBroadcast else {
+                return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
+            storedItem = existing
+            shouldRunOCR = false
         }
 
-        if kind == .image && !isStopped {
+        if shouldRunOCR {
             startBackgroundOCR(for: storedItem, imageData: data)
         }
+
+        let effectiveItem = storedItem
+        let effectiveBlobID = effectiveItem.id.uuidString.lowercased()
 
         // Dispatch LAN, Relay, and iCloud concurrently so a slow peer on one transport never blocks another.
         let lan = lanTransport
@@ -617,16 +645,21 @@ public actor SyncCoordinator {
         let activeCrypto = crypto
         let senderID = deviceID
 
-        async let lanSucceeded: Bool = {
-            guard let lan, await lan.isAvailable(), storedItem.canUseContent() else { return false }
-            var lanItem = storedItem
+        var preparedLANEnvelope: SyncEnvelope?
+        if lan != nil, effectiveItem.canUseContent() {
+            var lanItem = effectiveItem
             lanItem.payloadData = data
             lanItem.localMediaFileName = nil
-            guard let lanEnvelope = try? activeCrypto.seal(item: lanItem, senderDeviceID: senderID) else {
+            preparedLANEnvelope = try? activeCrypto.seal(item: lanItem, senderDeviceID: senderID)
+        }
+        let lanEnvelopeToSend = preparedLANEnvelope
+
+        async let lanSucceeded: Bool = {
+            guard let lan, let lanEnvelopeToSend, await lan.isAvailable(), effectiveItem.canUseContent() else {
                 return false
             }
             do {
-                try await lan.send(lanEnvelope)
+                try await lan.send(lanEnvelopeToSend)
                 return true
             } catch {
                 return false
@@ -635,19 +668,19 @@ public actor SyncCoordinator {
 
         async let relayResult: (Bool, String?) = {
             let wsAvailable = if let relay { await relay.isAvailable() } else { false }
-            guard wsAvailable || activeBlobClient != nil, storedItem.canUseContent() else { return (false, nil) }
+            guard wsAvailable || activeBlobClient != nil, effectiveItem.canUseContent() else { return (false, nil) }
             do {
-                var relayItem = storedItem
+                var relayItem = effectiveItem
                 relayItem.localMediaFileName = nil
                 let creds = try activeCrypto.sessionCredentials()
 
                 if data.count <= Self.inlineRelayThresholdBytes {
                     relayItem.payloadData = data
                 } else if let activeBlobClient {
-                    let blobID = itemID.uuidString.lowercased()
+                    let blobID = effectiveBlobID
                     let aad = E2EECrypto.blobAAD(roomID: creds.roomID, blobID: blobID)
                     let encryptedBlob = try activeCrypto.sealBlob(data, authenticating: aad)
-                    guard storedItem.canUseContent() else { return (false, nil) }
+                    guard effectiveItem.canUseContent() else { return (false, nil) }
                     try await activeBlobClient.uploadEncryptedBlob(
                         encryptedBlob,
                         roomID: creds.roomID,
@@ -661,7 +694,7 @@ public actor SyncCoordinator {
                 }
 
                 let relayEnvelope = try activeCrypto.seal(item: relayItem, senderDeviceID: senderID)
-                guard storedItem.canUseContent() else { return (false, nil) }
+                guard effectiveItem.canUseContent() else { return (false, nil) }
                 if let relay, wsAvailable {
                     do {
                         try await relay.send(relayEnvelope)
@@ -670,7 +703,7 @@ public actor SyncCoordinator {
                         // Fall through to HTTPS /publish below if WebSocket failed mid-flight.
                     }
                 }
-                if let activeBlobClient, storedItem.canUseContent() {
+                if let activeBlobClient, effectiveItem.canUseContent() {
                     try await activeBlobClient.publishEnvelope(relayEnvelope, roomAuthToken: creds.roomAuthToken)
                     return (true, nil)
                 }
@@ -686,22 +719,33 @@ public actor SyncCoordinator {
 
         async let cloudResult: (Bool, String?) = {
             guard let cloud else { return (false, nil) }
-            guard await cloud.isAvailable(), storedItem.canUseContent() else {
+            guard await cloud.isAvailable(), effectiveItem.canUseContent() else {
                 return (false, "iCloud 未就绪")
             }
-            // Sync images up to 10 MiB via CloudKit CKAsset (small images <= 420 KiB also use KVS fast path).
+            // Sync images up to 10 MiB via CloudKit CKAsset (compact images <= 420 KiB also use KVS fast path).
             guard kind == .image else { return (false, "视频暂不走 iCloud") }
             guard data.count <= Self.maxCloudKitImageBytes else {
                 return (false, "图片超 10MB 暂不走 iCloud")
             }
-            var cloudItem = storedItem
+            var cloudItem = effectiveItem
             cloudItem.payloadData = data
             cloudItem.localMediaFileName = nil
             guard let cloudEnvelope = try? activeCrypto.seal(item: cloudItem, senderDeviceID: senderID) else {
                 return (false, "加密失败")
             }
             do {
-                try await cloud.send(cloudEnvelope)
+                if let concreteCloud = cloud as? CloudKitTransport {
+                    let kvsFallback = Self.makeCompactKVSImageEnvelopeIfNeeded(
+                        fullEnvelope: cloudEnvelope,
+                        baseItem: effectiveItem,
+                        imageData: data,
+                        crypto: activeCrypto,
+                        senderDeviceID: senderID
+                    )
+                    try await concreteCloud.send(cloudEnvelope, kvsFallback: kvsFallback)
+                } else {
+                    try await cloud.send(cloudEnvelope)
+                }
                 return (true, nil)
             } catch {
                 return (false, error.localizedDescription)
@@ -709,11 +753,14 @@ public actor SyncCoordinator {
         }()
 
         let (didLAN, (didRelay, relayErrorReason), (didCloud, cloudErrorReason)) = await (lanSucceeded, relayResult, cloudResult)
+        if !didLAN, let lanEnvelopeToSend, lan != nil {
+            enqueuePendingLANEnvelope(lanEnvelopeToSend)
+        }
         var channelsUsed: Set<SyncChannelKind> = []
         if didLAN { channelsUsed.insert(.lan) }
         if didRelay { channelsUsed.insert(.relay) }
-        if !didRelay, let relayErrorReason, storedItem.canUseContent() {
-            await onDiagnosticEvent?(.mediaTransferFailed(itemID: itemID, reason: relayErrorReason))
+        if !didRelay, let relayErrorReason, effectiveItem.canUseContent() {
+            await onDiagnosticEvent?(.mediaTransferFailed(itemID: effectiveItem.id, reason: relayErrorReason))
         }
 
         let primaryRealtime: SyncChannelKind? = channelsUsed.contains(.lan)
@@ -723,7 +770,7 @@ public actor SyncCoordinator {
         await pruneOrphanMediaFiles()
 
         return SyncDeliveryReport(
-            item: storedItem,
+            item: effectiveItem,
             realtimeChannelUsed: primaryRealtime,
             realtimeChannelsUsed: channelsUsed,
             archivedToCloudKit: didCloud,
@@ -731,39 +778,47 @@ public actor SyncCoordinator {
         )
     }
 
-    public func captureLocalItem(_ item: ClipItem) async throws -> SyncDeliveryReport {
+    public func captureLocalItem(_ item: ClipItem, forceBroadcast: Bool = false) async throws -> SyncDeliveryReport {
         guard item.canUseContent() else {
             return SyncDeliveryReport(item: item, realtimeChannelUsed: nil, archivedToCloudKit: false)
         }
-        let echo = await lookupSuppressedEcho(
-            contentHash: item.contentHash,
-            text: item.text,
-            rawPayloadHash: item.payloadData.map(Self.sha256Hex)
-        )
-        if echo.suppressed {
-            return SyncDeliveryReport(item: echo.existing ?? item, realtimeChannelUsed: nil, archivedToCloudKit: false)
-        }
-        if let latest = await latestActiveItem(),
-           latest.id != item.id,
-           ClipConflictResolver.contentHashesEqual(latest.contentHash, item.contentHash) {
-            return SyncDeliveryReport(item: latest, realtimeChannelUsed: nil, archivedToCloudKit: false)
+        if !forceBroadcast {
+            let echo = await lookupSuppressedEcho(
+                contentHash: item.contentHash,
+                text: item.text,
+                rawPayloadHash: item.payloadData.map(Self.sha256Hex)
+            )
+            if echo.suppressed {
+                return SyncDeliveryReport(item: echo.existing ?? item, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
+            if let latest = await latestActiveItem(),
+               latest.id != item.id,
+               ClipConflictResolver.contentHashesEqual(latest.contentHash, item.contentHash) {
+                return SyncDeliveryReport(item: latest, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
         }
         var stampedItem = item
         if let existingHLC = stampedItem.hlcTimestamp {
             _ = hlcClock.receive(existingHLC, now: max(Date(), stampedItem.updatedAt))
         }
         stampedItem.hlcTimestamp = hlcClock.tick(now: max(Date(), stampedItem.updatedAt))
-        let persistedItem = stampedItem
+        var persistedItem = stampedItem
 
         let outcome = try await store.upsert(persistedItem)
         if case .ignoredDuplicate(let existing) = outcome {
-            return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
-        }
-        if case .updated(let existing) = outcome, existing.id != persistedItem.id {
-            return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            guard forceBroadcast else {
+                return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
+            persistedItem = existing
+        } else if case .updated(let existing) = outcome, existing.id != persistedItem.id {
+            guard forceBroadcast else {
+                return SyncDeliveryReport(item: existing, realtimeChannelUsed: nil, archivedToCloudKit: false)
+            }
+            persistedItem = existing
         }
 
-        var wireItem = persistedItem
+        let itemToSend = persistedItem
+        var wireItem = itemToSend
         wireItem.localMediaFileName = nil
         let envelope = try crypto.seal(item: wireItem, senderDeviceID: deviceID)
 
@@ -774,7 +829,7 @@ public actor SyncCoordinator {
         let cloud = cloudKitTransport
 
         async let didLAN: Bool = {
-            guard let lan, await lan.isAvailable(), persistedItem.canUseContent() else { return false }
+            guard let lan, await lan.isAvailable(), itemToSend.canUseContent() else { return false }
             do {
                 try await lan.send(envelope)
                 return true
@@ -784,7 +839,7 @@ public actor SyncCoordinator {
         }()
 
         async let didRelay: Bool = {
-            if let relay, await relay.isAvailable(), persistedItem.canUseContent() {
+            if let relay, await relay.isAvailable(), itemToSend.canUseContent() {
                 do {
                     try await relay.send(envelope)
                     return true
@@ -792,7 +847,7 @@ public actor SyncCoordinator {
                     // Fall back to HTTPS POST /publish if WebSocket send fails or is half-open.
                 }
             }
-            if let activeBlobClient, persistedItem.canUseContent() {
+            if let activeBlobClient, itemToSend.canUseContent() {
                 let roomAuth = try? activeCrypto.deriveRoomAuthToken()
                 do {
                     try await activeBlobClient.publishEnvelope(envelope, roomAuthToken: roomAuth)
@@ -806,7 +861,7 @@ public actor SyncCoordinator {
 
         async let didCloudResult: (Bool, String?) = {
             guard let cloud else { return (false, nil) }
-            guard await cloud.isAvailable(), persistedItem.canUseContent() else {
+            guard await cloud.isAvailable(), itemToSend.canUseContent() else {
                 return (false, "iCloud 未就绪")
             }
             do {
@@ -818,6 +873,9 @@ public actor SyncCoordinator {
         }()
 
         let (lanOK, relayOK, (archived, cloudErr)) = await (didLAN, didRelay, didCloudResult)
+        if !lanOK, lan != nil {
+            enqueuePendingLANEnvelope(envelope)
+        }
         var channelsUsed: Set<SyncChannelKind> = []
         if lanOK { channelsUsed.insert(.lan) }
         if relayOK { channelsUsed.insert(.relay) }
@@ -827,7 +885,7 @@ public actor SyncCoordinator {
             : (channelsUsed.contains(.relay) ? .relay : nil)
 
         return SyncDeliveryReport(
-            item: persistedItem,
+            item: itemToSend,
             realtimeChannelUsed: primaryRealtime,
             realtimeChannelsUsed: channelsUsed,
             archivedToCloudKit: archived,
@@ -1329,6 +1387,77 @@ public actor SyncCoordinator {
             try? await Task.sleep(for: .milliseconds(15))
         }
         return max(0, lanDeliveryCounter - beforeDelivered)
+    }
+
+    private static func makeCompactKVSImageEnvelopeIfNeeded(
+        fullEnvelope: SyncEnvelope,
+        baseItem: ClipItem,
+        imageData: Data,
+        crypto: E2EECrypto,
+        senderDeviceID: String
+    ) -> SyncEnvelope? {
+        if let fullSize = CloudKitTransport.encodedEnvelopeByteCount(fullEnvelope),
+           fullSize <= CloudKitTransport.maxSingleEnvelopeBytes {
+            return nil
+        }
+
+        // Step down target raw bytes (omitting thumbnailData on the KVS-only compact copy)
+        // until the actual double-Base64 JSON SyncEnvelope fits safely inside 420 KiB.
+        for rawBudget in [CloudKitTransport.maxKVSRawImageBytes, 180 * 1024, 150 * 1024, 110 * 1024] {
+            guard let compactData = CloudKitTransport.compactImageDataForKVS(from: imageData, maxBytes: rawBudget) else {
+                continue
+            }
+            var compactItem = baseItem
+            compactItem.payloadData = compactData
+            compactItem.thumbnailData = nil
+            compactItem.localMediaFileName = nil
+            compactItem.remoteBlobID = nil
+            compactItem.mediaByteSize = compactData.count
+            if compactData != imageData {
+                compactItem.mediaMimeType = "image/jpeg"
+                compactItem.contentHash = ClipItem.computeHash(kind: compactItem.kind, text: compactItem.text, payloadData: compactData)
+            }
+            guard let candidate = try? crypto.seal(item: compactItem, senderDeviceID: senderDeviceID),
+                  let encodedSize = CloudKitTransport.encodedEnvelopeByteCount(candidate),
+                  encodedSize <= CloudKitTransport.maxSingleEnvelopeBytes else {
+                continue
+            }
+            return candidate
+        }
+        return nil
+    }
+
+    private func enqueuePendingLANEnvelope(_ envelope: SyncEnvelope) {
+        guard !isStopped,
+              envelope.ciphertext.count <= LANFrameCodec.maxFrameSize - 65_536 else {
+            return
+        }
+        let now = ContinuousClock.now
+        pendingLANEnvelopes.removeAll { now - $0.queuedAt > Self.pendingLANEnvelopeTTL }
+        pendingLANEnvelopes.append((envelope: envelope, queuedAt: now))
+        if pendingLANEnvelopes.count > Self.maxPendingLANEnvelopes {
+            pendingLANEnvelopes.removeFirst(pendingLANEnvelopes.count - Self.maxPendingLANEnvelopes)
+        }
+    }
+
+    private func handleLANPeerReady() async {
+        guard !isStopped,
+              let lan = lanTransport,
+              await lan.isAvailable() else {
+            return
+        }
+        let now = ContinuousClock.now
+        let queued = pendingLANEnvelopes.filter { now - $0.queuedAt <= Self.pendingLANEnvelopeTTL }
+        pendingLANEnvelopes.removeAll(keepingCapacity: true)
+        for entry in queued {
+            guard !isStopped else { return }
+            do {
+                try await lan.send(entry.envelope)
+            } catch {
+                enqueuePendingLANEnvelope(entry.envelope)
+            }
+        }
+        await sendLANPullRequestIfReady()
     }
 
     private func sendLANPullRequestIfReady() async {
