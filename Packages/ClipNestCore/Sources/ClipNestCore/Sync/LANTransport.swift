@@ -29,6 +29,8 @@ public actor LANTransport: SyncTransport {
     private static let maxConnections = 16
     private static let maxPendingConnections = 8
     private static let handshakeTimeout: Duration = .seconds(5)
+    private static let redialInitialDelay: Duration = .seconds(2)
+    private static let redialMaxDelay: Duration = .seconds(60)
 
     private let serviceType: String
     private let deviceID: String
@@ -54,6 +56,9 @@ public actor LANTransport: SyncTransport {
     private var connections: [UUID: PeerConnectionEntry] = [:]
     private var peerKeyToConnectionID: [String: UUID] = [:]
     private var deviceIDToConnectionKey: [String: UUID] = [:]
+
+    private var redialTask: Task<Void, Never>?
+    private var redialAttempt = 0
 
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?
     private var stream: AsyncStream<SyncEnvelope>?
@@ -81,6 +86,9 @@ public actor LANTransport: SyncTransport {
     /// immediately rediscovers LAN peers without dropping any already-ready connections.
     public func refreshDiscovery() {
         guard enableBonjour, listener != nil else { return }
+        redialTask?.cancel()
+        redialTask = nil
+        redialAttempt = 0
         browser?.browseResultsChangedHandler = nil
         browser?.cancel()
         browser = nil
@@ -278,6 +286,9 @@ public actor LANTransport: SyncTransport {
         browser?.browseResultsChangedHandler = nil
         browser?.cancel()
         browser = nil
+        redialTask?.cancel()
+        redialTask = nil
+        redialAttempt = 0
 
         for key in Array(connections.keys) {
             removeConnection(key: key, error: nil)
@@ -741,6 +752,36 @@ public actor LANTransport: SyncTransport {
             waiter.resume(throwing: error ?? SyncTransportError.notConnected)
         }
         entry.connection.forceCancel()
+        if entry.peerIdentity.hasPrefix(Self.discoveredPeerPrefix) {
+            scheduleRedialOfDiscoveredPeers()
+        }
+    }
+
+    /// `NWBrowser` only reports *changes*, so when a dialed connection drops while the peer keeps
+    /// advertising (Wi-Fi blip, peer waking up, handshake timeout) nothing would ever dial it again.
+    /// Re-evaluates the current browse results after a 2 s → 60 s backoff.
+    private func scheduleRedialOfDiscoveredPeers() {
+        guard enableBonjour, listener != nil, browser != nil, redialTask == nil else { return }
+        let delay = Self.redialDelay(attempt: redialAttempt)
+        redialAttempt += 1
+        redialTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            await self?.redialDiscoveredPeers()
+        }
+    }
+
+    private func redialDiscoveredPeers() {
+        redialTask = nil
+        guard let browser else { return }
+        handleBrowseResults(browser.browseResults, browser: browser)
+    }
+
+    static func redialDelay(attempt: Int) -> Duration {
+        min(redialInitialDelay * (1 << min(max(attempt, 0), 5)), redialMaxDelay)
     }
 
     private func receiveNextFrame(from connection: NWConnection, key: UUID) {
@@ -809,6 +850,7 @@ public actor LANTransport: SyncTransport {
         if let session { entry.v2Session = session }
         entry.isAuthenticated = true
         entry.isReady = true
+        if entry.peerIdentity.hasPrefix(Self.discoveredPeerPrefix) { redialAttempt = 0 }
         let waiters = entry.readinessWaiters
         entry.readinessWaiters.removeAll()
         connections[key] = entry
@@ -987,10 +1029,13 @@ public actor LANTransport: SyncTransport {
         return (nil, nil)
     }
 
+    /// Identity prefix of peers dialed from Bonjour results (inbound and manual peers use others).
+    private static let discoveredPeerPrefix = "service:"
+
     static func peerIdentity(for endpoint: NWEndpoint) -> String {
         switch endpoint {
         case .service(let name, let type, let domain, _):
-            return "service:\(name)|\(type)|\(domain)"
+            return "\(discoveredPeerPrefix)\(name)|\(type)|\(domain)"
         case .hostPort(let host, let port):
             return "hostPort:\(host):\(port.rawValue)"
         case .unix(let path):

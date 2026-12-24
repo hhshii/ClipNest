@@ -17,7 +17,8 @@ struct QRPairingSheet: View {
 
     let pairingURI: String
     let roomFingerprint: String
-    let onScanned: (String) -> Void
+    /// Returns `false` when the payload could not be imported, so scanning continues.
+    let onScanned: (String) -> Bool
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -29,6 +30,7 @@ struct QRPairingSheet: View {
     @State private var hasTorch = false
     @State private var isCameraUnavailable = false
     @State private var hasScannedPayload = false
+    @State private var showsUnrecognizedHint = false
     @State private var scanSuccessTrigger = 0
     @State private var selectionTrigger = 0
     @State private var renderedQRImage: UIImage?
@@ -37,7 +39,7 @@ struct QRPairingSheet: View {
         pairingURI: String,
         roomFingerprint: String,
         initialMode: Mode = .show,
-        onScanned: @escaping (String) -> Void
+        onScanned: @escaping (String) -> Bool
     ) {
         self.pairingURI = pairingURI
         self.roomFingerprint = roomFingerprint
@@ -246,11 +248,15 @@ struct QRPairingSheet: View {
                     hasTorch = torchAvailable
                 },
                 onCodeDetected: { payload in
-                    guard !hasScannedPayload else { return }
+                    // The camera reports the same code many times a second; the hint doubles as a cooldown.
+                    guard !hasScannedPayload, !showsUnrecognizedHint else { return }
+                    guard Self.isPairingPayload(payload), onScanned(payload) else {
+                        showsUnrecognizedHint = true
+                        return
+                    }
                     hasScannedPayload = true
                     isTorchOn = false
                     scanSuccessTrigger += 1
-                    onScanned(payload)
                 }
             )
             .clipShape(RoundedRectangle(cornerRadius: ClipMetrics.heroRadius, style: .continuous))
@@ -283,7 +289,7 @@ struct QRPairingSheet: View {
 
                 if hasScannedPayload {
                     HStack(spacing: 10) {
-                        Label("已识别配对码", systemImage: "checkmark.circle.fill")
+                        Label("配对成功", systemImage: "checkmark.circle.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.green)
 
@@ -300,13 +306,26 @@ struct QRPairingSheet: View {
                     .padding(.bottom, 18)
                     .transition(ClipTransition.pop(reduceMotion: reduceMotion))
                 } else {
-                    Text("将另一台设备的配对二维码置于框内")
+                    Text(showsUnrecognizedHint ? "这不是有效的剪存配对码" : "将另一台设备的配对二维码置于框内")
                         .font(.footnote.weight(.medium))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
-                        .background(.black.opacity(0.46), in: Capsule())
+                        .background(
+                            showsUnrecognizedHint ? Color.orange.opacity(0.82) : Color.black.opacity(0.46),
+                            in: Capsule()
+                        )
                         .padding(.bottom, 18)
+                        .animation(
+                            ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion),
+                            value: showsUnrecognizedHint
+                        )
+                        .task(id: showsUnrecognizedHint) {
+                            guard showsUnrecognizedHint else { return }
+                            try? await Task.sleep(for: .seconds(2.2))
+                            guard !Task.isCancelled else { return }
+                            showsUnrecognizedHint = false
+                        }
                 }
             }
         }
@@ -316,6 +335,11 @@ struct QRPairingSheet: View {
                 .strokeBorder(.primary.opacity(0.10), lineWidth: 0.75)
                 .allowsHitTesting(false)
         }
+    }
+
+    private static func isPairingPayload(_ payload: String) -> Bool {
+        let lower = payload.lowercased()
+        return lower.hasPrefix("clipnest-pair:") || lower.hasPrefix("clipnest-key:")
     }
 
     private func cameraStatusCard(
@@ -458,7 +482,7 @@ private struct QRCodeScannerRepresentable: UIViewControllerRepresentable {
 private final class QRScannerPipeline: NSObject, AVCaptureMetadataOutputObjectsDelegate, @unchecked Sendable {
     let session = AVCaptureSession()
     private let queue = DispatchQueue(label: "app.fawen.clipnest.qrscanner.session")
-    private var captureDevice: AVCaptureDevice?
+    private(set) var captureDevice: AVCaptureDevice?
     private var isConfigured = false
     var onQRCodeString: (@Sendable (String) -> Void)?
 
@@ -549,6 +573,8 @@ private final class QRCodeScannerViewController: UIViewController {
     private let pipeline = QRScannerPipeline()
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var isScanningDesired = true
+    private var rotationCoordinator: AVCaptureDevice.RotationCoordinator?
+    private var rotationObservation: NSKeyValueObservation?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -571,6 +597,7 @@ private final class QRCodeScannerViewController: UIViewController {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 self.onCameraStateChange?(available, hasTorch)
+                self.trackPreviewRotation()
                 if available && self.isScanningDesired {
                     self.pipeline.startRunning()
                 }
@@ -581,6 +608,24 @@ private final class QRCodeScannerViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         previewLayer?.frame = view.bounds
+    }
+
+    /// Keeps the preview upright when an iPad is used in landscape or rotated while scanning.
+    private func trackPreviewRotation() {
+        guard rotationCoordinator == nil, let previewLayer, let device = pipeline.captureDevice else { return }
+        let coordinator = AVCaptureDevice.RotationCoordinator(device: device, previewLayer: previewLayer)
+        rotationCoordinator = coordinator
+        rotationObservation = coordinator.observe(
+            \.videoRotationAngleForHorizonLevelPreview,
+            options: [.initial, .new]
+        ) { [weak self] coordinator, _ in
+            let angle = coordinator.videoRotationAngleForHorizonLevelPreview
+            Task { @MainActor [weak self] in
+                guard let connection = self?.previewLayer?.connection,
+                      connection.isVideoRotationAngleSupported(angle) else { return }
+                connection.videoRotationAngle = angle
+            }
+        }
     }
 
     override func viewWillAppear(_ animated: Bool) {

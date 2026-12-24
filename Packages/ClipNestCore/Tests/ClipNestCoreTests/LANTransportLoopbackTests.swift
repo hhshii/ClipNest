@@ -247,6 +247,13 @@ struct LANTransportLoopbackTests {
         #expect(await client.isAvailable())
     }
 
+    @Test("Redial backoff doubles from 2 s and is capped at 60 s")
+    func redialBackoffIsCapped() {
+        #expect((0...6).map(LANTransport.redialDelay(attempt:)) == [
+            .seconds(2), .seconds(4), .seconds(8), .seconds(16), .seconds(32), .seconds(60), .seconds(60),
+        ])
+    }
+
     @Test("LAN interface classification distinguishes AWDL P2P, Wi-Fi, wired, and loopback")
     func classifiesLANInterfaces() {
         #expect(LANTransport.classifyInterface(name: "awdl0", type: .wifi) == .peerToPeer)

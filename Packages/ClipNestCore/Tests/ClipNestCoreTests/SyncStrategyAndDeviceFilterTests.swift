@@ -441,6 +441,54 @@ struct SyncStrategyAndDeviceFilterTests {
         }
     }
 
+    @Test("Items an extension saved locally are broadcast on request, although a plain capture would skip them")
+    func broadcastsItemsSavedByExtensions() async throws {
+        let tempDir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider(key: SymmetricKey(size: .bits256)))
+        let store = InMemoryClipStore()
+        let mediaStore = MediaFileStore(baseDirectory: tempDir.appendingPathComponent("Media"))
+        let lan = CapturingTransport(channel: .lan, available: true)
+        let coordinator = SyncCoordinator(
+            deviceID: "iphone-local",
+            deviceName: "iPhone",
+            store: store,
+            mediaStore: mediaStore,
+            crypto: crypto,
+            lanTransport: lan
+        )
+
+        let text = ClipItem(kind: .text, text: "saved by keyboard", originDeviceID: "iphone-local", originDeviceName: "iPhone")
+        _ = try await store.upsert(text)
+        #expect(try await coordinator.captureLocalText("saved by keyboard").realtimeChannelsUsed.isEmpty)
+
+        let textReport = try #require(try await coordinator.broadcastStoredItem(id: text.id))
+        #expect(textReport.realtimeChannelsUsed == [.lan])
+        #expect(textReport.item.id == text.id)
+
+        let imageBytes = Data("not really a jpeg".utf8)
+        let imageID = UUID()
+        let image = ClipItem(
+            id: imageID,
+            kind: .image,
+            mediaMimeType: "image/jpeg",
+            localMediaFileName: try mediaStore.save(data: imageBytes, id: imageID, fileExtension: "jpg"),
+            contentHash: ClipItem.computeHash(kind: .image, text: nil, payloadData: imageBytes),
+            originDeviceID: "iphone-local",
+            originDeviceName: "iPhone"
+        )
+        _ = try await store.upsert(image)
+        let imageReport = try #require(try await coordinator.broadcastStoredItem(id: imageID))
+        #expect(imageReport.realtimeChannelsUsed == [.lan])
+
+        let sent = await lan.sentEnvelopes
+        #expect(sent.count == 2)
+        #expect(try crypto.open(envelope: try #require(sent.last)).payloadData == imageBytes)
+        #expect(try await store.list().count == 2)
+        #expect(try await coordinator.broadcastStoredItem(id: UUID()) == nil)
+    }
+
     // MARK: - 3. Coordinator Echo Suppression (Text, Normalized Text, OCR-Differing Image, Explicit Hooks)
 
     @Test("SyncCoordinator suppresses local echo for remote text, normalized text, OCR-differing images, and explicit hooks")

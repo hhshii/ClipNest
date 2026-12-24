@@ -634,7 +634,26 @@ public actor SyncCoordinator {
             startBackgroundOCR(for: storedItem, imageData: data)
         }
 
-        let effectiveItem = storedItem
+        let report = await deliverMedia(storedItem, data: data)
+        await pruneOrphanMediaFiles()
+        return report
+    }
+
+    /// Broadcasts an item already in the local store, e.g. one saved by the keyboard or share extension
+    /// while no transport was available. Returns `nil` when the item or its media no longer exists.
+    public func broadcastStoredItem(id: UUID) async throws -> SyncDeliveryReport? {
+        guard let item = try await store.item(id: id, includeDeleted: false), item.canUseContent() else {
+            return nil
+        }
+        guard item.hasBinaryMedia else {
+            return try await captureLocalItem(item, forceBroadcast: true)
+        }
+        guard let data = item.localMediaFileName.flatMap(mediaStore.loadData(fileName:)) else { return nil }
+        return await deliverMedia(item, data: data)
+    }
+
+    private func deliverMedia(_ effectiveItem: ClipItem, data: Data) async -> SyncDeliveryReport {
+        let kind = effectiveItem.kind
         let effectiveBlobID = effectiveItem.id.uuidString.lowercased()
 
         // Dispatch LAN, Relay, and iCloud concurrently so a slow peer on one transport never blocks another.
@@ -766,8 +785,6 @@ public actor SyncCoordinator {
         let primaryRealtime: SyncChannelKind? = channelsUsed.contains(.lan)
             ? .lan
             : (channelsUsed.contains(.relay) ? .relay : nil)
-
-        await pruneOrphanMediaFiles()
 
         return SyncDeliveryReport(
             item: effectiveItem,
@@ -1009,11 +1026,11 @@ public actor SyncCoordinator {
 
         cancelMediaDownload(for: id)
         cancelBackgroundOCR(for: id)
+
+        _ = try await store.upsert(tombstone)
         if let localMedia = existing?.localMediaFileName {
             mediaStore.delete(fileName: localMedia)
         }
-
-        _ = try await store.upsert(tombstone)
 
         let envelope = try crypto.seal(item: tombstone, senderDeviceID: deviceID)
         let lan = lanTransport

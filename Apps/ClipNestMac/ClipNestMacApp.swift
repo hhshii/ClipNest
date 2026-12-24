@@ -330,7 +330,7 @@ final class MacRowCopiedSlot {
 private struct MacClipRowDisplayMeta: Equatable {
     let previewText: String
     let timeText: String
-    let parsedColor: MacParsedHexColor?
+    let parsedColor: HexColor?
 }
 
 @MainActor
@@ -340,6 +340,10 @@ private enum MacRowDisplayMetaCache {
         let hash: String
         let sec: Int
         let size: Int
+        /// Changes when OCR text is attached to an image later, which keeps `contentHash` unchanged.
+        let textLength: Int
+        let isToday: Bool
+        let isYesterday: Bool
     }
 
     private static var cache: [Key: MacClipRowDisplayMeta] = [:]
@@ -350,9 +354,29 @@ private enum MacRowDisplayMetaCache {
         formatter.timeStyle = .short
         return formatter
     }()
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.setLocalizedDateFormatFromTemplate("MMMd")
+        return formatter
+    }()
 
     private static func key(for item: ClipItem) -> Key {
-        Key(id: item.id, hash: item.contentHash, sec: Int(item.createdAt.timeIntervalSince1970), size: item.mediaByteSize ?? 0)
+        Key(
+            id: item.id,
+            hash: item.contentHash,
+            sec: Int(item.createdAt.timeIntervalSince1970),
+            size: item.mediaByteSize ?? 0,
+            textLength: item.text?.utf8.count ?? 0,
+            isToday: Calendar.current.isDateInToday(item.createdAt),
+            isYesterday: Calendar.current.isDateInYesterday(item.createdAt)
+        )
+    }
+
+    private static func timeText(for item: ClipItem, key: Key) -> String {
+        let time = timeFormatter.string(from: item.createdAt)
+        if key.isToday { return time }
+        if key.isYesterday { return "昨天 \(time)" }
+        return dateFormatter.string(from: item.createdAt)
     }
 
     static func meta(for item: ClipItem) -> MacClipRowDisplayMeta {
@@ -360,8 +384,8 @@ private enum MacRowDisplayMetaCache {
         if let hit = cache[k] { return hit }
         let computed = MacClipRowDisplayMeta(
             previewText: item.previewSnippet(maxLength: 200),
-            timeText: timeFormatter.string(from: item.createdAt),
-            parsedColor: item.kind == .color ? MacParsedHexColor(hexString: item.text) : nil
+            timeText: timeText(for: item, key: k),
+            parsedColor: item.kind == .color ? item.text.flatMap(HexColor.init(hexString:)) : nil
         )
         if cache.count > 512 { cache.removeAll(keepingCapacity: true) }
         cache[k] = computed
@@ -424,15 +448,8 @@ enum MacDeviceFilter: Hashable {
 }
 
 private func macDeviceSymbol(for deviceName: String, isLocal: Bool) -> String {
-    let lower = deviceName.lowercased()
-    if lower.contains("iphone") { return "iphone" }
-    if lower.contains("ipad") { return "ipad" }
-    if lower.contains("macbook") { return "laptopcomputer" }
-    if lower.contains("imac") || lower.contains("mac studio") || lower.contains("mac mini") || lower.contains("mac pro") || lower.contains("desktop") {
-        return "desktopcomputer"
-    }
-    if isLocal || lower.contains("mac") { return "laptopcomputer" }
-    return "iphone"
+    let symbol = ClipDeviceSymbol.systemName(for: deviceName)
+    return isLocal && symbol == ClipDeviceSymbol.unknown ? "laptopcomputer" : symbol
 }
 
 enum MacFilterCategory: String, CaseIterable, Identifiable {
@@ -519,36 +536,9 @@ struct MacInlineFeedback: Equatable, Identifiable {
     let tone: MacStatusTone
 }
 
-private struct MacParsedHexColor: Equatable {
-    let red: Double
-    let green: Double
-    let blue: Double
-    let alpha: Double
-
+private extension HexColor {
     var swiftUIColor: Color {
         Color(.sRGB, red: red, green: green, blue: blue, opacity: alpha)
-    }
-
-    init?(hexString: String?) {
-        guard let raw = hexString else { return nil }
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "#", with: "")
-        guard cleaned.count == 6 || cleaned.count == 8,
-              let value = UInt64(cleaned, radix: 16) else {
-            return nil
-        }
-        if cleaned.count == 6 {
-            self.red = Double((value >> 16) & 0xFF) / 255.0
-            self.green = Double((value >> 8) & 0xFF) / 255.0
-            self.blue = Double(value & 0xFF) / 255.0
-            self.alpha = 1.0
-        } else {
-            self.red = Double((value >> 24) & 0xFF) / 255.0
-            self.green = Double((value >> 16) & 0xFF) / 255.0
-            self.blue = Double((value >> 8) & 0xFF) / 255.0
-            self.alpha = Double(value & 0xFF) / 255.0
-        }
     }
 }
 
@@ -761,7 +751,6 @@ final class MacAppViewModel {
     @ObservationIgnored private var copiedRowResetTask: Task<Void, Never>?
     @ObservationIgnored private var copiedTargetResetTask: Task<Void, Never>?
     @ObservationIgnored private var lastLocalUserCopyAt: Date?
-    @ObservationIgnored private var forceBroadcastNextLocalCapture = false
     @ObservationIgnored private var isManualPullInProgress = false
     @ObservationIgnored private var manualPullImportedItems: [ClipItem] = []
     @ObservationIgnored private var pendingManualPullMediaItemID: UUID?
@@ -847,11 +836,9 @@ final class MacAppViewModel {
             MainActor.assumeIsolated { self?.reconcileICloudSettingsFromCloud() }
         }
 
-        monitor.onLocalCopy = { [weak self] text in
+        monitor.onLocalCopy = { [weak self] text, forceBroadcast in
             guard let self else { return }
             let capturedAt = Date()
-            let forceBroadcast = self.forceBroadcastNextLocalCapture
-            self.forceBroadcastNextLocalCapture = false
             Task { @MainActor in
                 do {
                     let report = try await self.coordinator.captureLocalText(text, forceBroadcast: forceBroadcast)
@@ -882,11 +869,9 @@ final class MacAppViewModel {
             }
         }
 
-        monitor.onLocalImageCopy = { [weak self] media in
+        monitor.onLocalImageCopy = { [weak self] media, forceBroadcast in
             guard let self else { return }
             let capturedAt = Date()
-            let forceBroadcast = self.forceBroadcastNextLocalCapture
-            self.forceBroadcastNextLocalCapture = false
             Task { @MainActor in
                 self.setStatus("正在同步图片…", tone: .progress)
                 do {
@@ -924,11 +909,13 @@ final class MacAppViewModel {
             }
         }
 
-        monitor.onLocalVideoCopy = { [weak self] media in
+        monitor.onManualCaptureFailed = { [weak self] message in
+            self?.setStatus(message, tone: .warning)
+        }
+
+        monitor.onLocalVideoCopy = { [weak self] media, forceBroadcast in
             guard let self else { return }
             let capturedAt = Date()
-            let forceBroadcast = self.forceBroadcastNextLocalCapture
-            self.forceBroadcastNextLocalCapture = false
             Task { @MainActor in
                 self.setStatus("正在加密同步视频（\(media.fileName)）…", tone: .progress)
                 do {
@@ -1391,7 +1378,13 @@ final class MacAppViewModel {
 
     // MARK: - Sync Preference Computed Properties
 
+    /// Validity of the address being edited; drives the settings form.
     var isRelayURLValid: Bool {
+        RelayEndpoint.baseURL(from: relayURL) != nil
+    }
+
+    /// Validity of the address sync actually uses; an unsaved edit must not affect live status.
+    var isAppliedRelayURLValid: Bool {
         currentPreferences.normalizedRelayURL != nil
     }
 
@@ -1404,12 +1397,12 @@ final class MacAppViewModel {
     }
 
     var hasAnySyncChannelEnabled: Bool {
-        lanEnabled || (relayEnabled && isRelayURLValid) || cloudKitEnabled
+        lanEnabled || (relayEnabled && isAppliedRelayURLValid) || cloudKitEnabled
     }
 
     var isAnySyncChannelConnected: Bool {
         (lanEnabled && runtimeStatus.lanConnected)
-            || (relayEnabled && isRelayURLValid && runtimeStatus.relayConnected)
+            || (relayEnabled && isAppliedRelayURLValid && runtimeStatus.relayConnected)
             || (cloudKitEnabled && runtimeStatus.cloudKitAvailable)
     }
 
@@ -1422,7 +1415,7 @@ final class MacAppViewModel {
             lanEnabled: lanEnabled,
             lanPreferPeerToPeer: lanPreferPeerToPeer,
             relayEnabled: relayEnabled,
-            relayURL: relayURL,
+            relayURL: appliedRelayURL,
             cloudKitEnabled: cloudKitEnabled,
             autoSyncLocalCopies: isMonitoring,
             autoWriteRemoteToPasteboard: autoWriteRemoteToPasteboard,
@@ -1568,7 +1561,7 @@ final class MacAppViewModel {
             let elapsed = ContinuousClock.now - startedAt
             if elapsed < .milliseconds(260) { try? await Task.sleep(for: .milliseconds(260) - elapsed) }
 
-            let imported = max(lanImported, max(importedRemoteItems.count, newlyVisibleItems.count))
+            let imported = max(lanImported, importedRemoteItems.count)
             if imported > 0 {
                 let deviceNames = Array(
                     Set(
@@ -1783,7 +1776,7 @@ final class MacAppViewModel {
         if !hadLocalUnsavedEdit {
             relayURL = trimmed
         }
-        if relayEnabled && !hadLocalUnsavedEdit {
+        if relayEnabled {
             restartCoordinator(with: currentPreferences, statusMessage: "已从 iCloud 同步云中继地址", tone: .success)
         }
     }
@@ -2123,9 +2116,7 @@ final class MacAppViewModel {
     }
 
     func captureCurrentPasteboardManually() {
-        forceBroadcastNextLocalCapture = true
         if !monitor.captureCurrentPasteboardNow() {
-            forceBroadcastNextLocalCapture = false
             setStatus("当前剪贴板没有可同步的内容", tone: .neutral)
         }
     }
@@ -2233,14 +2224,15 @@ final class MacAppViewModel {
             recent = try await coordinator.recentItems(limit: 200)
         } catch {
             syncLogger.error("Failed to load recent items from store: \(String(describing: error), privacy: .public)")
+            // Keep showing what is already loaded instead of flashing an empty history.
             setStatus("本地历史读取异常：\(error.localizedDescription)", tone: .warning)
-            recent = []
+            return
         }
         let now = Date()
         let nextItems = recent.filter { $0.canUseContent(at: now) }
         syncLogger.info("reload() loaded \(recent.count, privacy: .public) raw items, \(nextItems.count, privacy: .public) usable")
 
-        var loadedDevices = (try? await store.listDevices()) ?? []
+        var loadedDevices = (try? await store.listDevices()) ?? knownDevices
         let localCount = nextItems.reduce(0) { $0 + ($1.originDeviceID == deviceID ? 1 : 0) }
         if localCount > 0 && !loadedDevices.contains(where: { $0.deviceID == deviceID }) {
             let localLastSeen = nextItems.filter { $0.originDeviceID == deviceID }.map(\.createdAt).max() ?? now
@@ -3003,7 +2995,7 @@ private struct MacMenuBarRootView: View {
                     isSelected: inspectedChannel == .relay,
                     indicatorNamespace: channelIndicatorNamespace,
                     helpText: viewModel.relayEnabled
-                        ? "云中继（\(viewModel.runtimeStatus.relayConnected ? "已连接" : (viewModel.isRelayURLValid ? "连接中" : "地址无效"))）· 点击查看详情"
+                        ? "云中继（\(viewModel.runtimeStatus.relayConnected ? "已连接" : (viewModel.isAppliedRelayURLValid ? "连接中" : "地址无效"))）· 点击查看详情"
                         : "云中继（已关闭）· 点击查看详情"
                 ) {
                     withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
@@ -3201,6 +3193,7 @@ private struct MacClipboardListView: View {
     @Bindable var viewModel: MacAppViewModel
     @Namespace private var categoryNamespace
     @FocusState private var isSearchFocused: Bool
+    @State private var measuredContentHeight: CGFloat?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var visibleCategories: [MacFilterCategory] {
@@ -3228,9 +3221,14 @@ private struct MacClipboardListView: View {
         return "category-empty-\(viewModel.selectedCategory.rawValue)-\(viewModel.deviceFilterTitle)"
     }
 
+    private static let maxScrollHeight: CGFloat = 346
+
+    /// Fits short lists to their real height so no blank band is left below one-line rows.
     private var targetScrollHeight: CGFloat {
+        // Even single-line rows overflow the viewport from here on; skip measuring a lazy stack.
+        guard viewModel.filteredItems.count < 8 else { return Self.maxScrollHeight }
         let estimated = CGFloat(8 + viewModel.filteredItems.count * 62)
-        return min(max(estimated, 96), 346)
+        return min(measuredContentHeight ?? estimated, Self.maxScrollHeight)
     }
 
     var body: some View {
@@ -3283,6 +3281,11 @@ private struct MacClipboardListView: View {
                         }
                         .padding(.vertical, 2)
                         .frame(maxWidth: .infinity, alignment: .leading)
+                        .onGeometryChange(for: CGFloat.self) { proxy in
+                            proxy.size.height
+                        } action: { height in
+                            measuredContentHeight = height
+                        }
                         .animation(
                             MacClipMotion.adaptive(MacClipMotion.reorder, reduceMotion: reduceMotion),
                             value: viewModel.filteredItemIDs
@@ -3656,7 +3659,7 @@ private struct MacClipItemRow: View {
         isMedia && item.localMediaFileName == nil && item.payloadData == nil && item.remoteBlobID != nil
     }
 
-    private var parsedColor: MacParsedHexColor? {
+    private var parsedColor: HexColor? {
         meta.parsedColor
     }
 
@@ -3753,6 +3756,9 @@ private struct MacClipItemRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(MacScalePressButtonStyle(pressedScale: 0.985))
+        .accessibilityHint("复制到剪贴板")
+        .accessibilityAction(named: item.isPinned ? "取消置顶" : "置顶", onTogglePin)
+        .accessibilityAction(named: "删除", onDelete)
         .padding(.horizontal, 9)
         .padding(.vertical, 8)
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
@@ -4116,7 +4122,7 @@ private struct MacChannelDetailCard: View {
                 ? (viewModel.runtimeStatus.lanDetails.shortLabel, .green)
                 : (viewModel.lanPreferPeerToPeer ? "等待 P2P" : "等待设备", .orange)
         case .relay:
-            if !viewModel.isRelayURLValid { return ("地址无效", .orange) }
+            if !viewModel.isAppliedRelayURLValid { return ("地址无效", .orange) }
             return isConnected ? ("已连接", .green) : ("连接中", .orange)
         case .cloudKit:
             return isConnected ? ("已就绪", .green) : ("检测中", .orange)
@@ -4124,7 +4130,7 @@ private struct MacChannelDetailCard: View {
     }
 
     private var relayHostDisplay: String {
-        let trimmed = viewModel.relayURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = viewModel.appliedRelayURL.trimmingCharacters(in: .whitespacesAndNewlines)
         if let url = RelayEndpoint.baseURL(from: trimmed), let host = url.host {
             if let port = url.port {
                 return "\(host):\(port)"
@@ -4149,7 +4155,7 @@ private struct MacChannelDetailCard: View {
                     if isEnabled {
                         MacLiveStatusDot(
                             color: statusBadge.color,
-                            isPulsing: true,
+                            isPulsing: !isConnected,
                             size: 4.5
                         )
                     }
@@ -4369,6 +4375,13 @@ private struct ChannelSettingCard<ExtraContent: View>: View {
         return hasInlineExtraContent
     }
 
+    private func toggleExpansion() {
+        guard let isExpanded, isOn else { return }
+        withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
+            isExpanded.wrappedValue.toggle()
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 8) {
@@ -4420,15 +4433,14 @@ private struct ChannelSettingCard<ExtraContent: View>: View {
                 .onHover { hovering in
                     isHeaderHovered = hovering
                 }
-                .onTapGesture {
-                    guard let isExpanded, isOn else { return }
-                    withAnimation(MacClipMotion.adaptive(MacClipMotion.fluid, reduceMotion: reduceMotion)) {
-                        isExpanded.wrappedValue.toggle()
-                    }
-                }
+                .onTapGesture { toggleExpansion() }
                 .help(canExpand ? "点击展开或收起配置" : "")
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(canExpand ? .isButton : [])
+                .accessibilityValue(canExpand ? (showsExtraContent ? "已展开" : "已收起") : "")
+                .accessibilityAction { toggleExpansion() }
 
-                Toggle("", isOn: $isOn)
+                Toggle(title, isOn: $isOn)
                     .labelsHidden()
                     .toggleStyle(.switch)
                     .controlSize(.small)
@@ -4689,7 +4701,7 @@ private struct MacSyncSettingsView: View {
                                 .foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 4)
-                        Toggle("", isOn: lanP2PBinding)
+                        Toggle("P2P 优先", isOn: lanP2PBinding)
                             .labelsHidden()
                             .toggleStyle(.switch)
                             .controlSize(.mini)
@@ -5068,7 +5080,7 @@ private struct MacSyncSettingsView: View {
                             Image(systemName: "arrow.clockwise")
                                 .font(.system(size: 10, weight: .semibold))
                                 .symbolEffect(.rotate, options: .repeating, isActive: !reduceMotion)
-                        .symbolEffectsRemoved(reduceMotion)
+                                .symbolEffectsRemoved(reduceMotion)
                                 .transition(MacClipTransition.pop(reduceMotion: reduceMotion))
                         }
                         Text(viewModel.isApplyingPassphrase ? "派生中" : "应用口令")

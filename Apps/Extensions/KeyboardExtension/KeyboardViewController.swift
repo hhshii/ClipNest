@@ -36,6 +36,7 @@ final class KeyboardSessionModel {
     @ObservationIgnored private let mediaStore = MediaFileStore()
     @ObservationIgnored private var bannerDismissTask: Task<Void, Never>?
     @ObservationIgnored private var loadTask: Task<Void, Never>?
+    private static let maxImageBytes = 10 * 1024 * 1024
     private static let pasteboardChangeCountKey = "clipnest.pasteboard.lastHandledChangeCount"
 
     @ObservationIgnored var onInsertText: ((String) -> Void)?
@@ -48,14 +49,16 @@ final class KeyboardSessionModel {
         isLoading = items.isEmpty
         loadTask = Task { [weak self] in
             guard let self else { return }
-            async let fetchedTask = (try? await self.store.list(limit: 48, query: nil, pinnedOnly: false)) ?? []
-            async let devicesTask = (try? await self.store.listDevices()) ?? []
+            async let fetchedTask = try? await self.store.list(limit: 48, query: nil, pinnedOnly: false)
+            async let devicesTask = try? await self.store.listDevices()
             let (fetched, devices) = await (fetchedTask, devicesTask)
             guard !Task.isCancelled else { return }
-            let now = Date()
-            let visible = fetched.filter { $0.canUseContent(at: now) }
-            self.items = visible
-            self.knownDevices = devices
+            // A failed read keeps the current list instead of blanking the keyboard.
+            if let fetched {
+                let now = Date()
+                self.items = fetched.filter { $0.canUseContent(at: now) }
+            }
+            if let devices { self.knownDevices = devices }
             self.isLoading = false
         }
     }
@@ -144,15 +147,11 @@ final class KeyboardSessionModel {
                     switch outcome {
                     case .ignoredDuplicate:
                         self.showBanner("剪贴板内容已在历史中", symbol: "checkmark.circle", tone: .info)
-                    case .inserted, .updated:
-                        #if canImport(WidgetKit)
-                        WidgetCenter.shared.reloadAllTimelines()
-                        #endif
-                        self.refreshItems()
-                        self.showBanner("已同步当前剪贴板", symbol: "checkmark.circle.fill", tone: .success)
+                    case .inserted(let saved), .updated(let saved):
+                        self.finishSaving(saved, banner: "已收录，打开剪存后同步", symbol: "checkmark.circle.fill")
                     }
                 } else {
-                    self.showBanner("同步失败，请稍后重试", symbol: "exclamationmark.triangle.fill", tone: .warning)
+                    self.showBanner("收录失败，请稍后重试", symbol: "exclamationmark.triangle.fill", tone: .warning)
                 }
                 return
             }
@@ -169,23 +168,22 @@ final class KeyboardSessionModel {
                 )
                 if let outcome = try? await self.store.upsert(clip) {
                     Self.markPasteboardChangeCountHandled(changeCount)
-                    if case .ignoredDuplicate = outcome {
+                    switch outcome {
+                    case .ignoredDuplicate:
                         self.showBanner("链接已在历史中", symbol: "checkmark.circle", tone: .info)
-                    } else {
-                        #if canImport(WidgetKit)
-                        WidgetCenter.shared.reloadAllTimelines()
-                        #endif
-                        self.refreshItems()
-                        self.showBanner("已同步当前链接", symbol: "link.circle.fill", tone: .success)
+                    case .inserted(let saved), .updated(let saved):
+                        self.finishSaving(saved, banner: "链接已收录，打开剪存后同步", symbol: "link.circle.fill")
                     }
+                } else {
+                    self.showBanner("收录失败，请稍后重试", symbol: "exclamationmark.triangle.fill", tone: .warning)
                 }
                 return
             }
 
             if let image = pasteboard.image,
-               let jpegData = image.jpegData(compressionQuality: 0.85) {
+               let jpegData = ClipImageEncoding.jpegData(from: image, maxBytes: Self.maxImageBytes) {
                 let itemID = UUID()
-                let thumbData = Self.makeThumbnailJPEG(from: image, maxDimension: 220)
+                let thumbData = ClipImageEncoding.thumbnailJPEGData(from: image)
                 guard let localName = try? self.mediaStore.save(data: jpegData, id: itemID, fileExtension: "jpg") else {
                     self.showBanner("保存图片失败", symbol: "exclamationmark.triangle.fill", tone: .warning)
                     return
@@ -208,15 +206,12 @@ final class KeyboardSessionModel {
                 )
                 if let outcome = try? await self.store.upsert(clip) {
                     Self.markPasteboardChangeCountHandled(changeCount)
-                    if case .ignoredDuplicate = outcome {
+                    switch outcome {
+                    case .ignoredDuplicate:
                         self.mediaStore.delete(fileName: localName)
                         self.showBanner("图片已在历史中", symbol: "checkmark.circle", tone: .info)
-                    } else {
-                        #if canImport(WidgetKit)
-                        WidgetCenter.shared.reloadAllTimelines()
-                        #endif
-                        self.refreshItems()
-                        self.showBanner("已同步剪贴板图片", symbol: "photo.fill", tone: .success)
+                    case .inserted(let saved), .updated(let saved):
+                        self.finishSaving(saved, banner: "图片已收录，打开剪存后同步", symbol: "photo.fill")
                     }
                 } else {
                     self.mediaStore.delete(fileName: localName)
@@ -225,8 +220,18 @@ final class KeyboardSessionModel {
                 return
             }
 
-            self.showBanner("系统剪贴板暂无可同步内容", symbol: "doc.on.clipboard", tone: .info)
+            self.showBanner("系统剪贴板暂无可收录内容", symbol: "doc.on.clipboard", tone: .info)
         }
+    }
+
+    /// The keyboard has no sync transports, so the app broadcasts the item the next time it opens.
+    private func finishSaving(_ item: ClipItem, banner: String, symbol: String) {
+        PendingBroadcastQueue().enqueue(item.id)
+        #if canImport(WidgetKit)
+        WidgetCenter.shared.reloadAllTimelines()
+        #endif
+        refreshItems()
+        showBanner(banner, symbol: symbol, tone: .success)
     }
 
     func insertSpace() {
@@ -291,18 +296,6 @@ final class KeyboardSessionModel {
         sharedDefaults?.set(generated, forKey: key)
         UserDefaults.standard.set(generated, forKey: key)
         return generated
-    }
-
-    private static func makeThumbnailJPEG(from image: UIImage, maxDimension: CGFloat) -> Data? {
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return nil }
-        let scale = min(1.0, maxDimension / max(size.width, size.height))
-        let targetSize = CGSize(width: max(1, (size.width * scale).rounded()), height: max(1, (size.height * scale).rounded()))
-        let renderer = UIGraphicsImageRenderer(size: targetSize)
-        let thumb = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: targetSize))
-        }
-        return thumb.jpegData(compressionQuality: 0.65)
     }
 }
 

@@ -1,3 +1,4 @@
+import Accessibility
 import AVFoundation
 import ClipNestCore
 import ImageIO
@@ -30,6 +31,11 @@ final class ThumbnailSlot {
 final class IOSClipViewModel {
     private static let maxVideoBytes = 50 * 1024 * 1024
     private static let maxImageBytes = 25 * 1024 * 1024
+    /// Markers password managers put on secrets and throwaway content (see nspasteboard.org).
+    private static let confidentialPasteboardTypes = [
+        "org.nspasteboard.ConcealedType",
+        "org.nspasteboard.TransientType",
+    ]
     private static let maxBackfillAutoWriteAge: TimeInterval = 120
     private static let pullBatchLimit = 8
 
@@ -46,6 +52,8 @@ final class IOSClipViewModel {
         didSet { rebuildDerivedCollections() }
     }
     var knownDevices: [ClipDeviceSummary] = []
+    /// `false` until the first successful store read, so launch never flashes the "no clips yet" state.
+    private(set) var hasLoadedOnce = false
     var currentLocalPasteboardHash: String?
     var toast: ToastBanner?
     var syncPreferences: IOSSyncPreferences
@@ -117,6 +125,7 @@ final class IOSClipViewModel {
     @ObservationIgnored private var lastHandledPasteboardChangeCount: Int
     @ObservationIgnored private var lastLocalUserCopyAt: Date?
     @ObservationIgnored private var isCapturingPasteboard = false
+    @ObservationIgnored private var isBroadcastingExtensionItems = false
     @ObservationIgnored private var isUnifiedPullInProgress = false
     @ObservationIgnored private var isReconnecting = false
     @ObservationIgnored private var hasStartedOnce = false
@@ -403,6 +412,8 @@ final class IOSClipViewModel {
         reconcileICloudSettingsFromCloud()
         startStatusPolling()
         discardExpiredContent()
+        // Re-evaluates the 今天/昨天 section titles after the app was suspended past midnight.
+        rebuildDerivedCollections()
         let returningFromBackground = didEnterBackground
         didEnterBackground = false
 
@@ -423,7 +434,7 @@ final class IOSClipViewModel {
         let pendingLocal: PendingLocalPasteboard?
         if hasUnhandledLocalPasteboardChange() {
             isCapturingPasteboard = true
-            pendingLocal = snapshotLocalPasteboardIfChanged()
+            pendingLocal = await snapshotLocalPasteboardIfChanged()
             if pendingLocal == nil {
                 isCapturingPasteboard = false
             }
@@ -433,6 +444,8 @@ final class IOSClipViewModel {
         defer { isCapturingPasteboard = false }
 
         if startInitialCoordinator {
+            // Show local history right away instead of waiting for every transport to come up.
+            await reload()
             await startCurrentCoordinator()
         } else if shouldReconnect {
             await reconnectTransports()
@@ -443,8 +456,28 @@ final class IOSClipViewModel {
             isCapturingPasteboard = false
         }
 
+        await broadcastItemsSavedByExtensions()
         await reload()
         await refreshRuntimeStatus()
+    }
+
+    /// Delivers clips the keyboard or share extension could only save locally. Items stay queued
+    /// until a channel accepts them, so an offline launch retries on the next one.
+    private func broadcastItemsSavedByExtensions() async {
+        guard !isBroadcastingExtensionItems else { return }
+        isBroadcastingExtensionItems = true
+        defer { isBroadcastingExtensionItems = false }
+
+        let queue = PendingBroadcastQueue()
+        for id in queue.pendingIDs() {
+            do {
+                let report = try await coordinator.broadcastStoredItem(id: id)
+                if let report, report.realtimeChannelsUsed.isEmpty, !report.archivedToCloudKit { continue }
+                queue.remove(id)
+            } catch {
+                continue
+            }
+        }
     }
 
     func selectCategory(_ category: ClipFilterCategory) {
@@ -820,11 +853,13 @@ final class IOSClipViewModel {
                 let isVideo = pickerItem.supportedContentTypes.contains(where: { $0.conforms(to: .movie) })
                 if isVideo, let picked = try? await pickerItem.loadTransferable(type: PickedMovieTransferable.self) {
                     defer { try? FileManager.default.removeItem(at: picked.url) }
-                    guard let data = try? Data(contentsOf: picked.url),
-                          !data.isEmpty,
-                          data.count <= Self.maxVideoBytes else {
-                        warningFeedbackCount += 1
-                        showToast("视频超过 50 MB 上限", systemImage: "exclamationmark.triangle", tone: .warning)
+                    let byteCount = (try? picked.url.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0
+                    guard byteCount <= Self.maxVideoBytes else {
+                        announceFailure("视频超过 50 MB 上限")
+                        continue
+                    }
+                    guard let data = await Self.readFile(at: picked.url), !data.isEmpty else {
+                        announceFailure("无法读取所选视频")
                         continue
                     }
                     showToast("正在加密同步视频…", systemImage: "lock", tone: .info)
@@ -840,22 +875,23 @@ final class IOSClipViewModel {
                     if let report, let label = formattedChannelNames(for: report) {
                         successFeedbackCount += 1
                         showToast("视频已同步（\(label)）", systemImage: "checkmark", tone: .success)
+                    } else if report == nil {
+                        announceFailure()
                     } else {
                         showToast("视频已保存到本地", systemImage: "tray.and.arrow.down", tone: .info)
                     }
                 } else if let rawData = try? await pickerItem.loadTransferable(type: Data.self),
                           let image = UIImage(data: rawData),
-                          let jpeg = Self.compressedJPEGData(
-                              from: image,
+                          let encoded = await Self.encodeForSync(
+                              image,
                               maxBytes: (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
                                   ? CloudKitTransport.maxKVSRawImageBytes
                                   : Self.maxImageBytes
                           ) {
                     showToast("正在加密同步图片…", systemImage: "lock", tone: .info)
-                    let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
                     let report = try? await coordinator.captureLocalImage(
-                        jpeg,
-                        thumbnailData: thumb,
+                        encoded.jpeg,
+                        thumbnailData: encoded.thumbnail,
                         fileName: "photo.jpg",
                         mimeType: "image/jpeg",
                         forceBroadcast: true
@@ -864,12 +900,16 @@ final class IOSClipViewModel {
                     if let report, let label = formattedChannelNames(for: report) {
                         successFeedbackCount += 1
                         showToast("图片已同步（\(label)）", systemImage: "checkmark", tone: .success)
+                    } else if report == nil {
+                        announceFailure()
                     } else if report?.cloudError != nil {
                         warningFeedbackCount += 1
                         showToast("图片已保存到本地（同步暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
                     } else {
                         showToast("图片已保存到本地", systemImage: "tray.and.arrow.down", tone: .info)
                     }
+                } else {
+                    announceFailure("无法读取所选项目")
                 }
             }
             await reload()
@@ -1044,15 +1084,21 @@ final class IOSClipViewModel {
         return true
     }
 
-    private func snapshotLocalPasteboardIfChanged() -> PendingLocalPasteboard? {
+    private func snapshotLocalPasteboardIfChanged() async -> PendingLocalPasteboard? {
         guard syncPreferences.autoCaptureOnForeground else { return nil }
         guard hasUnhandledLocalPasteboardChange() else { return nil }
 
         let pasteboard = UIPasteboard.general
         let currentCount = pasteboard.changeCount
 
+        if pasteboard.contains(pasteboardTypes: Self.confidentialPasteboardTypes) {
+            markPasteboardHandled(currentCount)
+            lastLocalUserCopyAt = Date()
+            return nil
+        }
+
         if pasteboard.hasStrings || pasteboard.hasURLs {
-            if let text = pasteboard.string {
+            if let text = Self.readText(from: pasteboard) {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     markPasteboardHandled(currentCount)
@@ -1068,12 +1114,11 @@ final class IOSClipViewModel {
             let maxBytes = (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
                 ? CloudKitTransport.maxKVSRawImageBytes
                 : Self.maxImageBytes
-            if let image = pasteboard.image,
-               let data = Self.compressedJPEGData(from: image, maxBytes: maxBytes) {
+            if let image = pasteboard.image {
                 markPasteboardHandled(currentCount)
                 lastLocalUserCopyAt = Date()
-                let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
-                return .image(data, thumb, currentCount)
+                guard let encoded = await Self.encodeForSync(image, maxBytes: maxBytes) else { return nil }
+                return .image(encoded.jpeg, encoded.thumbnail, currentCount)
             }
         }
 
@@ -1093,6 +1138,8 @@ final class IOSClipViewModel {
             if let report, let label = formattedChannelNames(for: report) {
                 successFeedbackCount += 1
                 showToast("已同步（\(label)）", systemImage: "arrow.up", tone: .success)
+            } else if report == nil {
+                announceFailure()
             } else if report?.cloudError != nil {
                 warningFeedbackCount += 1
                 showToast("已保存到本地（iCloud 同步暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
@@ -1106,6 +1153,8 @@ final class IOSClipViewModel {
             if let report, let label = formattedChannelNames(for: report) {
                 successFeedbackCount += 1
                 showToast("图片已同步（\(label)）", systemImage: "arrow.up", tone: .success)
+            } else if report == nil {
+                announceFailure()
             } else if report?.cloudError != nil {
                 warningFeedbackCount += 1
                 showToast("图片已保存到本地（iCloud 同步暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
@@ -1117,7 +1166,7 @@ final class IOSClipViewModel {
         guard !isCapturingPasteboard else { return }
         isCapturingPasteboard = true
         defer { isCapturingPasteboard = false }
-        guard let pending = snapshotLocalPasteboardIfChanged() else { return }
+        guard let pending = await snapshotLocalPasteboardIfChanged() else { return }
         await publishPendingLocalPasteboard(pending)
         await reload()
     }
@@ -1273,8 +1322,13 @@ final class IOSClipViewModel {
         showToast("已复制房间指纹 \(roomFingerprint)", systemImage: "doc.on.doc", tone: .success)
     }
 
-    func importSyncKey(from text: String) {
+    /// Accepts a raw key, a `clipnest-key:` string, or a full `clipnest-pair://` pairing link.
+    @discardableResult
+    func importSyncKey(from text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.lowercased().hasPrefix("clipnest-pair:") {
+            return importPairingURI(trimmed)
+        }
         let payload = ClipItem.isExcludedSecretText(trimmed)
             ? String(trimmed.dropFirst(ClipItem.syncKeyPrefix.count))
             : trimmed
@@ -1290,9 +1344,10 @@ final class IOSClipViewModel {
                 systemImage: "key",
                 tone: .success
             )
+            return true
         } catch {
-            warningFeedbackCount += 1
-            showToast("同步密钥格式无效", systemImage: "exclamationmark.triangle", tone: .warning)
+            announceFailure("同步密钥格式无效")
+            return false
         }
     }
 
@@ -1310,12 +1365,12 @@ final class IOSClipViewModel {
         return (try? QRPairingCodec.encode(payload)) ?? ""
     }
 
-    func importPairingURI(_ rawURI: String) {
+    @discardableResult
+    func importPairingURI(_ rawURI: String) -> Bool {
         let trimmed = rawURI.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard !trimmed.isEmpty else { return false }
         if trimmed.lowercased().hasPrefix("clipnest-key:") {
-            importSyncKey(from: trimmed)
-            return
+            return importSyncKey(from: trimmed)
         }
         do {
             let payload = try QRPairingCodec.decode(trimmed)
@@ -1339,49 +1394,44 @@ final class IOSClipViewModel {
                 systemImage: "qrcode",
                 tone: .success
             )
+            return true
         } catch {
-            warningFeedbackCount += 1
-            showToast("配对二维码无效", systemImage: "exclamationmark.triangle", tone: .warning)
+            announceFailure("配对二维码无效")
+            return false
         }
     }
 
-    func applyPassphrase(_ passphrase: String) {
+    /// Returns `nil` on success, otherwise a message to show next to the passphrase field.
+    @discardableResult
+    func applyPassphrase(_ passphrase: String) async -> String? {
         let trimmed = passphrase.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
         guard trimmed.count >= E2EECrypto.minimumPassphraseLength else {
-            warningFeedbackCount += 1
-            showToast(
-                "同步口令至少需要 \(E2EECrypto.minimumPassphraseLength) 位字符",
-                systemImage: "exclamationmark.triangle",
-                tone: .warning
-            )
-            return
+            let message = "同步口令至少需要 \(E2EECrypto.minimumPassphraseLength) 位字符"
+            announceFailure(message)
+            return message
         }
         let activeCrypto = crypto
         showToast("正在安全派生密钥…", systemImage: "lock", tone: .info)
-        Task {
-            do {
-                try await Task.detached(priority: .userInitiated) {
-                    try activeCrypto.applyPassphrase(trimmed)
-                }.value
-                CloudKitTransport.clearStoredChangeToken()
-                roomFingerprint = crypto.roomFingerprint()
-                setKeyMismatchWarning(false)
-                successFeedbackCount += 1
-                restartCoordinator(
-                    with: syncPreferences,
-                    toast: "口令已生效 · 房间 \(roomFingerprint)",
-                    systemImage: "lock",
-                    tone: .success
-                )
-            } catch E2EEError.passphraseTooShort(let minLen) {
-                warningFeedbackCount += 1
-                showToast("同步口令至少需要 \(minLen) 位字符", systemImage: "exclamationmark.triangle", tone: .warning)
-            } catch {
-                warningFeedbackCount += 1
-                showToast("设置同步口令失败", systemImage: "exclamationmark.triangle", tone: .warning)
-            }
+        do {
+            try await Task.detached(priority: .userInitiated) {
+                try activeCrypto.applyPassphrase(trimmed)
+            }.value
+        } catch {
+            let message = "设置同步口令失败"
+            announceFailure(message)
+            return message
         }
+        CloudKitTransport.clearStoredChangeToken()
+        roomFingerprint = crypto.roomFingerprint()
+        setKeyMismatchWarning(false)
+        successFeedbackCount += 1
+        restartCoordinator(
+            with: syncPreferences,
+            toast: "口令已生效 · 房间 \(roomFingerprint)",
+            systemImage: "lock",
+            tone: .success
+        )
+        return nil
     }
 
     func openAppSettings() {
@@ -1392,20 +1442,21 @@ final class IOSClipViewModel {
     func reload(forSearch query: String? = nil) async {
         let requestedQuery = query ?? searchText
         guard !Task.isCancelled, requestedQuery == searchText else { return }
-        async let fetchedItemsTask = (try? await coordinator.recentItems(
+        // `nil` means the read failed: keep what is on screen instead of showing an empty history.
+        async let fetchedItemsTask = try? await coordinator.recentItems(
             limit: 500,
             query: requestedQuery.isEmpty ? nil : requestedQuery,
             pinnedOnly: false
-        )) ?? []
-        async let fetchedDevicesTask = (try? await store.listDevices()) ?? []
+        )
+        async let fetchedDevicesTask = try? await store.listDevices()
         let (refreshedItems, refreshedDevices) = await (fetchedItemsTask, fetchedDevicesTask)
         guard !Task.isCancelled else { return }
-        if knownDevices != refreshedDevices {
+        if let refreshedDevices, knownDevices != refreshedDevices {
             animate(ClipMotion.fluid) {
                 knownDevices = refreshedDevices
             }
         }
-        if requestedQuery == searchText {
+        if let refreshedItems, requestedQuery == searchText {
             let now = Date()
             let nextItems = refreshedItems.filter { $0.canUseContent(at: now) }
             if items != nextItems {
@@ -1414,6 +1465,7 @@ final class IOSClipViewModel {
                     items = nextItems
                 }
             }
+            hasLoadedOnce = true
             prefetchVisibleMediaThumbnails()
         }
         if query == nil {
@@ -1493,7 +1545,7 @@ final class IOSClipViewModel {
             let currentCount = pasteboard.changeCount
 
             if pasteboard.hasStrings || pasteboard.hasURLs,
-               let text = pasteboard.string {
+               let text = Self.readText(from: pasteboard) {
                 let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !trimmed.isEmpty {
                     guard !ClipItem.isExcludedSecretText(trimmed) else {
@@ -1512,6 +1564,8 @@ final class IOSClipViewModel {
                     if let report, let label = formattedChannelNames(for: report) {
                         successFeedbackCount += 1
                         showToast("已推送剪贴板（\(label)）", systemImage: "arrow.up", tone: .success)
+                    } else if report == nil {
+                        announceFailure()
                     } else if report?.cloudError != nil {
                         warningFeedbackCount += 1
                         showToast("已保存到本地（云端暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
@@ -1527,14 +1581,13 @@ final class IOSClipViewModel {
                 let maxBytes = (!syncPreferences.lanEnabled && !syncPreferences.relayEnabled && syncPreferences.cloudKitEnabled)
                     ? CloudKitTransport.maxKVSRawImageBytes
                     : Self.maxImageBytes
-                if let data = Self.compressedJPEGData(from: image, maxBytes: maxBytes) {
-                    markPasteboardHandled(currentCount)
-                    lastLocalUserCopyAt = Date()
-                    showToast("正在加密推送图片…", systemImage: "lock", tone: .info)
-                    let thumb = Self.thumbnailJPEGData(from: image, maxDimension: 240)
+                markPasteboardHandled(currentCount)
+                lastLocalUserCopyAt = Date()
+                showToast("正在加密推送图片…", systemImage: "lock", tone: .info)
+                if let encoded = await Self.encodeForSync(image, maxBytes: maxBytes) {
                     let report = try? await coordinator.captureLocalImage(
-                        data,
-                        thumbnailData: thumb,
+                        encoded.jpeg,
+                        thumbnailData: encoded.thumbnail,
                         fileName: "clipboard.jpg",
                         forceBroadcast: true
                     )
@@ -1546,6 +1599,8 @@ final class IOSClipViewModel {
                     if let report, let label = formattedChannelNames(for: report) {
                         successFeedbackCount += 1
                         showToast("图片已推送（\(label)）", systemImage: "arrow.up", tone: .success)
+                    } else if report == nil {
+                        announceFailure()
                     } else if report?.cloudError != nil {
                         warningFeedbackCount += 1
                         showToast("图片已保存到本地（云端暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
@@ -1554,6 +1609,8 @@ final class IOSClipViewModel {
                     }
                     return
                 }
+                announceFailure("无法读取剪贴板中的图片")
+                return
             }
 
             warningFeedbackCount += 1
@@ -1574,6 +1631,8 @@ final class IOSClipViewModel {
                 if let report, let label = formattedChannelNames(for: report) {
                     successFeedbackCount += 1
                     showToast("已保存并同步（\(label)）", systemImage: "arrow.up", tone: .success)
+                } else if report == nil {
+                    announceFailure()
                 } else if report?.cloudError != nil {
                     warningFeedbackCount += 1
                     showToast("已保存到本地（iCloud 同步暂不可用）", systemImage: "exclamationmark.triangle", tone: .warning)
@@ -1747,10 +1806,11 @@ final class IOSClipViewModel {
 
         Task {
             await coordinator.cancelMediaDownload(for: item.id)
-            if let localName = item.localMediaFileName {
-                mediaStore.delete(fileName: localName)
+            do {
+                try await coordinator.deleteAndSync(id: item.id)
+            } catch {
+                announceFailure("删除失败，请重试")
             }
-            try? await coordinator.deleteAndSync(id: item.id)
             await reload()
         }
     }
@@ -1967,8 +2027,14 @@ final class IOSClipViewModel {
         }
     }
 
+    private func announceFailure(_ message: String = "保存失败，请重试") {
+        warningFeedbackCount += 1
+        showToast(message, systemImage: "exclamationmark.triangle", tone: .warning)
+    }
+
     private func showToast(_ message: String, systemImage: String, tone: ToastBanner.Tone) {
         toastTask?.cancel()
+        AccessibilityNotification.Announcement(message).post()
         let next = ToastBanner(message: message, systemImage: systemImage, tone: tone)
         animate(ClipMotion.fluid) {
             toast = next
@@ -1995,44 +2061,28 @@ final class IOSClipViewModel {
         return UIImage(cgImage: cgImage).jpegData(compressionQuality: 0.65)
     }
 
-    private static func compressedJPEGData(from image: UIImage, maxBytes: Int) -> Data? {
-        for quality in [0.85, 0.72, 0.55, 0.35] {
-            if let data = image.jpegData(compressionQuality: quality),
-               data.count <= maxBytes {
-                return data
-            }
-        }
-        // Downscale progressively when targeting compact channels (e.g. iCloud KVS <= 210 KiB raw JPEG).
-        for maxDim in [1440.0, 1080.0, 800.0, 640.0, 480.0] {
-            let size = image.size
-            let longest = max(size.width, size.height)
-            guard longest > 0 else { return nil }
-            let scale = min(1.0, maxDim / longest)
-            let target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
-            let renderer = UIGraphicsImageRenderer(size: target)
-            let resized = renderer.image { _ in
-                image.draw(in: CGRect(origin: .zero, size: target))
-            }
-            for quality in [0.72, 0.55, 0.4, 0.28] {
-                if let data = resized.jpegData(compressionQuality: quality),
-                   data.count <= maxBytes {
-                    return data
-                }
-            }
-        }
-        return nil
+    /// Encodes off the main actor so large photos never stall scrolling or launch.
+    private nonisolated static func encodeForSync(
+        _ image: UIImage,
+        maxBytes: Int
+    ) async -> (jpeg: Data, thumbnail: Data?)? {
+        await Task.detached(priority: .userInitiated) { () -> (jpeg: Data, thumbnail: Data?)? in
+            guard let jpeg = ClipImageEncoding.jpegData(from: image, maxBytes: maxBytes) else { return nil }
+            return (jpeg, ClipImageEncoding.thumbnailJPEGData(from: image))
+        }.value
     }
 
-    private static func thumbnailJPEGData(from image: UIImage, maxDimension: CGFloat) -> Data? {
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return nil }
-        let scale = min(1.0, maxDimension / max(size.width, size.height))
-        let target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
-        let renderer = UIGraphicsImageRenderer(size: target)
-        let resized = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: target))
-        }
-        return resized.jpegData(compressionQuality: 0.65)
+    private nonisolated static func readFile(at url: URL) async -> Data? {
+        await Task.detached(priority: .userInitiated) {
+            try? Data(contentsOf: url)
+        }.value
+    }
+
+    /// Reads text or a URL-only pasteboard with a single access, so iOS shows at most one paste prompt.
+    private static func readText(from pasteboard: UIPasteboard) -> String? {
+        if pasteboard.hasStrings { return pasteboard.string }
+        guard pasteboard.hasURLs, let url = pasteboard.url, !url.isFileURL else { return nil }
+        return url.absoluteString
     }
 
     private static func makeCoordinator(

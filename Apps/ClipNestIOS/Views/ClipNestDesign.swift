@@ -116,6 +116,8 @@ enum ClipMetrics {
     static let dockHeight: CGFloat = 44
     static let widgetRadius: CGFloat = 26
     static let widgetHeight: CGFloat = 154
+    /// Tallest a tile may grow at accessibility text sizes.
+    static let widgetMaxHeight: CGFloat = 260
     static let widgetHeroHeight: CGFloat = 158
     static let heroRadius: CGFloat = 26
     static let cardRadius: CGFloat = 20
@@ -209,20 +211,7 @@ enum ClipFormatting {
     }
 
     static func deviceSymbol(for deviceName: String) -> String {
-        let lower = deviceName.lowercased()
-        if lower.contains("ipad") {
-            return "ipad"
-        }
-        if lower.contains("iphone") {
-            return "iphone"
-        }
-        if lower.contains("macbook") {
-            return "laptopcomputer"
-        }
-        if lower.contains("mac") || lower.contains("imac") {
-            return "desktopcomputer"
-        }
-        return "laptopcomputer.and.iphone"
+        ClipDeviceSymbol.systemName(for: deviceName)
     }
 
     static func kindDisplayName(for kind: ClipContentKind) -> String {
@@ -293,12 +282,19 @@ enum ClipTileMetaCache {
         let id: UUID
         let hash: String
         let size: Int
+        /// Changes when OCR text is attached to an image later, which keeps `contentHash` unchanged.
+        let textLength: Int
     }
 
     private static var cache: [Key: ClipTileDisplayMeta] = [:]
 
     static func meta(for item: ClipItem) -> ClipTileDisplayMeta {
-        let key = Key(id: item.id, hash: item.contentHash, size: item.mediaByteSize ?? 0)
+        let key = Key(
+            id: item.id,
+            hash: item.contentHash,
+            size: item.mediaByteSize ?? 0,
+            textLength: item.text?.utf8.count ?? 0
+        )
         if let hit = cache[key] { return hit }
         let previewText = item.previewSnippet(maxLength: 240)
         let hasNonWhitespaceText = item.text?.contains(where: { !$0.isWhitespace }) ?? false
@@ -416,24 +412,11 @@ struct ClipParsedColor: Equatable, Sendable {
     }
 
     init?(hexString: String) {
-        let cleaned = hexString
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "#", with: "")
-        guard cleaned.count == 6 || cleaned.count == 8,
-              let value = UInt64(cleaned, radix: 16) else {
-            return nil
-        }
-        if cleaned.count == 6 {
-            self.red = Double((value >> 16) & 0xFF) / 255.0
-            self.green = Double((value >> 8) & 0xFF) / 255.0
-            self.blue = Double(value & 0xFF) / 255.0
-            self.alpha = 1.0
-        } else {
-            self.red = Double((value >> 24) & 0xFF) / 255.0
-            self.green = Double((value >> 16) & 0xFF) / 255.0
-            self.blue = Double((value >> 8) & 0xFF) / 255.0
-            self.alpha = Double(value & 0xFF) / 255.0
-        }
+        guard let color = HexColor(hexString: hexString) else { return nil }
+        red = color.red
+        green = color.green
+        blue = color.blue
+        alpha = color.alpha
     }
 }
 

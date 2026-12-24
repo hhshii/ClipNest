@@ -59,8 +59,8 @@ struct LiquidGlassDock: View {
             Text(toast.message)
                 .font(.footnote.weight(.medium))
                 .foregroundStyle(.primary)
-                .lineLimit(1)
-                .minimumScaleFactor(0.88)
+                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
                 .contentTransition(.opacity)
         }
         .padding(.horizontal, 14)

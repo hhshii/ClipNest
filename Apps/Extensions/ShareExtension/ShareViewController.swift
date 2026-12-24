@@ -386,13 +386,14 @@ final class ShareViewController: UIViewController {
 
         let relayEnabled = (sharedDefaults?.object(forKey: "clipnest.sync.relay.enabled") as? Bool)
             ?? (UserDefaults.standard.object(forKey: "clipnest.sync.relay.enabled") as? Bool)
-            ?? true
+            ?? AppGroupConfig.hasDefaultRelayURL
         let cloudEnabled = (sharedDefaults?.object(forKey: "clipnest.sync.cloudkit.enabled") as? Bool)
             ?? (UserDefaults.standard.object(forKey: "clipnest.sync.cloudkit.enabled") as? Bool)
-            ?? true
-        let relayURLString = sharedDefaults?.string(forKey: "clipnest.sync.relay.url")
-            ?? UserDefaults.standard.string(forKey: "clipnest.sync.relay.url")
-            ?? AppGroupConfig.defaultRelayURLString
+            ?? false
+        let storedRelayURL = (sharedDefaults?.string(forKey: "clipnest.sync.relay.url")
+            ?? UserDefaults.standard.string(forKey: "clipnest.sync.relay.url"))?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayURLString = storedRelayURL.flatMap { $0.isEmpty ? nil : $0 } ?? AppGroupConfig.defaultRelayURLString
 
         let creds = try? crypto.sessionCredentials()
         let blobClient: RelayBlobClient? = relayEnabled
@@ -549,7 +550,13 @@ final class ShareViewController: UIViewController {
         guard clip.canUseContent(), let outcome = try? await store.upsert(clip) else { return nil }
         if case .ignoredDuplicate = outcome { return nil }
 
+        // The app broadcasts this item on next launch unless a channel accepts it here.
+        let pendingBroadcast = PendingBroadcastQueue()
+        pendingBroadcast.enqueue(clip.id)
         var delivered: [String] = []
+        defer {
+            if !delivered.isEmpty { pendingBroadcast.remove(clip.id) }
+        }
         guard clip.canUseContent(),
               let envelope = try? crypto.seal(item: clip, senderDeviceID: clip.originDeviceID) else {
             return delivered
@@ -631,7 +638,13 @@ final class ShareViewController: UIViewController {
             return nil
         }
 
+        // The app broadcasts this item on next launch unless a channel accepts it here.
+        let pendingBroadcast = PendingBroadcastQueue()
+        pendingBroadcast.enqueue(itemID)
         var delivered: [String] = []
+        defer {
+            if !delivered.isEmpty { pendingBroadcast.remove(itemID) }
+        }
         guard localItem.canUseContent(), let creds = try? crypto.sessionCredentials() else {
             return delivered
         }
@@ -879,18 +892,18 @@ final class ShareViewController: UIViewController {
     }
 
     private func encodePayload(from image: UIImage, needsCompactICloud: Bool) -> ImagePayload? {
-        let resized = resizeImage(image, maxDimension: 2048)
+        let resized = ClipImageEncoding.resized(image, maxPixelSize: 2048)
         guard let fullJPEG = compressedJPEGData(from: resized, maxBytes: Self.maxRelayImageBytes) else {
             return nil
         }
-        let thumbJPEG = resizeImage(image, maxDimension: 240).jpegData(compressionQuality: 0.65)
+        let thumbJPEG = ClipImageEncoding.resized(image, maxPixelSize: 240).jpegData(compressionQuality: 0.65)
         var compactJPEG: Data?
         if needsCompactICloud {
             if fullJPEG.count <= Self.maxICloudImageBytes {
                 compactJPEG = fullJPEG
             } else {
                 for dim in [1280.0, 960.0, 720.0, 520.0] {
-                    let candidate = resizeImage(image, maxDimension: dim)
+                    let candidate = ClipImageEncoding.resized(image, maxPixelSize: dim)
                     if let data = compressedJPEGData(from: candidate, maxBytes: Self.maxICloudImageBytes) {
                         compactJPEG = data
                         break
@@ -911,7 +924,7 @@ final class ShareViewController: UIViewController {
         guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
-        return UIImage(cgImage: cgImage)
+        return UIImage(cgImage: ClipImageEncoding.flattenedOntoWhite(cgImage))
     }
 
     private func makeCompactICloudJPEG(from source: CGImageSource) -> Data? {
@@ -932,18 +945,6 @@ final class ShareViewController: UIViewController {
             }
         }
         return nil
-    }
-
-    private func resizeImage(_ image: UIImage, maxDimension: CGFloat) -> UIImage {
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return image }
-        let scale = min(1.0, maxDimension / max(size.width, size.height))
-        guard scale < 1.0 else { return image }
-        let target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
-        let renderer = UIGraphicsImageRenderer(size: target)
-        return renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: target))
-        }
     }
 
     private func copyFileRepresentation(from provider: NSItemProvider, typeIdentifier: String) async -> URL? {

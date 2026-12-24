@@ -195,10 +195,10 @@ struct KeyboardClipListView: View {
                             ProgressView()
                                 .controlSize(.mini)
                         } else {
-                            Image(systemName: "arrow.triangle.2.circlepath")
+                            Image(systemName: "tray.and.arrow.down")
                                 .font(.caption2.weight(.semibold))
                         }
-                        Text("同步当前剪贴板")
+                        Text("收录当前剪贴板")
                             .font(.caption2.weight(.semibold))
                             .lineLimit(1)
                     }
@@ -229,7 +229,7 @@ struct KeyboardClipListView: View {
                                 selectedDeviceID = isSelected ? nil : device.deviceID
                             } label: {
                                 HStack(spacing: 3.5) {
-                                    Image(systemName: KeyboardDeviceFormatting.symbol(for: label))
+                                    Image(systemName: ClipDeviceSymbol.systemName(for: label))
                                         .font(.system(size: 9, weight: .semibold))
                                     Text(label)
                                         .font(.caption2.weight(.medium))
@@ -253,7 +253,7 @@ struct KeyboardClipListView: View {
                             selectedDeviceID = localSelected ? nil : session.localDeviceID
                         } label: {
                             HStack(spacing: 3.5) {
-                                Image(systemName: KeyboardDeviceFormatting.symbol(for: UIDevice.current.name))
+                                Image(systemName: ClipDeviceSymbol.systemName(for: UIDevice.current.name))
                                     .font(.system(size: 9, weight: .semibold))
                                 Text("本机")
                                     .font(.caption2.weight(.medium))
@@ -307,7 +307,7 @@ struct KeyboardClipListView: View {
             Image(systemName: "info.circle.fill")
                 .font(.caption2)
                 .foregroundStyle(.orange)
-            Text("开启「允许完全访问」即可同步当前剪贴板并复制图片")
+            Text("开启「允许完全访问」即可收录当前剪贴板并复制图片")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
@@ -529,19 +529,6 @@ struct KeyboardClipListView: View {
     }
 }
 
-// MARK: - Device Symbol Helper
-
-private enum KeyboardDeviceFormatting {
-    static func symbol(for deviceName: String) -> String {
-        let lower = deviceName.lowercased()
-        if lower.contains("ipad") { return "ipad" }
-        if lower.contains("iphone") { return "iphone" }
-        if lower.contains("macbook") { return "laptopcomputer" }
-        if lower.contains("mac") || lower.contains("imac") { return "desktopcomputer" }
-        return "laptopcomputer.and.iphone"
-    }
-}
-
 // MARK: - Compact Clip Card
 
 private struct KeyboardClipCard: View {
@@ -562,7 +549,7 @@ private struct KeyboardClipCard: View {
     }
 
     private var originSymbol: String {
-        KeyboardDeviceFormatting.symbol(for: item.originDeviceName)
+        ClipDeviceSymbol.systemName(for: item.originDeviceName)
     }
 
     private var urlHost: String? {
@@ -603,7 +590,7 @@ private struct KeyboardClipCard: View {
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(.secondary)
                             .frame(width: 20, height: 20)
-                            .contentShape(Rectangle())
+                            .contentShape(Rectangle().inset(by: -8))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("复制到系统剪贴板")
@@ -710,28 +697,8 @@ private struct KeyboardClipCard: View {
     }
 
     private func parseHexColor(_ raw: String) -> Color? {
-        let cleaned = raw
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "#", with: "")
-        guard cleaned.count == 6 || cleaned.count == 8,
-              let value = UInt64(cleaned, radix: 16) else {
-            return nil
+        HexColor(hexString: raw).map {
+            Color(.sRGB, red: $0.red, green: $0.green, blue: $0.blue, opacity: $0.alpha)
         }
-        if cleaned.count == 6 {
-            return Color(
-                .sRGB,
-                red: Double((value >> 16) & 0xFF) / 255.0,
-                green: Double((value >> 8) & 0xFF) / 255.0,
-                blue: Double(value & 0xFF) / 255.0,
-                opacity: 1.0
-            )
-        }
-        return Color(
-            .sRGB,
-            red: Double((value >> 24) & 0xFF) / 255.0,
-            green: Double((value >> 16) & 0xFF) / 255.0,
-            blue: Double((value >> 8) & 0xFF) / 255.0,
-            opacity: Double(value & 0xFF) / 255.0
-        )
     }
 }

@@ -186,6 +186,9 @@ public actor CloudKitTransport: SyncTransport {
     private var lastSendErrorByRecordID: [CKRecord.ID: String] = [:]
     private var fetchedEnvelopesByID: [UUID: SyncEnvelope] = [:]
     private var knownRecordTimestamps: [CKRecord.ID: Date] = [:]
+    /// `CKSyncEngine` resumes from its saved state, so after a relaunch `knownRecordTimestamps` only
+    /// covers records touched this session until the whole zone has been listed once.
+    private var hasListedZoneForCleanup = false
     private var activePullFetchedIDs: Set<UUID> = []
     private var activePullFetchError: String?
     private var isCapturingPull = false
@@ -268,6 +271,7 @@ public actor CloudKitTransport: SyncTransport {
         streamedMessageIDs.removeAll()
         fetchedEnvelopesByID.removeAll()
         knownRecordTimestamps.removeAll()
+        hasListedZoneForCleanup = false
         serverRecordOverrides.removeAll()
         directZoneChangeToken = nil
         customZoneEnsured = false
@@ -510,28 +514,10 @@ public actor CloudKitTransport: SyncTransport {
         let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
         let orientation = (properties?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
 
-        func encodeJPEG(_ cgImage: CGImage, quality: Double, orientation: UInt32?) -> Data? {
-            let output = NSMutableData()
-            guard let destination = CGImageDestinationCreateWithData(
-                output,
-                UTType.jpeg.identifier as CFString,
-                1,
-                nil
-            ) else {
-                return nil
-            }
-            var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-            if let orientation {
-                props[kCGImagePropertyOrientation] = orientation
-            }
-            CGImageDestinationAddImage(destination, cgImage, props as CFDictionary)
-            guard CGImageDestinationFinalize(destination) else { return nil }
-            return output as Data
-        }
-
         if let fullImage = CGImageSourceCreateImageAtIndex(source, 0, sourceOptions as CFDictionary) {
+            let opaqueImage = ClipImageEncoding.flattenedOntoWhite(fullImage)
             for quality in [0.78, 0.65, 0.50, 0.35] {
-                if let jpeg = encodeJPEG(fullImage, quality: quality, orientation: orientation),
+                if let jpeg = ClipImageEncoding.jpegData(from: opaqueImage, quality: quality, orientation: orientation),
                    jpeg.count <= maxBytes {
                     return jpeg
                 }
@@ -547,8 +533,9 @@ public actor CloudKitTransport: SyncTransport {
             guard let scaled = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) else {
                 continue
             }
+            let opaqueScaled = ClipImageEncoding.flattenedOntoWhite(scaled)
             for quality in [0.72, 0.55, 0.40, 0.28] {
-                if let jpeg = encodeJPEG(scaled, quality: quality, orientation: nil),
+                if let jpeg = ClipImageEncoding.jpegData(from: opaqueScaled, quality: quality),
                    jpeg.count <= maxBytes {
                     return jpeg
                 }
@@ -1077,6 +1064,9 @@ public actor CloudKitTransport: SyncTransport {
         }
         if isStarted, cloudKitAvailable, !isCloudKitCircuitCurrentlyOpen(forceRetry: false), let engine = syncEngine {
             do {
+                if !hasListedZoneForCleanup, !skipSettingsReconcileForTesting {
+                    try await listZoneRecordTimestampsForCleanup()
+                }
                 if knownRecordTimestamps.isEmpty {
                     try await engine.fetchChanges(CKSyncEngine.FetchChangesOptions(scope: .all))
                 }
@@ -1119,6 +1109,39 @@ public actor CloudKitTransport: SyncTransport {
             deletedCloudKitCount: deletedCK,
             errorDescription: ckErrorText
         )
+    }
+
+    /// Lists every record's `sentAt` (no ciphertext or assets) so cleanup also sees clips uploaded
+    /// before this launch or by other devices.
+    private func listZoneRecordTimestampsForCleanup() async throws {
+        let database = CKContainer(identifier: containerIdentifier).privateCloudDatabase
+        var cursor: CKServerChangeToken?
+        do {
+            while true {
+                let batch = try await database.recordZoneChanges(
+                    inZoneWith: Self.customZoneID,
+                    since: cursor,
+                    desiredKeys: ["sentAt"],
+                    resultsLimit: 200
+                )
+                for (recordID, result) in batch.modificationResultsByID {
+                    guard case .success(let modification) = result,
+                          modification.record.recordType == Self.recordType,
+                          let sentAt = modification.record["sentAt"] as? Date else {
+                        continue
+                    }
+                    knownRecordTimestamps[recordID] = sentAt
+                }
+                for deletion in batch.deletions {
+                    knownRecordTimestamps.removeValue(forKey: deletion.recordID)
+                }
+                cursor = batch.changeToken
+                guard batch.moreComing else { break }
+            }
+        } catch {
+            guard Self.isZoneNotFound(error) else { throw error }
+        }
+        hasListedZoneForCleanup = true
     }
 
     /// Convenience wrapper returning only envelopes.
@@ -1367,6 +1390,7 @@ public actor CloudKitTransport: SyncTransport {
             streamedMessageIDs.removeAll()
             fetchedEnvelopesByID.removeAll()
             knownRecordTimestamps.removeAll()
+            hasListedZoneForCleanup = false
             pendingOutgoingEnvelopes.removeAll()
             serverRecordOverrides.removeAll()
             cleanupAllPendingAssets()
@@ -1382,6 +1406,7 @@ public actor CloudKitTransport: SyncTransport {
             streamedMessageIDs.removeAll()
             fetchedEnvelopesByID.removeAll()
             knownRecordTimestamps.removeAll()
+            hasListedZoneForCleanup = false
             pendingOutgoingEnvelopes.removeAll()
             serverRecordOverrides.removeAll()
             cleanupAllPendingAssets()
@@ -1407,6 +1432,7 @@ public actor CloudKitTransport: SyncTransport {
             streamedMessageIDs.removeAll()
             fetchedEnvelopesByID.removeAll()
             knownRecordTimestamps.removeAll()
+            hasListedZoneForCleanup = false
             syncEngine.state.add(pendingDatabaseChanges: [.saveZone(CKRecordZone(zoneID: Self.customZoneID))])
             iCloudLogger.info("Custom CloudKit zone deleted remotely; re-scheduling zone creation")
         }

@@ -394,4 +394,44 @@ struct RelayTransportTests {
         session.invalidateAndCancel()
         await server.stop()
     }
+
+    @Test("A peer whose clock runs ahead cannot push the replay cursor into the future")
+    func clampsReplayCursorToLocalClock() async throws {
+        let server = LocalTestWebSocketServer()
+        let roomID = "0123456789abcdef0123456789abcdef"
+        let envelope = SyncEnvelope(
+            roomID: roomID,
+            senderDeviceID: "peer-fast-clock",
+            sentAt: Date().addingTimeInterval(3_600),
+            ciphertext: Data("from-the-future".utf8)
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let bytes = try encoder.encode(envelope)
+        await server.setOnConnect { ordinal, connection in
+            if ordinal == 1 { await server.sendData(bytes, on: connection) }
+        }
+
+        let port = try await server.start()
+        let session = URLSession(configuration: .ephemeral)
+        let relay = RelayTransport(
+            baseURL: URL(string: "ws://127.0.0.1:\(port)")!,
+            roomID: roomID,
+            deviceID: "client-cursor",
+            session: session,
+            pingInterval: .seconds(10)
+        )
+        try await relay.start()
+
+        for _ in 0..<100 {
+            if await relay.lastSeenSentAt != nil { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let cursor = try #require(await relay.lastSeenSentAt)
+        #expect(cursor <= Date())
+
+        await relay.stop()
+        session.invalidateAndCancel()
+        await server.stop()
+    }
 }

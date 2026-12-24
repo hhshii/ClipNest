@@ -287,19 +287,9 @@ private struct ClipNestWidgetEntryView: View {
     }
 
     private func widgetColor(from hexString: String) -> Color? {
-        let cleaned = hexString
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .replacingOccurrences(of: "#", with: "")
-        guard cleaned.count == 6, let value = UInt64(cleaned, radix: 16) else {
-            return nil
+        HexColor(hexString: hexString).map {
+            Color(.sRGB, red: $0.red, green: $0.green, blue: $0.blue, opacity: $0.alpha)
         }
-        return Color(
-            .sRGB,
-            red: Double((value >> 16) & 0xFF) / 255.0,
-            green: Double((value >> 8) & 0xFF) / 255.0,
-            blue: Double(value & 0xFF) / 255.0,
-            opacity: 1.0
-        )
     }
 }
 

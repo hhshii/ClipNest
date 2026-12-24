@@ -31,11 +31,17 @@ struct BentoWidgetTile: View {
     let onCleanCopyURL: () -> Void
     var onBigBang: (() -> Void)? = nil
 
+    @ScaledMetric(relativeTo: .footnote) private var scaledHeight = ClipMetrics.widgetHeight
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var meta: ClipTileDisplayMeta {
         ClipTileMetaCache.meta(for: item)
+    }
+
+    /// Grows with Dynamic Type so larger text is not clipped; never shrinks below the standard tile.
+    private var tileHeight: CGFloat {
+        min(max(scaledHeight, ClipMetrics.widgetHeight), ClipMetrics.widgetMaxHeight)
     }
 
     private var isCopied: Bool {
@@ -204,7 +210,7 @@ struct BentoWidgetTile: View {
                 )
             }
             .frame(maxWidth: .infinity)
-            .frame(height: ClipMetrics.widgetHeight)
+            .frame(height: tileHeight)
             .clipped()
             .clipShape(tileShape)
             .overlay {
@@ -401,7 +407,7 @@ struct BentoWidgetTile: View {
                 isVideo: item.kind == .video,
                 isPendingDownload: item.localMediaFileName == nil && item.remoteBlobID != nil,
                 sizeText: item.formattedMediaSize,
-                height: 76,
+                height: 76 + (tileHeight - ClipMetrics.widgetHeight) * 0.5,
                 isBeingPreviewed: isBeingPreviewed
             )
             .onGeometryChange(for: CGRect.self) { proxy in

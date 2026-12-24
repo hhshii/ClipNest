@@ -120,6 +120,9 @@ struct MediaPreviewOverlay: View {
             }
         }
         .statusBarHidden(hideStatusBar)
+        .accessibilityElement(children: .contain)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { dismissSignal += 1 }
         .sensoryFeedback(.success, trigger: copyTrigger)
         .task(id: copyTrigger) {
             guard copyTrigger > 0 else { return }
@@ -1394,6 +1397,7 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
         durationLabel.setContentHuggingPriority(.required, for: .horizontal)
         durationLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
 
+        scrubberSlider.accessibilityLabel = "播放进度"
         scrubberSlider.minimumValue = 0
         scrubberSlider.maximumValue = 1
         scrubberSlider.value = 0
@@ -1664,9 +1668,13 @@ private final class XVideoHeroViewController: UIViewController, UIGestureRecogni
             NotificationCenter.default.removeObserver(observer)
             didPlayToEndObserver = nil
         }
-        player?.pause()
         playerLayerView.playerLayer.player = nil
-        player = nil
+        if let player {
+            player.pause()
+            self.player = nil
+            // Lets music or podcasts interrupted by this video resume.
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
     }
 
     // MARK: - Open Animation (Exact Bento Thumbnail -> Full Screen Live Video at 120Hz)

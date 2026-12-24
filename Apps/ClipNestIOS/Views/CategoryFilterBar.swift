@@ -138,8 +138,9 @@ struct DeviceFilterStrip: View {
                 }
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 2)
         }
+        // Chips carry a 44pt touch target; give the extra height back to the surrounding layout.
+        .padding(.vertical, -5)
         .animation(glideAnimation, value: selectedFilter)
     }
 
@@ -207,9 +208,11 @@ struct DeviceFilterStrip: View {
                     }
             }
             .contentShape(Capsule())
+            .hoverEffect(.highlight)
+            .padding(.vertical, 7)
+            .contentShape(Rectangle())
         }
         .buttonStyle(ScalePressButtonStyle(pressedScale: 0.94))
-        .hoverEffect(.highlight)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityLabel("\(title)，\(count) 条")
     }

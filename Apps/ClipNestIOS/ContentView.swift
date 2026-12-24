@@ -162,7 +162,7 @@ struct ContentView: View {
                 onCopyKey: { viewModel.copySyncKeyToPasteboard() },
                 onImportKey: { text in viewModel.importSyncKey(from: text) },
                 onScanPairingURI: { uri in viewModel.importPairingURI(uri) },
-                onApplyPassphrase: { phrase in viewModel.applyPassphrase(phrase) },
+                onApplyPassphrase: { phrase in await viewModel.applyPassphrase(phrase) },
                 onOpenAppSettings: { viewModel.openAppSettings() },
                 onRunICloudCleanupNow: { policy in
                     await viewModel.runICloudCleanupNow(policy: policy)
@@ -226,10 +226,12 @@ struct ContentView: View {
                     }
 
                     if visibleHomeItems.isEmpty {
-                        emptyStateView
-                            .frame(maxWidth: .infinity)
-                            .padding(.horizontal, 16)
-                            .transition(ClipTransition.softScale(reduceMotion: reduceMotion))
+                        if viewModel.hasLoadedOnce {
+                            emptyStateView
+                                .frame(maxWidth: .infinity)
+                                .padding(.horizontal, 16)
+                                .transition(ClipTransition.softScale(reduceMotion: reduceMotion))
+                        }
                     } else {
                         let currentItemID = currentLocalHighlightedItemID
                         ForEach(homeSections) { section in
@@ -488,10 +490,12 @@ struct ContentView: View {
                 }
 
                 if visibleHomeItems.isEmpty {
-                    emptyStateView
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 36)
-                        .transition(ClipTransition.softScale(reduceMotion: reduceMotion))
+                    if viewModel.hasLoadedOnce {
+                        emptyStateView
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 36)
+                            .transition(ClipTransition.softScale(reduceMotion: reduceMotion))
+                    }
                 } else {
                     let currentItemID = currentLocalHighlightedItemID
                     ForEach(homeSections) { section in
@@ -664,10 +668,12 @@ struct ContentView: View {
 
     @ViewBuilder
     private func rowContextMenu(for item: ClipItem) -> some View {
-        Button {
-            viewModel.copy(item, showBannerToast: false)
-        } label: {
-            Label("复制", systemImage: "doc.on.doc")
+        if item.kind != .video {
+            Button {
+                viewModel.copy(item, showBannerToast: false)
+            } label: {
+                Label("复制", systemImage: "doc.on.doc")
+            }
         }
 
         if item.kind == .url {
@@ -934,8 +940,10 @@ private struct ClipArchiveView: View {
             onBigBang: { onBigBang(item) }
         )
         .contextMenu {
-            Button { onTap(item) } label: {
-                Label("复制", systemImage: "doc.on.doc")
+            if item.kind != .video {
+                Button { onTap(item) } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                }
             }
             if item.kind == .url {
                 Button { onCleanCopyURL(item) } label: {

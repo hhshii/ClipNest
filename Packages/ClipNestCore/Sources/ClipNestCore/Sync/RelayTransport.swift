@@ -284,7 +284,10 @@ public actor RelayTransport: SyncTransport {
         }
     }
 
-    private func recordLastSeenSentAt(_ sentAt: Date) {
+    private func recordLastSeenSentAt(_ peerSentAt: Date) {
+        // `sentAt` comes from the sender's clock. A peer running fast must not push the replay
+        // cursor into the future, or the relay would skip everything sent until then on reconnect.
+        let sentAt = min(peerSentAt, Date())
         let roomKey = roomID.lowercased()
         if let existing = lastSeenSentAtByRoom[roomKey] {
             if sentAt > existing {

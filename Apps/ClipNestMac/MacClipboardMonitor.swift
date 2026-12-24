@@ -3,7 +3,6 @@ import AVFoundation
 import ClipNestCore
 import Foundation
 import ImageIO
-import UniformTypeIdentifiers
 
 struct CapturedMacMedia: Sendable {
     let data: Data
@@ -46,9 +45,12 @@ final class MacClipboardMonitor {
         .tiff,
     ]
 
-    var onLocalCopy: ((String) -> Void)?
-    var onLocalImageCopy: ((CapturedMacMedia) -> Void)?
-    var onLocalVideoCopy: ((CapturedMacMedia) -> Void)?
+    /// The `Bool` is `true` when the user explicitly pushed the pasteboard instead of merely copying.
+    var onLocalCopy: ((String, Bool) -> Void)?
+    var onLocalImageCopy: ((CapturedMacMedia, Bool) -> Void)?
+    var onLocalVideoCopy: ((CapturedMacMedia, Bool) -> Void)?
+    /// Called when an explicit push found media that could not be read, e.g. a video over the size limit.
+    var onManualCaptureFailed: ((String) -> Void)?
 
     private var timer: Timer?
     private var lastChangeCount: Int
@@ -113,18 +115,18 @@ final class MacClipboardMonitor {
     func captureCurrentPasteboardNow() -> Bool {
         let pasteboard = NSPasteboard.general
         lastChangeCount = pasteboard.changeCount
-        return processPasteboard(pasteboard, allowWhenStopped: true)
+        return processPasteboard(pasteboard, isManual: true)
     }
 
     private func checkPasteboard() {
         let pasteboard = NSPasteboard.general
         guard pasteboard.changeCount != lastChangeCount else { return }
         lastChangeCount = pasteboard.changeCount
-        _ = processPasteboard(pasteboard, allowWhenStopped: false)
+        _ = processPasteboard(pasteboard, isManual: false)
     }
 
     @discardableResult
-    private func processPasteboard(_ pasteboard: NSPasteboard, allowWhenStopped: Bool) -> Bool {
+    private func processPasteboard(_ pasteboard: NSPasteboard, isManual: Bool) -> Bool {
         let availableTypes = Set(pasteboard.types ?? [])
         guard !availableTypes.isEmpty else { return false }
         if !Self.ignoredTypes.isDisjoint(with: availableTypes) {
@@ -138,14 +140,14 @@ final class MacClipboardMonitor {
            let firstURL = urls.first {
             let ext = firstURL.pathExtension.lowercased()
             if ["mp4", "mov", "m4v"].contains(ext) {
-                captureVideoFile(at: firstURL, allowWhenStopped: allowWhenStopped)
+                captureVideoFile(at: firstURL, isManual: isManual)
                 return true
             }
             if ["png", "jpg", "jpeg", "heic", "webp", "gif"].contains(ext) {
                 captureImage(
                     .fileURL(firstURL),
                     preferredName: firstURL.lastPathComponent,
-                    allowWhenStopped: allowWhenStopped
+                    isManual: isManual
                 )
                 return true
             }
@@ -153,7 +155,7 @@ final class MacClipboardMonitor {
 
         // 2. Check copied text (skip internal ClipNest pairing keys).
         if let text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            onLocalCopy?(text)
+            onLocalCopy?(text, isManual)
             return true
         }
 
@@ -165,7 +167,7 @@ final class MacClipboardMonitor {
                 captureImage(
                     .data(rawData),
                     preferredName: "image.jpg",
-                    allowWhenStopped: allowWhenStopped
+                    isManual: isManual
                 )
                 return true
             }
@@ -174,7 +176,7 @@ final class MacClipboardMonitor {
             captureImage(
                 .cgImage(cgImage),
                 preferredName: "image.jpg",
-                allowWhenStopped: allowWhenStopped
+                isManual: isManual
             )
             return true
         }
@@ -182,23 +184,28 @@ final class MacClipboardMonitor {
         return false
     }
 
-    private func captureImage(_ input: ImageCaptureInput, preferredName: String, allowWhenStopped: Bool) {
+    private func reportManualCaptureFailure(_ message: String) {
+        onManualCaptureFailed?(message)
+    }
+
+    private func captureImage(_ input: ImageCaptureInput, preferredName: String, isManual: Bool) {
         let expectedGen = sessionGeneration
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let media = Self.processImageCapture(input, preferredName: preferredName) else {
+                if isManual { await self?.reportManualCaptureFailure("无法读取剪贴板中的图片") }
                 return
             }
             await MainActor.run {
                 guard let self else { return }
-                guard allowWhenStopped || (self.timer != nil && self.sessionGeneration == expectedGen) else {
+                guard isManual || (self.timer != nil && self.sessionGeneration == expectedGen) else {
                     return
                 }
-                self.onLocalImageCopy?(media)
+                self.onLocalImageCopy?(media, isManual)
             }
         }
     }
 
-    private func captureVideoFile(at url: URL, allowWhenStopped: Bool) {
+    private func captureVideoFile(at url: URL, isManual: Bool) {
         let expectedGen = sessionGeneration
         Task.detached(priority: .userInitiated) { [weak self] in
             guard let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
@@ -206,6 +213,7 @@ final class MacClipboardMonitor {
                   size > 0,
                   size <= Self.maxVideoBytes,
                   let data = try? Data(contentsOf: url) else {
+                if isManual { await self?.reportManualCaptureFailure("无法读取该视频，或视频超过 50 MB") }
                 return
             }
             let fileName = url.lastPathComponent
@@ -220,10 +228,10 @@ final class MacClipboardMonitor {
             )
             await MainActor.run {
                 guard let self else { return }
-                guard allowWhenStopped || (self.timer != nil && self.sessionGeneration == expectedGen) else {
+                guard isManual || (self.timer != nil && self.sessionGeneration == expectedGen) else {
                     return
                 }
-                self.onLocalVideoCopy?(media)
+                self.onLocalVideoCopy?(media, isManual)
             }
         }
     }
@@ -237,7 +245,7 @@ final class MacClipboardMonitor {
             return nil
         }
         return autoreleasepool {
-            encodeJPEG(cgImage: cgImage, quality: thumbnailJPEGQuality)
+            ClipImageEncoding.jpegData(from: cgImage, quality: thumbnailJPEGQuality)
         }
     }
 
@@ -327,40 +335,14 @@ final class MacClipboardMonitor {
         orientation: UInt32?,
         maxBytes: Int
     ) -> Data? {
+        let opaqueImage = ClipImageEncoding.flattenedOntoWhite(cgImage)
         for quality in jpegQualityLadder {
-            if let data = encodeJPEG(cgImage: cgImage, quality: quality, orientation: orientation),
+            if let data = ClipImageEncoding.jpegData(from: opaqueImage, quality: quality, orientation: orientation),
                data.count <= maxBytes {
                 return data
             }
         }
         return nil
-    }
-
-    nonisolated private static func encodeJPEG(
-        cgImage: CGImage,
-        quality: Double,
-        orientation: UInt32? = nil
-    ) -> Data? {
-        let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            output,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
-        }
-        var properties: [CFString: Any] = [
-            kCGImageDestinationLossyCompressionQuality: quality,
-        ]
-        if let orientation {
-            properties[kCGImagePropertyOrientation] = orientation
-        }
-        CGImageDestinationAddImage(destination, cgImage, properties as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else {
-            return nil
-        }
-        return output as Data
     }
 
     nonisolated private static func thumbnailJPEGData(
@@ -375,6 +357,6 @@ final class MacClipboardMonitor {
         guard let thumbCGImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
             return nil
         }
-        return encodeJPEG(cgImage: thumbCGImage, quality: thumbnailJPEGQuality)
+        return ClipImageEncoding.jpegData(from: thumbCGImage, quality: thumbnailJPEGQuality)
     }
 }

@@ -16,6 +16,7 @@ struct IOSSyncSettingsSheet: View {
     @State private var cleanupFeedback: CleanupFeedback?
     @State private var expandedChannels: Set<SyncChannelKind> = []
     @State private var showingQRPairing = false
+    @State private var isApplyingPassphrase = false
 
     private struct InlineFeedback: Equatable, Identifiable {
         enum Tone: Equatable {
@@ -51,6 +52,7 @@ struct IOSSyncSettingsSheet: View {
 
     let syncedCleanupPolicy: ICloudCleanupPolicy
     let syncedRelayURL: String
+    let syncedRelayEnabled: Bool
     let runtimeStatus: SyncRuntimeStatus
     let iCloudDiagnostics: ICloudDiagnostics
     let roomFingerprint: String
@@ -58,9 +60,11 @@ struct IOSSyncSettingsSheet: View {
     let onCopyFingerprint: () -> Void
     let onCopyDiagnostics: () -> Void
     let onCopyKey: () -> Void
-    let onImportKey: (String) -> Void
-    let onScanPairingURI: (String) -> Void
-    let onApplyPassphrase: (String) -> Void
+    /// Both return `false` when the payload is not a valid key or pairing code.
+    let onImportKey: (String) -> Bool
+    let onScanPairingURI: (String) -> Bool
+    /// Returns `nil` on success, otherwise the message to show.
+    let onApplyPassphrase: (String) async -> String?
     let onOpenAppSettings: () -> Void
     let onRunICloudCleanupNow: (ICloudCleanupPolicy) async -> ICloudCleanupReport?
     let onSave: (IOSSyncPreferences) -> Void
@@ -74,9 +78,9 @@ struct IOSSyncSettingsSheet: View {
         onCopyFingerprint: @escaping () -> Void,
         onCopyDiagnostics: @escaping () -> Void,
         onCopyKey: @escaping () -> Void,
-        onImportKey: @escaping (String) -> Void,
-        onScanPairingURI: @escaping (String) -> Void = { _ in },
-        onApplyPassphrase: @escaping (String) -> Void,
+        onImportKey: @escaping (String) -> Bool,
+        onScanPairingURI: @escaping (String) -> Bool,
+        onApplyPassphrase: @escaping (String) async -> String?,
         onOpenAppSettings: @escaping () -> Void,
         onRunICloudCleanupNow: @escaping (ICloudCleanupPolicy) async -> ICloudCleanupReport? = { _ in nil },
         onSave: @escaping (IOSSyncPreferences) -> Void
@@ -84,6 +88,7 @@ struct IOSSyncSettingsSheet: View {
         _draft = State(initialValue: initialPreferences)
         self.syncedCleanupPolicy = initialPreferences.iCloudCleanupPolicy
         self.syncedRelayURL = initialPreferences.relayURL
+        self.syncedRelayEnabled = initialPreferences.relayEnabled
         self.runtimeStatus = runtimeStatus
         self.iCloudDiagnostics = iCloudDiagnostics
         self.roomFingerprint = roomFingerprint
@@ -135,7 +140,7 @@ struct IOSSyncSettingsSheet: View {
     }
 
     private var canApplyPassphrase: Bool {
-        !passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        !isApplyingPassphrase && !passphrase.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
     private func animatedBinding<Value>(
@@ -260,7 +265,7 @@ struct IOSSyncSettingsSheet: View {
             .animation(ClipMotion.adaptive(ClipMotion.gentle, reduceMotion: reduceMotion), value: isInvalidRelay)
             .accessibilityHint(enabled ? "轻点展开或收起配置" : "")
 
-            Toggle("", isOn: isOn)
+            Toggle(title, isOn: isOn)
                 .labelsHidden()
         }
     }
@@ -557,7 +562,7 @@ struct IOSSyncSettingsSheet: View {
                                         .symbolEffectsRemoved(reduceMotion)
                                         .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.65))
                                 }
-                                Text(isApplied ? "已应用" : "应用")
+                                Text(isApplyingPassphrase ? "派生中…" : (isApplied ? "已应用" : "应用"))
                                     .font(.subheadline.weight(.semibold))
                                     .contentTransition(.interpolate)
                             }
@@ -604,8 +609,9 @@ struct IOSSyncSettingsSheet: View {
                             pairingURI: pairingURI,
                             roomFingerprint: roomFingerprint,
                             onScanned: { uri in
-                                onScanPairingURI(uri)
-                                triggerCopied(.importedKey, message: "已扫描并导入配对二维码")
+                                guard onScanPairingURI(uri) else { return false }
+                                triggerCopied(.importedKey, message: "扫码配对成功")
+                                return true
                             }
                         )
                     }
@@ -637,7 +643,7 @@ struct IOSSyncSettingsSheet: View {
                     HStack(spacing: 12) {
                         let isImported = copiedTarget == .importedKey
                         Label {
-                            Text(isImported ? "已尝试导入密钥" : "从剪贴板导入密钥")
+                            Text(isImported ? "已导入密钥" : "从剪贴板导入密钥")
                                 .foregroundStyle(isImported ? Color.green : .primary)
                                 .contentTransition(.interpolate)
                         } icon: {
@@ -652,8 +658,12 @@ struct IOSSyncSettingsSheet: View {
 
                         PasteButton(payloadType: String.self) { strings in
                             if let first = strings.first {
-                                onImportKey(first)
-                                triggerCopied(.importedKey, message: "已尝试导入剪贴板中的密钥")
+                                if onImportKey(first) {
+                                    triggerCopied(.importedKey, message: "已导入剪贴板中的密钥")
+                                } else {
+                                    warningTrigger += 1
+                                    showInlineFeedback("剪贴板内容不是有效的同步密钥", tone: .warning)
+                                }
                             }
                         }
                         .labelStyle(.titleAndIcon)
@@ -815,6 +825,14 @@ struct IOSSyncSettingsSheet: View {
                     }
                 }
             }
+            .onChange(of: syncedRelayEnabled) { oldSynced, newSynced in
+                // Scanning a pairing code can turn the relay on; saving a stale draft would undo it.
+                if draft.relayEnabled == oldSynced {
+                    withAnimation(ClipMotion.adaptive(ClipMotion.smooth, reduceMotion: reduceMotion)) {
+                        draft.relayEnabled = newSynced
+                    }
+                }
+            }
             .onChange(of: syncedRelayURL) { oldSynced, newSynced in
                 if draft.relayURL == oldSynced {
                     withAnimation(ClipMotion.adaptive(ClipMotion.smooth, reduceMotion: reduceMotion)) {
@@ -900,11 +918,21 @@ struct IOSSyncSettingsSheet: View {
             )
             return
         }
-        onApplyPassphrase(trimmed)
-        withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
-            passphrase = ""
+        guard !isApplyingPassphrase else { return }
+        isApplyingPassphrase = true
+        Task {
+            let failure = await onApplyPassphrase(trimmed)
+            isApplyingPassphrase = false
+            if let failure {
+                warningTrigger += 1
+                showInlineFeedback(failure, tone: .warning)
+                return
+            }
+            withAnimation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion)) {
+                passphrase = ""
+            }
+            triggerCopied(.passphrase, message: "已应用同步口令")
         }
-        triggerCopied(.passphrase, message: "已应用同步口令")
     }
 
     private func triggerCopied(_ target: CopiedTarget, message: String) {
@@ -1009,11 +1037,12 @@ struct SyncChannelIconBar: View {
     }
 
     var body: some View {
-        HStack(spacing: style == .compactHeader ? 8 : 14) {
+        HStack(spacing: 0) {
             ForEach(channels, id: \.self) { channel in
                 channelButton(for: channel)
             }
         }
+        .padding(.horizontal, style == .compactHeader ? -4 : -7)
         .sensoryFeedback(.selection, trigger: tapHapticTick)
     }
 
@@ -1037,6 +1066,8 @@ struct SyncChannelIconBar: View {
 
         let iconSize: CGFloat = style == .compactHeader ? 15 : 17
         let frameSize: CGFloat = style == .compactHeader ? 28 : 32
+        let gutter: CGFloat = style == .compactHeader ? 4 : 7
+        let touchInset = (ClipMetrics.minTouchTarget - frameSize) / 2
 
         return Button {
             withAnimation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion)) {
@@ -1063,9 +1094,13 @@ struct SyncChannelIconBar: View {
                         .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.35))
                 }
             }
+            // Expands the touch target to 44pt tall without changing the visual rhythm of the bar.
+            .padding(.vertical, touchInset)
+            .padding(.horizontal, gutter)
             .contentShape(Rectangle())
         }
         .buttonStyle(ScalePressButtonStyle(pressedScale: 0.88))
+        .padding(.vertical, -touchInset)
         .animation(ClipMotion.adaptive(ClipMotion.snappy, reduceMotion: reduceMotion), value: visualKey)
         .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: isWaiting)
         .animation(ClipMotion.adaptive(ClipMotion.micro, reduceMotion: reduceMotion), value: isInspected)

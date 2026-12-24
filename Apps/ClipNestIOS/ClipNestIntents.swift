@@ -100,53 +100,15 @@ enum ClipNestIntentHelper {
         return RelayBlobClient(relayBaseURL: url, roomAuthToken: roomAuthToken)
     }
 
-    static func compressedJPEGData(from image: UIImage, maxBytes: Int = 25 * 1024 * 1024) -> Data? {
-        for quality in [0.85, 0.72, 0.55, 0.35] {
-            if let data = image.jpegData(compressionQuality: quality),
-               data.count <= maxBytes {
-                return data
-            }
-        }
-        for maxDim in [1440.0, 1080.0, 800.0, 640.0, 480.0] {
-            let size = image.size
-            let longest = max(size.width, size.height)
-            guard longest > 0 else { return nil }
-            let scale = min(1.0, maxDim / longest)
-            let target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
-            let renderer = UIGraphicsImageRenderer(size: target)
-            let resized = renderer.image { _ in
-                image.draw(in: CGRect(origin: .zero, size: target))
-            }
-            for quality in [0.72, 0.55, 0.4, 0.28] {
-                if let data = resized.jpegData(compressionQuality: quality),
-                   data.count <= maxBytes {
-                    return data
-                }
-            }
-        }
-        return nil
-    }
-
-    static func thumbnailJPEGData(from image: UIImage, maxDimension: CGFloat = 240) -> Data? {
-        let size = image.size
-        guard size.width > 0, size.height > 0 else { return nil }
-        let scale = min(1.0, maxDimension / max(size.width, size.height))
-        let target = CGSize(width: max(1, floor(size.width * scale)), height: max(1, floor(size.height * scale)))
-        let renderer = UIGraphicsImageRenderer(size: target)
-        let resized = renderer.image { _ in
-            image.draw(in: CGRect(origin: .zero, size: target))
-        }
-        return resized.jpegData(compressionQuality: 0.65)
-    }
-
     @MainActor
     static func writeToPasteboard(_ item: ClipItem, image: UIImage? = nil) -> Bool {
         guard item.canUseContent() else { return false }
         let pasteboard = UIPasteboard.general
-        if let text = item.text {
-            pasteboard.setItems([[UIPasteboard.typeAutomatic: text]], options: [.localOnly: true])
-        } else if let image {
+        // An image's `text` is only its recognized OCR text; copying the image must put the image back.
+        if let image {
             pasteboard.setItems([[UIPasteboard.typeAutomatic: image]], options: [.localOnly: true])
+        } else if item.kind != .image, let text = item.text {
+            pasteboard.setItems([[UIPasteboard.typeAutomatic: text]], options: [.localOnly: true])
         } else {
             return false
         }
@@ -174,7 +136,7 @@ struct SaveClipboardIntent: AppIntent {
         let (pasteText, pasteImage, changeCount): (String?, UIImage?, Int) = await MainActor.run {
             let pasteboard = UIPasteboard.general
             let count = pasteboard.changeCount
-            if pasteboard.hasStrings || pasteboard.hasURLs,
+            if pasteboard.hasStrings,
                let str = pasteboard.string,
                !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return (str, nil, count)
@@ -182,7 +144,10 @@ struct SaveClipboardIntent: AppIntent {
             if pasteboard.hasImages, let img = pasteboard.image {
                 return (nil, img, count)
             }
-            return (pasteboard.string, nil, count)
+            if !pasteboard.hasStrings, pasteboard.hasURLs, let url = pasteboard.url, !url.isFileURL {
+                return (url.absoluteString, nil, count)
+            }
+            return (nil, nil, count)
         }
 
         if let text = pasteText {
@@ -238,11 +203,11 @@ struct SaveClipboardIntent: AppIntent {
         let imageMaxBytes = (blobClient == nil && cloudEnabled)
             ? cloudKitMaxImageBytes
             : 25 * 1024 * 1024
-        if let image = pasteImage, let jpeg = ClipNestIntentHelper.compressedJPEGData(from: image, maxBytes: imageMaxBytes) {
+        if let image = pasteImage, let jpeg = ClipImageEncoding.jpegData(from: image, maxBytes: imageMaxBytes) {
             ClipNestIntentHelper.markPasteboardChangeCountHandled(changeCount)
             let itemID = UUID()
             let localName = try mediaStore.save(data: jpeg, id: itemID, fileExtension: "jpg")
-            let thumb = ClipNestIntentHelper.thumbnailJPEGData(from: image)
+            let thumb = ClipImageEncoding.thumbnailJPEGData(from: image)
             let hash = ClipItem.computeHash(kind: .image, text: nil, payloadData: jpeg)
             var localItem = ClipItem(
                 id: itemID,
@@ -274,7 +239,7 @@ struct SaveClipboardIntent: AppIntent {
             if cloudEnabled {
                 let ckData: Data? = jpeg.count <= cloudKitMaxImageBytes
                     ? jpeg
-                    : ClipNestIntentHelper.compressedJPEGData(from: image, maxBytes: cloudKitMaxImageBytes)
+                    : ClipImageEncoding.jpegData(from: image, maxBytes: cloudKitMaxImageBytes)
                 if let ckData {
                     var ckItem = localItem
                     ckItem.localMediaFileName = nil
@@ -294,7 +259,7 @@ struct SaveClipboardIntent: AppIntent {
                         envelope,
                         cleanupPolicy: ICloudCleanupPolicy.load()
                     )
-                } else if let compactData = ClipNestIntentHelper.compressedJPEGData(from: image, maxBytes: kvsCompactTargetBytes) {
+                } else if let compactData = ClipImageEncoding.jpegData(from: image, maxBytes: kvsCompactTargetBytes) {
                     var kvsItem = localItem
                     kvsItem.localMediaFileName = nil
                     kvsItem.remoteBlobID = nil
@@ -441,7 +406,7 @@ struct PullLatestClipIntent: AppIntent {
         let canAutoWrite = ClipNestIntentHelper.isAutoWriteRemoteEnabled() && !hasUnhandledLocal
 
         if canAutoWrite {
-            if newest.text != nil, await ClipNestIntentHelper.writeToPasteboard(newest) {
+            if newest.kind != .image, newest.text != nil, await ClipNestIntentHelper.writeToPasteboard(newest) {
                 WidgetCenter.shared.reloadAllTimelines()
                 await MainActor.run {
                     NotificationCenter.default.post(name: .clipNestIntentDidUpdateStore, object: nil)
@@ -504,13 +469,13 @@ struct CopyClipByIDIntent: AppIntent {
             return .result()
         }
 
-        if item.text != nil {
+        if item.kind == .image {
+            if let data = item.localMediaFileName.flatMap(mediaStore.loadData(fileName:)) ?? item.payloadData,
+               let image = UIImage(data: data) {
+                _ = await ClipNestIntentHelper.writeToPasteboard(item, image: image)
+            }
+        } else if item.text != nil {
             _ = await ClipNestIntentHelper.writeToPasteboard(item)
-        } else if item.kind == .image,
-                  let localName = item.localMediaFileName,
-                  let data = mediaStore.loadData(fileName: localName),
-                  let image = UIImage(data: data) {
-            _ = await ClipNestIntentHelper.writeToPasteboard(item, image: image)
         }
         return .result()
     }

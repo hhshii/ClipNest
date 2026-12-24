@@ -69,19 +69,29 @@ public struct MediaFileStore: Sendable {
         try? FileManager.default.removeItem(at: url)
     }
 
-    /// Garbage-collects orphaned media files not referenced by any retained ClipItem.
-    public func pruneOrphans(keeping referencedFileNames: Set<String>) {
+    /// Files younger than this are never treated as orphans: a capture, a finished download, or an
+    /// extension saves the file first and attaches it to its `ClipItem` a moment later.
+    public static let orphanGracePeriod: TimeInterval = 10 * 60
+
+    /// Garbage-collects media files not referenced by any retained ClipItem and older than `minimumAge`.
+    public func pruneOrphans(
+        keeping referencedFileNames: Set<String>,
+        minimumAge: TimeInterval = MediaFileStore.orphanGracePeriod,
+        now: Date = Date()
+    ) {
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: baseDirectory,
-            includingPropertiesForKeys: nil
+            includingPropertiesForKeys: [.contentModificationDateKey]
         ) else {
             return
         }
-        for url in entries {
-            let name = url.lastPathComponent
-            if !referencedFileNames.contains(name) {
-                try? FileManager.default.removeItem(at: url)
+        for url in entries where !referencedFileNames.contains(url.lastPathComponent) {
+            if minimumAge > 0,
+               let modified = try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate,
+               now.timeIntervalSince(modified) < minimumAge {
+                continue
             }
+            try? FileManager.default.removeItem(at: url)
         }
     }
 
