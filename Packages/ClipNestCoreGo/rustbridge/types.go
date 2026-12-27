@@ -1,47 +1,57 @@
 package rustbridge
 
-import "errors"
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+)
 
 const (
-	// DefaultArgon2MemoryKiB is the RFC 9106 / ClipNest v2 Argon2id memory parameter (64 MiB).
-	DefaultArgon2MemoryKiB uint32 = 65536
-	// DefaultArgon2TimeCost is the RFC 9106 / ClipNest v2 Argon2id iteration count.
-	DefaultArgon2TimeCost uint32 = 3
-	// DefaultArgon2Parallelism is the RFC 9106 / ClipNest v2 Argon2id parallelism lanes.
+	DefaultArgon2MemoryKiB   uint32 = 65536
+	DefaultArgon2TimeCost    uint32 = 3
 	DefaultArgon2Parallelism uint32 = 1
-
-	masterKeySize = 32
-	gcmKeySize    = 32
-	gcmNonceSize  = 12
-	gcmTagSize    = 16
-	gcmMinSize    = gcmNonceSize + gcmTagSize
+	masterKeySize                   = 32
+	gcmKeySize                      = 32
+	gcmNonceSize                    = 12
+	gcmMinSize                      = gcmNonceSize + 16
 )
 
 var (
-	// ErrUnavailable is returned when the native Rust shared core library is not loaded.
-	ErrUnavailable = errors.New("clipnest/rustbridge: native Rust core library is not available")
-	// ErrInvalidInput is returned when caller arguments do not satisfy C-ABI preconditions.
+	ErrUnavailable  = errors.New("clipnest/rustbridge: native Rust core library is not available")
 	ErrInvalidInput = errors.New("clipnest/rustbridge: invalid input")
-	// ErrFFIFailed is returned when a native clipnest_ffi call returns a non-zero error code.
-	ErrFFIFailed = errors.New("clipnest/rustbridge: native FFI call failed")
+	ErrFFIFailed    = errors.New("clipnest/rustbridge: native FFI call failed")
 )
 
-// Subkeys holds all domain-separated keys and identifiers derived from a 32-byte master key
-// via HKDF-SHA256 in the Rust shared core.
-type Subkeys struct {
-	EncKey          [32]byte
-	BlobKey         [32]byte
-	LanPSK          [32]byte
-	RoomAuthToken   string // 64 lowercase hex characters
-	RoomID          string // 48 lowercase hex characters
-	LanRoomTag      string // 12 lowercase hex characters
-	RoomFingerprint string // 8 uppercase hex characters
+type (
+	Subkeys struct {
+		EncKey, BlobKey, LanPSK                            [32]byte
+		RoomAuthToken, RoomID, LanRoomTag, RoomFingerprint string
+	}
+	ClassificationResult struct {
+		Kind        string   `json:"kind"`
+		CleanedText string   `json:"cleanedText"`
+		Tags        []string `json:"tags"`
+	}
+)
+
+func validateSealArgs(key, nonce []byte) error {
+	if len(key) != gcmKeySize || (len(nonce) != 0 && len(nonce) != gcmNonceSize) {
+		return fmt.Errorf("%w: invalid AES-GCM seal args", ErrInvalidInput)
+	}
+	return nil
 }
 
-// ClassificationResult mirrors the UTF-8 JSON returned by cn_classify_text:
-// {"kind":"...","cleanedText":"...","tags":[...]}.
-type ClassificationResult struct {
-	Kind        string   `json:"kind"`
-	CleanedText string   `json:"cleanedText"`
-	Tags        []string `json:"tags"`
+func validateOpenArgs(key, combined []byte) error {
+	if len(key) != gcmKeySize || len(combined) < gcmMinSize {
+		return fmt.Errorf("%w: invalid AES-GCM open args", ErrInvalidInput)
+	}
+	return nil
+}
+
+func decodeClassification(raw []byte) (ClassificationResult, error) {
+	var res ClassificationResult
+	if len(raw) == 0 || json.Unmarshal(raw, &res) != nil {
+		return ClassificationResult{}, fmt.Errorf("%w: invalid classify JSON", ErrFFIFailed)
+	}
+	return res, nil
 }

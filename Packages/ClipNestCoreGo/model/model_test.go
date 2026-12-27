@@ -56,6 +56,12 @@ func TestClassifyAndCleanURL(t *testing.T) {
 		t.Fatalf("unexpected cleaned URL: %s", cleaned)
 	}
 
+	signed := "HTTPS://example.org/p?sig=a%2Bb%3D&&tag=1&tag=2#frag?spm=1"
+	dirty := strings.Replace(signed, "?sig", "?%75tm_source=x&sig", 1)
+	if CleanTrackingParameters(dirty) != signed || CleanTrackingParameters(signed) != signed {
+		t.Fatal("tracking cleanup changed the signed URL")
+	}
+
 	colorRes := ClassifyText("#FF6B35")
 	if colorRes.Kind != KindColor {
 		t.Fatalf("expected color kind, got %+v", colorRes)

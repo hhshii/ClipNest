@@ -1,6 +1,7 @@
 package crypto
 
 import (
+	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
@@ -14,7 +15,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -23,29 +23,12 @@ import (
 )
 
 const (
-	// MasterKeySize is the 256-bit master key byte length.
-	MasterKeySize = 32
-	// MinimumPassphraseLength matches Swift E2EECrypto.minimumPassphraseLength.
-	MinimumPassphraseLength = 8
-	// PassphrasePBKDF2Iterations matches Swift E2EECrypto.passphrasePBKDF2Iterations.
+	MasterKeySize              = 32
+	MinimumPassphraseLength    = 8
 	PassphrasePBKDF2Iterations = 600_000
-	// GCMNonceSize is the 96-bit AES-GCM nonce length used by Apple CryptoKit.
-	GCMNonceSize = 12
-	// GCMTagSize is the 128-bit AES-GCM authentication tag length.
-	GCMTagSize = 16
-
-	pbkdf2Salt      = "clipnest.passphrase.pbkdf2.salt.v2"
-	encKeySalt      = "clipnest.e2ee.salt.v1"
-	encKeyInfo      = "clipnest.aesgcm.v1"
-	blobKeySalt     = "clipnest.blob.salt.v1"
-	blobKeyInfo     = "clipnest.blob.aes256gcm"
-	roomAuthSalt    = "clipnest.room.auth.salt.v1"
-	roomAuthInfo    = "clipnest.room.auth"
-	lanTagSalt      = "clipnest.lan.tag.salt.v1"
-	lanTagInfo      = "clipnest.lan.tag"
-	lanPSKSalt      = "clipnest.lan.tls-psk.salt.v1"
-	lanPSKInfo      = "clipnest.lan.tls-psk.v1"
-	lanRoomTagBytes = 6
+	GCMNonceSize               = 12
+	GCMTagSize                 = 16
+	pbkdf2Salt                 = "clipnest.passphrase.pbkdf2.salt.v2"
 )
 
 var (
@@ -57,18 +40,44 @@ var (
 	ErrReadOnlyKeyProvider        = errors.New("clipnest/crypto: key provider is read-only")
 )
 
-// KeyProvider loads or creates the 32-byte master key.
-type KeyProvider interface {
-	LoadOrCreateMasterKey() ([]byte, error)
-}
+type (
+	KeyProvider        interface{ LoadOrCreateMasterKey() ([]byte, error) }
+	MutableKeyProvider interface {
+		KeyProvider
+		ReplaceMasterKey(raw []byte) error
+	}
+	InMemoryKeyProvider struct {
+		mu  sync.RWMutex
+		key []byte
+	}
+	FileKeyProvider struct {
+		mu       sync.Mutex
+		path     string
+		cached   []byte
+		lastStat os.FileInfo
+	}
+	SessionCredentials    struct{ RoomID, RoomAuthToken string }
+	LANSessionCredentials struct {
+		RoomID, RoomTag string
+		PreSharedKey    []byte
+	}
+	TransportCredentials struct {
+		RoomID, RoomAuthToken string
+		LAN                   LANSessionCredentials
+	}
+	derivedKeySet struct {
+		masterKey                                          [MasterKeySize]byte
+		encKey, blobKey, lanPSK                            []byte
+		encGCM, blobGCM                                    cipher.AEAD
+		roomAuthToken, roomID, roomFingerprint, lanRoomTag string
+	}
+	E2EECrypto struct {
+		provider KeyProvider
+		cacheMu  sync.RWMutex
+		cache    *derivedKeySet
+	}
+)
 
-// MutableKeyProvider extends KeyProvider with master key replacement.
-type MutableKeyProvider interface {
-	KeyProvider
-	ReplaceMasterKey(raw []byte) error
-}
-
-// GenerateMasterKey generates a cryptographically random 32-byte master key.
 func GenerateMasterKey() ([]byte, error) {
 	key := make([]byte, MasterKeySize)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
@@ -77,28 +86,15 @@ func GenerateMasterKey() ([]byte, error) {
 	return key, nil
 }
 
-// InMemoryKeyProvider stores a 32-byte master key safely in memory.
-type InMemoryKeyProvider struct {
-	mu  sync.RWMutex
-	key []byte
-}
-
-// NewInMemoryKeyProvider creates an InMemoryKeyProvider.
-// If rawKey is nil, a fresh random 256-bit key is generated.
 func NewInMemoryKeyProvider(rawKey []byte) (*InMemoryKeyProvider, error) {
 	if rawKey == nil {
 		gen, err := GenerateMasterKey()
-		if err != nil {
-			return nil, err
-		}
-		return &InMemoryKeyProvider{key: gen}, nil
+		return &InMemoryKeyProvider{key: gen}, err
 	}
 	if len(rawKey) != MasterKeySize {
 		return nil, ErrInvalidMasterKey
 	}
-	cp := make([]byte, MasterKeySize)
-	copy(cp, rawKey)
-	return &InMemoryKeyProvider{key: cp}, nil
+	return &InMemoryKeyProvider{key: bytes.Clone(rawKey)}, nil
 }
 
 func (p *InMemoryKeyProvider) LoadOrCreateMasterKey() ([]byte, error) {
@@ -107,57 +103,46 @@ func (p *InMemoryKeyProvider) LoadOrCreateMasterKey() ([]byte, error) {
 	if len(p.key) != MasterKeySize {
 		return nil, ErrInvalidMasterKey
 	}
-	cp := make([]byte, MasterKeySize)
-	copy(cp, p.key)
-	return cp, nil
+	return bytes.Clone(p.key), nil
 }
 
 func (p *InMemoryKeyProvider) ReplaceMasterKey(raw []byte) error {
 	if len(raw) != MasterKeySize {
 		return ErrInvalidMasterKey
 	}
-	cp := make([]byte, MasterKeySize)
-	copy(cp, raw)
 	p.mu.Lock()
-	p.key = cp
+	p.key = bytes.Clone(raw)
 	p.mu.Unlock()
 	return nil
 }
 
-// FileKeyProvider persists the 32-byte master key (base64-encoded) in a 0600 file
-// using atomic write-and-rename.
-type FileKeyProvider struct {
-	mu   sync.Mutex
-	path string
-}
-
-// NewFileKeyProvider returns a FileKeyProvider storing the master key at path.
-func NewFileKeyProvider(path string) *FileKeyProvider {
-	return &FileKeyProvider{path: path}
-}
+func NewFileKeyProvider(path string) *FileKeyProvider { return &FileKeyProvider{path: path} }
 
 func (p *FileKeyProvider) LoadOrCreateMasterKey() ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-
-	if data, err := os.ReadFile(p.path); err == nil {
-		raw, decErr := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
-		if decErr != nil || len(raw) != MasterKeySize {
+	if info, err := os.Stat(p.path); err == nil {
+		if len(p.cached) == MasterKeySize && model.SameFileStat(p.lastStat, info) {
+			return bytes.Clone(p.cached), nil
+		}
+		data, err := os.ReadFile(p.path)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := base64.StdEncoding.DecodeString(strings.TrimSpace(string(data)))
+		if err != nil || len(raw) != MasterKeySize {
 			return nil, ErrInvalidMasterKey
 		}
+		p.cached, p.lastStat = bytes.Clone(raw), info
 		return raw, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-
 	gen, err := GenerateMasterKey()
 	if err != nil {
 		return nil, err
 	}
-	if err := p.writeLocked(gen); err != nil {
-		return nil, err
-	}
-	return gen, nil
+	return gen, p.writeLocked(gen)
 }
 
 func (p *FileKeyProvider) ReplaceMasterKey(raw []byte) error {
@@ -170,337 +155,165 @@ func (p *FileKeyProvider) ReplaceMasterKey(raw []byte) error {
 }
 
 func (p *FileKeyProvider) writeLocked(raw []byte) error {
-	dir := filepath.Dir(p.path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	if err := model.WriteFileAtomic(p.path, []byte(base64.StdEncoding.EncodeToString(raw)+"\n"), 0o600); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".clipnest-key-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpName)
-		}
-	}()
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	encoded := base64.StdEncoding.EncodeToString(raw) + "\n"
-	if _, err := tmp.WriteString(encoded); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpName, p.path); err != nil {
-		return err
-	}
-	cleanup = false
+	p.cached = bytes.Clone(raw)
+	p.lastStat, _ = os.Stat(p.path)
 	return nil
 }
 
-// SessionCredentials bundles roomID and roomAuthToken derived from one master key snapshot.
-type SessionCredentials struct {
-	RoomID        string
-	RoomAuthToken string
-}
+func New(provider KeyProvider) *E2EECrypto { return &E2EECrypto{provider: provider} }
 
-// LANSessionCredentials bundles LAN discovery and TLS-PSK parameters derived from one master key snapshot.
-type LANSessionCredentials struct {
-	RoomID       string
-	RoomTag      string
-	PreSharedKey []byte
-}
-
-// TransportCredentials bundles Relay and LAN credentials from one master key snapshot.
-type TransportCredentials struct {
-	RoomID        string
-	RoomAuthToken string
-	LAN           LANSessionCredentials
-}
-
-// E2EECrypto implements ClipNest's Swift-compatible E2EE protocol.
-type E2EECrypto struct {
-	provider KeyProvider
-}
-
-// New creates an E2EECrypto instance backed by provider.
-func New(provider KeyProvider) *E2EECrypto {
-	return &E2EECrypto{provider: provider}
-}
-
-// DeriveMasterKeyFromPassphrase derives a 32-byte master key using PBKDF2-HMAC-SHA256.
-// If iterations <= 0, PassphrasePBKDF2Iterations (600,000) is used.
 func DeriveMasterKeyFromPassphrase(passphrase string, iterations int) ([]byte, error) {
 	normalized := strings.TrimSpace(passphrase)
 	if normalized == "" {
 		return nil, ErrInvalidMasterKey
 	}
-	if iterations <= 0 {
-		iterations = PassphrasePBKDF2Iterations
-	}
-	derived, err := pbkdf2.Key(sha256.New, normalized, []byte(pbkdf2Salt), iterations, MasterKeySize)
+	derived, err := pbkdf2.Key(sha256.New, normalized, []byte(pbkdf2Salt), model.If(iterations <= 0, PassphrasePBKDF2Iterations, iterations), MasterKeySize)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrEncryptionFailed, err)
 	}
 	return derived, nil
 }
 
-// ExportMasterKeyBase64 returns the standard Base64 encoding of the 32-byte master key.
 func (c *E2EECrypto) ExportMasterKeyBase64() (string, error) {
 	key, err := c.loadMasterKey()
-	if err != nil {
-		return "", err
-	}
-	return base64.StdEncoding.EncodeToString(key), nil
+	return base64.StdEncoding.EncodeToString(key), err
 }
 
-// ExportSyncKey returns "clipnest-key:<base64>".
 func (c *E2EECrypto) ExportSyncKey() (string, error) {
 	b64, err := c.ExportMasterKeyBase64()
-	if err != nil {
-		return "", err
-	}
-	return model.SyncKeyPrefix + b64, nil
+	return model.If(err == nil, model.SyncKeyPrefix+b64, ""), err
 }
 
-// ImportMasterKeyBase64 replaces the master key from a Base64 string (optionally prefixed with "clipnest-key:").
 func (c *E2EECrypto) ImportMasterKeyBase64(input string) error {
 	cleaned := strings.TrimSpace(input)
-	if len(cleaned) >= len(model.SyncKeyPrefix) && strings.EqualFold(cleaned[:len(model.SyncKeyPrefix)], model.SyncKeyPrefix) {
-		cleaned = strings.TrimSpace(cleaned[len(model.SyncKeyPrefix):])
+	if n := len(model.SyncKeyPrefix); len(cleaned) >= n && strings.EqualFold(cleaned[:n], model.SyncKeyPrefix) {
+		cleaned = strings.TrimSpace(cleaned[n:])
 	}
 	raw, err := base64.StdEncoding.DecodeString(cleaned)
 	if err != nil || len(raw) != MasterKeySize {
 		return ErrInvalidMasterKey
 	}
-	mutable, ok := c.provider.(MutableKeyProvider)
-	if !ok {
-		return ErrReadOnlyKeyProvider
-	}
-	return mutable.ReplaceMasterKey(raw)
+	return c.replaceKey(raw)
 }
 
-// ApplyPassphrase validates minimum length (8 characters), derives the master key via PBKDF2-HMAC-SHA256
-// (600,000 iterations), and stores it in the key provider.
 func (c *E2EECrypto) ApplyPassphrase(passphrase string) error {
 	trimmed := strings.TrimSpace(passphrase)
 	if utf8.RuneCountInString(trimmed) < MinimumPassphraseLength {
 		return ErrPassphraseTooShort
 	}
-	mutable, ok := c.provider.(MutableKeyProvider)
-	if !ok {
+	if _, ok := c.provider.(MutableKeyProvider); !ok {
 		return ErrReadOnlyKeyProvider
 	}
 	derived, err := DeriveMasterKeyFromPassphrase(trimmed, PassphrasePBKDF2Iterations)
 	if err != nil {
 		return err
 	}
-	return mutable.ReplaceMasterKey(derived)
+	return c.replaceKey(derived)
 }
 
-// DeriveEncryptionKey derives the 32-byte AES-256-GCM envelope key via HKDF-SHA256.
+func (c *E2EECrypto) replaceKey(raw []byte) error {
+	mutable, ok := c.provider.(MutableKeyProvider)
+	if !ok {
+		return ErrReadOnlyKeyProvider
+	}
+	if err := mutable.ReplaceMasterKey(raw); err != nil {
+		return err
+	}
+	c.cacheMu.Lock()
+	c.cache = nil
+	c.cacheMu.Unlock()
+	return nil
+}
+
+func withDerived[T any](c *E2EECrypto, fn func(*derivedKeySet) (T, error)) (T, error) {
+	d, err := c.derived()
+	if err != nil {
+		var zero T
+		return zero, err
+	}
+	return fn(d)
+}
+
+func derivedField[T any](c *E2EECrypto, pick func(*derivedKeySet) T) (T, error) {
+	return withDerived(c, func(d *derivedKeySet) (T, error) { return pick(d), nil })
+}
+
 func (c *E2EECrypto) DeriveEncryptionKey() ([]byte, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return nil, err
-	}
-	return deriveEncryptionKey(masterKey)
+	return derivedField(c, func(d *derivedKeySet) []byte { return bytes.Clone(d.encKey) })
 }
-
-// DeriveBlobKey derives the 32-byte AES-256-GCM media blob key via HKDF-SHA256.
 func (c *E2EECrypto) DeriveBlobKey() ([]byte, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return nil, err
-	}
-	return deriveBlobKey(masterKey)
+	return derivedField(c, func(d *derivedKeySet) []byte { return bytes.Clone(d.blobKey) })
 }
-
-// DeriveRoomAuthToken derives the 64-char lowercase hex Relay authentication token.
 func (c *E2EECrypto) DeriveRoomAuthToken() (string, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return "", err
-	}
-	return deriveRoomAuthToken(masterKey)
+	return derivedField(c, func(d *derivedKeySet) string { return d.roomAuthToken })
 }
-
-// DeriveRoomID derives the 48-char lowercase hex self-verifying roomID.
 func (c *E2EECrypto) DeriveRoomID() (string, error) {
-	authToken, err := c.DeriveRoomAuthToken()
-	if err != nil {
-		return "", err
+	return derivedField(c, func(d *derivedKeySet) string { return d.roomID })
+}
+func (c *E2EECrypto) LANRoomTag() (string, error) {
+	return derivedField(c, func(d *derivedKeySet) string { return d.lanRoomTag })
+}
+func (c *E2EECrypto) SessionCredentials() (SessionCredentials, error) {
+	return derivedField(c, func(d *derivedKeySet) SessionCredentials { return SessionCredentials{d.roomID, d.roomAuthToken} })
+}
+func (c *E2EECrypto) TransportCredentials() (TransportCredentials, error) {
+	return derivedField(c, func(d *derivedKeySet) TransportCredentials {
+		return TransportCredentials{d.roomID, d.roomAuthToken, LANSessionCredentials{d.roomID, d.lanRoomTag, bytes.Clone(d.lanPSK)}}
+	})
+}
+func (c *E2EECrypto) RoomFingerprint() string {
+	if d, err := c.derived(); err == nil && len(d.roomFingerprint) >= 8 {
+		return d.roomFingerprint
 	}
-	return DeriveRoomIDFromAuthToken(authToken), nil
+	return "KEY-ERR"
 }
 
-// DeriveRoomIDFromAuthToken computes hex(SHA256(UTF8(authToken))[0:24]).
 func DeriveRoomIDFromAuthToken(authToken string) string {
 	sum := sha256.Sum256([]byte(strings.ToLower(strings.TrimSpace(authToken))))
 	return hex.EncodeToString(sum[:24])
 }
 
-// RoomFingerprint returns the first 8 uppercase hex chars of roomID, or "KEY-ERR" on failure.
-func (c *E2EECrypto) RoomFingerprint() string {
-	roomID, err := c.DeriveRoomID()
-	if err != nil || len(roomID) < 8 {
-		return "KEY-ERR"
-	}
-	return strings.ToUpper(roomID[:8])
+func BlobAAD(roomID, blobID string) []byte {
+	return []byte("clipnest.blob:" + strings.ToLower(roomID) + ":" + strings.ToLower(blobID))
 }
 
-// LANRoomTag derives the 12-char lowercase hex mDNS TXT discovery tag.
-func (c *E2EECrypto) LANRoomTag() (string, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return "", err
-	}
-	return deriveLANRoomTag(masterKey)
-}
-
-// SessionCredentials derives (roomID, roomAuthToken) atomically from a single master key snapshot.
-func (c *E2EECrypto) SessionCredentials() (SessionCredentials, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return SessionCredentials{}, err
-	}
-	authToken, err := deriveRoomAuthToken(masterKey)
-	if err != nil {
-		return SessionCredentials{}, err
-	}
-	return SessionCredentials{
-		RoomID:        DeriveRoomIDFromAuthToken(authToken),
-		RoomAuthToken: authToken,
-	}, nil
-}
-
-// TransportCredentials derives Relay and LAN credentials atomically from a single master key snapshot.
-func (c *E2EECrypto) TransportCredentials() (TransportCredentials, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return TransportCredentials{}, err
-	}
-	authToken, err := deriveRoomAuthToken(masterKey)
-	if err != nil {
-		return TransportCredentials{}, err
-	}
-	roomID := DeriveRoomIDFromAuthToken(authToken)
-	lanTag, err := deriveLANRoomTag(masterKey)
-	if err != nil {
-		return TransportCredentials{}, err
-	}
-	lanPSK, err := deriveLANPSK(masterKey)
-	if err != nil {
-		return TransportCredentials{}, err
-	}
-	return TransportCredentials{
-		RoomID:        roomID,
-		RoomAuthToken: authToken,
-		LAN: LANSessionCredentials{
-			RoomID:       roomID,
-			RoomTag:      lanTag,
-			PreSharedKey: lanPSK,
-		},
-	}, nil
-}
-
-// Seal encrypts a ClipItem into a SyncEnvelope using AES-256-GCM combined format (12B nonce || ct || 16B tag).
 func (c *E2EECrypto) Seal(item model.ClipItem, senderDeviceID string) (model.SyncEnvelope, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return model.SyncEnvelope{}, err
-	}
-	encKey, err := deriveEncryptionKey(masterKey)
-	if err != nil {
-		return model.SyncEnvelope{}, err
-	}
-	authToken, err := deriveRoomAuthToken(masterKey)
-	if err != nil {
-		return model.SyncEnvelope{}, err
-	}
-	roomID := DeriveRoomIDFromAuthToken(authToken)
-
-	plaintext, err := json.Marshal(item)
-	if err != nil {
-		return model.SyncEnvelope{}, fmt.Errorf("%w: %v", ErrEncryptionFailed, err)
-	}
-	combined, err := sealCombinedRandomNonce(encKey, plaintext, nil)
-	if err != nil {
-		return model.SyncEnvelope{}, err
-	}
-	return model.SyncEnvelope{
-		Version:        model.CurrentEnvelopeVersion,
-		MessageID:      model.NewUUID(),
-		RoomID:         roomID,
-		SenderDeviceID: senderDeviceID,
-		SentAt:         model.NowTimestamp(),
-		Ciphertext:     combined,
-	}, nil
+	return withDerived(c, func(d *derivedKeySet) (model.SyncEnvelope, error) {
+		pt, err := json.Marshal(item)
+		if err != nil {
+			return model.SyncEnvelope{}, fmt.Errorf("%w: %v", ErrEncryptionFailed, err)
+		}
+		ct, err := sealRandomNonce(d.encGCM, pt, nil)
+		return model.SyncEnvelope{
+			Version: model.CurrentEnvelopeVersion, MessageID: model.NewUUID(),
+			RoomID: d.roomID, SenderDeviceID: senderDeviceID, SentAt: model.NowTimestamp(), Ciphertext: ct,
+		}, err
+	})
 }
 
-// Open decrypts and decodes a SyncEnvelope back into a ClipItem.
 func (c *E2EECrypto) Open(envelope model.SyncEnvelope) (model.ClipItem, error) {
 	if envelope.Version != model.CurrentEnvelopeVersion {
 		return model.ClipItem{}, fmt.Errorf("%w: %d", ErrUnsupportedEnvelopeVersion, envelope.Version)
 	}
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return model.ClipItem{}, err
-	}
-	encKey, err := deriveEncryptionKey(masterKey)
-	if err != nil {
-		return model.ClipItem{}, err
-	}
-	plaintext, err := openCombined(encKey, envelope.Ciphertext, nil)
-	if err != nil {
-		return model.ClipItem{}, err
-	}
-	var item model.ClipItem
-	if err := json.Unmarshal(plaintext, &item); err != nil {
-		return model.ClipItem{}, ErrDecryptionFailed
-	}
-	return item, nil
+	return withDerived(c, func(d *derivedKeySet) (model.ClipItem, error) {
+		pt, err := openGCM(d.encGCM, envelope.Ciphertext, nil)
+		var item model.ClipItem
+		if err != nil || json.Unmarshal(pt, &item) != nil {
+			return model.ClipItem{}, ErrDecryptionFailed
+		}
+		return item, nil
+	})
 }
 
-// SealBlob encrypts raw media bytes using the domain-separated blobKey and optional AAD.
-func (c *E2EECrypto) SealBlob(plaintext []byte, aad []byte) ([]byte, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return nil, err
-	}
-	blobKey, err := deriveBlobKey(masterKey)
-	if err != nil {
-		return nil, err
-	}
-	return sealCombinedRandomNonce(blobKey, plaintext, aad)
+func (c *E2EECrypto) SealBlob(plaintext, aad []byte) ([]byte, error) {
+	return withDerived(c, func(d *derivedKeySet) ([]byte, error) { return sealRandomNonce(d.blobGCM, plaintext, aad) })
 }
 
-// OpenBlob decrypts AES-256-GCM combined media ciphertext using blobKey and optional AAD.
-func (c *E2EECrypto) OpenBlob(ciphertext []byte, aad []byte) ([]byte, error) {
-	masterKey, err := c.loadMasterKey()
-	if err != nil {
-		return nil, err
-	}
-	blobKey, err := deriveBlobKey(masterKey)
-	if err != nil {
-		return nil, err
-	}
-	return openCombined(blobKey, ciphertext, aad)
-}
-
-// BlobAAD returns UTF8("clipnest.blob:<lowercase roomID>:<lowercase blobID>").
-func BlobAAD(roomID, blobID string) []byte {
-	return []byte("clipnest.blob:" + strings.ToLower(roomID) + ":" + strings.ToLower(blobID))
+func (c *E2EECrypto) OpenBlob(ciphertext, aad []byte) ([]byte, error) {
+	return withDerived(c, func(d *derivedKeySet) ([]byte, error) { return openGCM(d.blobGCM, ciphertext, aad) })
 }
 
 func (c *E2EECrypto) loadMasterKey() ([]byte, error) {
@@ -517,82 +330,101 @@ func (c *E2EECrypto) loadMasterKey() ([]byte, error) {
 	return key, nil
 }
 
-func deriveEncryptionKey(masterKey []byte) ([]byte, error) {
-	return hkdf.Key(sha256.New, masterKey, []byte(encKeySalt), encKeyInfo, 32)
-}
-
-func deriveBlobKey(masterKey []byte) ([]byte, error) {
-	return hkdf.Key(sha256.New, masterKey, []byte(blobKeySalt), blobKeyInfo, 32)
-}
-
-func deriveRoomAuthToken(masterKey []byte) (string, error) {
-	raw, err := hkdf.Key(sha256.New, masterKey, []byte(roomAuthSalt), roomAuthInfo, 32)
+func (c *E2EECrypto) derived() (*derivedKeySet, error) {
+	masterKey, err := c.loadMasterKey()
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return hex.EncodeToString(raw), nil
+	c.cacheMu.RLock()
+	if cached := c.cache; cached != nil && bytes.Equal(cached.masterKey[:], masterKey) {
+		c.cacheMu.RUnlock()
+		return cached, nil
+	}
+	c.cacheMu.RUnlock()
+	d, err := buildDerivedKeySet(masterKey)
+	if err == nil {
+		c.cacheMu.Lock()
+		c.cache = d
+		c.cacheMu.Unlock()
+	}
+	return d, err
 }
 
-func deriveLANRoomTag(masterKey []byte) (string, error) {
-	raw, err := hkdf.Key(sha256.New, masterKey, []byte(lanTagSalt), lanTagInfo, lanRoomTagBytes)
+func buildDerivedKeySet(masterKey []byte) (*derivedKeySet, error) {
+	var err error
+	derive := func(salt, info string, n int) (out []byte) {
+		if err == nil {
+			out, err = hkdf.Key(sha256.New, masterKey, []byte(salt), info, n)
+		}
+		return out
+	}
+	encKey := derive("clipnest.e2ee.salt.v1", "clipnest.aesgcm.v1", 32)
+	blobKey := derive("clipnest.blob.salt.v1", "clipnest.blob.aes256gcm", 32)
+	authRaw := derive("clipnest.room.auth.salt.v1", "clipnest.room.auth", 32)
+	tagRaw := derive("clipnest.lan.tag.salt.v1", "clipnest.lan.tag", 6)
+	lanPSK := derive("clipnest.lan.tls-psk.salt.v1", "clipnest.lan.tls-psk.v1", 32)
+	var encGCM, blobGCM cipher.AEAD
+	if err == nil {
+		encGCM, err = newAESGCM(encKey)
+	}
+	if err == nil {
+		blobGCM, err = newAESGCM(blobKey)
+	}
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	return hex.EncodeToString(raw), nil
+	authToken := hex.EncodeToString(authRaw)
+	roomID := DeriveRoomIDFromAuthToken(authToken)
+	d := &derivedKeySet{
+		encKey: encKey, blobKey: blobKey, lanPSK: lanPSK, encGCM: encGCM, blobGCM: blobGCM,
+		roomAuthToken: authToken, roomID: roomID, roomFingerprint: strings.ToUpper(roomID[:8]), lanRoomTag: hex.EncodeToString(tagRaw),
+	}
+	copy(d.masterKey[:], masterKey)
+	return d, nil
 }
 
-func deriveLANPSK(masterKey []byte) ([]byte, error) {
-	return hkdf.Key(sha256.New, masterKey, []byte(lanPSKSalt), lanPSKInfo, 32)
+func newAESGCM(key []byte) (cipher.AEAD, error) {
+	b, err := aes.NewCipher(key)
+	if err == nil {
+		var gcm cipher.AEAD
+		if gcm, err = cipher.NewGCM(b); err == nil {
+			return gcm, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: %v", ErrEncryptionFailed, err)
 }
 
-func sealCombinedRandomNonce(key, plaintext, aad []byte) ([]byte, error) {
+func sealRandomNonce(gcm cipher.AEAD, plaintext, aad []byte) ([]byte, error) {
 	nonce := make([]byte, GCMNonceSize)
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrEncryptionFailed, err)
 	}
-	return sealCombinedWithNonce(key, nonce, plaintext, aad)
+	return sealGCM(gcm, nonce, plaintext, aad), nil
+}
+
+func sealGCM(gcm cipher.AEAD, nonce, plaintext, aad []byte) []byte {
+	out := append(make([]byte, 0, GCMNonceSize+len(plaintext)+gcm.Overhead()), nonce...)
+	return gcm.Seal(out, nonce, plaintext, model.If(len(aad) == 0, nil, aad))
 }
 
 func sealCombinedWithNonce(key, nonce, plaintext, aad []byte) ([]byte, error) {
 	if len(nonce) != GCMNonceSize {
 		return nil, ErrEncryptionFailed
 	}
-	block, err := aes.NewCipher(key)
+	gcm, err := newAESGCM(key)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrEncryptionFailed, err)
+		return nil, err
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrEncryptionFailed, err)
-	}
-	out := make([]byte, GCMNonceSize, GCMNonceSize+len(plaintext)+gcm.Overhead())
-	copy(out, nonce)
-	if len(aad) == 0 {
-		aad = nil
-	}
-	return gcm.Seal(out, nonce, plaintext, aad), nil
+	return sealGCM(gcm, nonce, plaintext, aad), nil
 }
 
-func openCombined(key, combined, aad []byte) ([]byte, error) {
+func openGCM(gcm cipher.AEAD, combined, aad []byte) ([]byte, error) {
 	if len(combined) < GCMNonceSize+GCMTagSize {
 		return nil, ErrDecryptionFailed
 	}
-	block, err := aes.NewCipher(key)
+	pt, err := gcm.Open(nil, combined[:GCMNonceSize], combined[GCMNonceSize:], model.If(len(aad) == 0, nil, aad))
 	if err != nil {
 		return nil, ErrDecryptionFailed
 	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, ErrDecryptionFailed
-	}
-	nonce := combined[:GCMNonceSize]
-	ciphertextAndTag := combined[GCMNonceSize:]
-	if len(aad) == 0 {
-		aad = nil
-	}
-	plaintext, err := gcm.Open(nil, nonce, ciphertextAndTag, aad)
-	if err != nil {
-		return nil, ErrDecryptionFailed
-	}
-	return plaintext, nil
+	return pt, nil
 }

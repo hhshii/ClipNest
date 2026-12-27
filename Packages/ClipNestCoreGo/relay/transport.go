@@ -17,9 +17,7 @@ import (
 )
 
 const (
-	// PingFrameText is the application-level keepalive frame handled by Cloudflare DO auto-response.
-	PingFrameText = `{"type":"ping"}`
-
+	PingFrameText                = `{"type":"ping"}`
 	DefaultPingInterval          = 25 * time.Second
 	DefaultInitialReconnectDelay = 1 * time.Second
 	DefaultMaxReconnectDelay     = 30 * time.Second
@@ -27,11 +25,8 @@ const (
 	DefaultReconnectReplayLimit  = 5
 )
 
-var (
-	ErrNotConnected = errors.New("clipnest/relay: websocket transport not connected")
-)
+var ErrNotConnected = errors.New("clipnest/relay: websocket transport not connected")
 
-// IncomingFrameKind classifies parsed WebSocket messages.
 type IncomingFrameKind int
 
 const (
@@ -40,90 +35,64 @@ const (
 	FrameEnvelope
 )
 
-// IncomingFrame is the result of parsing a WebSocket frame from the Relay.
-type IncomingFrame struct {
-	Kind     IncomingFrameKind
-	Envelope model.SyncEnvelope
-}
+type (
+	IncomingFrame struct {
+		Kind     IncomingFrameKind
+		Envelope model.SyncEnvelope
+	}
+	TransportConfig struct {
+		BaseURL, RoomID, DeviceID, RoomAuthToken                            string
+		PingInterval, InitialReconnectDelay, MaxReconnectDelay, DialTimeout time.Duration
+		ReplayLimit                                                         int
+		InitialSince                                                        *time.Time
+		Dialer                                                              *websocket.Dialer
+		OnStateChange                                                       func(connected bool)
+	}
+	Transport struct {
+		cfg                                                          TransportConfig
+		wsURL                                                        *url.URL
+		mu, writeMu                                                  sync.Mutex
+		conn                                                         *websocket.Conn
+		running, connected                                           bool
+		cancel                                                       context.CancelFunc
+		doneCh                                                       chan struct{}
+		incoming                                                     chan model.SyncEnvelope
+		pongCount, reconnectCount, lastPongUnixSec, lastSeenSentAtMs atomic.Int64
+	}
+)
 
-// ParseIncomingData parses a WebSocket text or binary frame matching Swift RelayTransport.parseIncomingData.
 func ParseIncomingData(data []byte) IncomingFrame {
 	var control struct {
 		Type string `json:"type"`
 	}
-	if err := json.Unmarshal(data, &control); err == nil && control.Type == "pong" {
+	if json.Unmarshal(data, &control) == nil && control.Type == "pong" {
 		return IncomingFrame{Kind: FramePong}
 	}
 	var env model.SyncEnvelope
-	if err := json.Unmarshal(data, &env); err == nil && env.Version > 0 && env.RoomID != "" && len(env.Ciphertext) > 0 {
+	if json.Unmarshal(data, &env) == nil && env.Version > 0 && env.RoomID != "" && len(env.Ciphertext) > 0 {
 		return IncomingFrame{Kind: FrameEnvelope, Envelope: env}
 	}
 	return IncomingFrame{Kind: FrameIgnored}
 }
 
-// ReconnectDelay computes capped exponential backoff matching Swift RelayTransport.reconnectDelay.
 func ReconnectDelay(attempt int, initial, maxDelay time.Duration) time.Duration {
 	if initial <= 0 {
 		initial = DefaultInitialReconnectDelay
 	}
-	if maxDelay < initial {
-		maxDelay = initial
+	maxDelay = max(maxDelay, initial)
+	if delay := initial << uint(min(max(attempt, 0), 16)); delay > 0 && delay <= maxDelay {
+		return delay
 	}
-	if attempt < 0 {
-		attempt = 0
-	}
-	if attempt > 16 {
-		attempt = 16
-	}
-	delay := initial << uint(attempt)
-	if delay <= 0 || delay > maxDelay {
-		return maxDelay
-	}
-	return delay
+	return maxDelay
 }
 
-// TransportConfig configures a WebSocket RelayTransport.
-type TransportConfig struct {
-	BaseURL               string
-	RoomID                string
-	DeviceID              string
-	RoomAuthToken         string
-	PingInterval          time.Duration
-	InitialReconnectDelay time.Duration
-	MaxReconnectDelay     time.Duration
-	DialTimeout           time.Duration
-	ReplayLimit           int
-	InitialSince          *time.Time
-	Dialer                *websocket.Dialer
-	OnStateChange         func(connected bool)
+func defaultDur(v, def time.Duration) time.Duration {
+	if v <= 0 {
+		return def
+	}
+	return v
 }
 
-// Transport maintains an authenticated, auto-reconnecting WebSocket connection to the ClipNest Relay.
-type Transport struct {
-	wsURL                 *url.URL
-	roomAuthToken         string
-	pingInterval          time.Duration
-	initialReconnectDelay time.Duration
-	maxReconnectDelay     time.Duration
-	replayLimit           int
-	dialer                *websocket.Dialer
-	onStateChange         func(connected bool)
-
-	mu               sync.Mutex
-	writeMu          sync.Mutex
-	conn             *websocket.Conn
-	running          bool
-	connected        bool
-	cancel           context.CancelFunc
-	doneCh           chan struct{}
-	incoming         chan model.SyncEnvelope
-	pongCount        atomic.Int64
-	reconnectCount   atomic.Int64
-	lastPongUnixSec  atomic.Int64
-	lastSeenSentAtMs atomic.Int64
-}
-
-// NewTransport validates config and returns a ready-to-start Relay WebSocket Transport.
 func NewTransport(cfg TransportConfig) (*Transport, error) {
 	baseURL, err := ParseBaseURL(cfg.BaseURL)
 	if err != nil {
@@ -133,88 +102,57 @@ func NewTransport(cfg TransportConfig) (*Transport, error) {
 	if err != nil {
 		return nil, err
 	}
-	pingInterval := cfg.PingInterval
-	if pingInterval == 0 {
-		pingInterval = DefaultPingInterval
+	if cfg.PingInterval == 0 {
+		cfg.PingInterval = DefaultPingInterval
 	}
-	initialDelay := cfg.InitialReconnectDelay
-	if initialDelay <= 0 {
-		initialDelay = DefaultInitialReconnectDelay
+	if cfg.ReplayLimit <= 0 {
+		cfg.ReplayLimit = DefaultReconnectReplayLimit
 	}
-	maxDelay := cfg.MaxReconnectDelay
-	if maxDelay <= 0 {
-		maxDelay = DefaultMaxReconnectDelay
+	cfg.RoomAuthToken = strings.TrimSpace(cfg.RoomAuthToken)
+	cfg.InitialReconnectDelay = defaultDur(cfg.InitialReconnectDelay, DefaultInitialReconnectDelay)
+	cfg.MaxReconnectDelay = defaultDur(cfg.MaxReconnectDelay, DefaultMaxReconnectDelay)
+	if cfg.Dialer == nil {
+		cfg.Dialer = &websocket.Dialer{Proxy: http.ProxyFromEnvironment, HandshakeTimeout: defaultDur(cfg.DialTimeout, DefaultDialTimeout)}
 	}
-	dialTimeout := cfg.DialTimeout
-	if dialTimeout <= 0 {
-		dialTimeout = DefaultDialTimeout
-	}
-	replayLimit := cfg.ReplayLimit
-	if replayLimit <= 0 {
-		replayLimit = DefaultReconnectReplayLimit
-	}
-	dialer := cfg.Dialer
-	if dialer == nil {
-		dialer = &websocket.Dialer{
-			Proxy:            http.ProxyFromEnvironment,
-			HandshakeTimeout: dialTimeout,
-		}
-	}
-	tr := &Transport{
-		wsURL:                 wsURL,
-		roomAuthToken:         strings.TrimSpace(cfg.RoomAuthToken),
-		pingInterval:          pingInterval,
-		initialReconnectDelay: initialDelay,
-		maxReconnectDelay:     maxDelay,
-		replayLimit:           replayLimit,
-		dialer:                dialer,
-		onStateChange:         cfg.OnStateChange,
-		incoming:              make(chan model.SyncEnvelope, 64),
-	}
+	tr := &Transport{cfg: cfg, wsURL: wsURL, incoming: make(chan model.SyncEnvelope, 64)}
 	if cfg.InitialSince != nil && !cfg.InitialSince.IsZero() {
 		tr.lastSeenSentAtMs.Store(cfg.InitialSince.UTC().UnixMilli())
 	}
 	return tr, nil
 }
 
-// Channel returns model.ChannelRelay.
-func (t *Transport) Channel() model.SyncChannelKind {
-	return model.ChannelRelay
+func (t *Transport) Channel() model.SyncChannelKind      { return model.ChannelRelay }
+func (t *Transport) Incoming() <-chan model.SyncEnvelope { return t.incoming }
+func (t *Transport) PongCount() int64                    { return t.pongCount.Load() }
+func (t *Transport) ReconnectCount() int64               { return t.reconnectCount.Load() }
+func (t *Transport) WebSocketEndpoint() *url.URL         { cp := *t.wsURL; return &cp }
+func (t *Transport) IsAvailable() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.connected && t.conn != nil
 }
-
-// WebSocketEndpoint returns the resolved `/ws?room=...&device=...` URL.
-func (t *Transport) WebSocketEndpoint() *url.URL {
-	cp := *t.wsURL
-	return &cp
-}
-
-// LastSeenSince returns the high-water envelope timestamp used for WS reconnect `since` cursors.
 func (t *Transport) LastSeenSince() time.Time {
-	ms := t.lastSeenSentAtMs.Load()
-	if ms <= 0 {
-		return time.Time{}
+	if ms := t.lastSeenSentAtMs.Load(); ms > 0 {
+		return time.UnixMilli(ms).UTC()
 	}
-	return time.UnixMilli(ms).UTC()
+	return time.Time{}
 }
-
-// SetLastSeenSince updates the high-water cursor used for subsequent WS dial `since` queries.
 func (t *Transport) SetLastSeenSince(ts time.Time) {
-	if ts.IsZero() {
-		return
+	if !ts.IsZero() {
+		t.advanceLastSeenMs(ts.UTC().UnixMilli())
 	}
-	t.advanceLastSeenMs(ts.UTC().UnixMilli())
+}
+func (t *Transport) LastPongAt() time.Time {
+	if sec := t.lastPongUnixSec.Load(); sec != 0 {
+		return time.Unix(sec, 0).UTC()
+	}
+	return time.Time{}
 }
 
 func (t *Transport) advanceLastSeenMs(ms int64) {
-	if ms <= 0 {
-		return
-	}
-	for {
+	for ms > 0 {
 		cur := t.lastSeenSentAtMs.Load()
-		if ms <= cur {
-			return
-		}
-		if t.lastSeenSentAtMs.CompareAndSwap(cur, ms) {
+		if ms <= cur || t.lastSeenSentAtMs.CompareAndSwap(cur, ms) {
 			return
 		}
 	}
@@ -223,8 +161,8 @@ func (t *Transport) advanceLastSeenMs(ms int64) {
 func (t *Transport) buildDialURL() string {
 	u := *t.wsURL
 	q := u.Query()
-	if t.replayLimit > 0 {
-		q.Set("replay_limit", strconv.Itoa(t.replayLimit))
+	if t.cfg.ReplayLimit > 0 {
+		q.Set("replay_limit", strconv.Itoa(t.cfg.ReplayLimit))
 	}
 	if sinceMs := t.lastSeenSentAtMs.Load(); sinceMs > 0 {
 		q.Set("since", strconv.FormatInt(sinceMs, 10))
@@ -233,38 +171,6 @@ func (t *Transport) buildDialURL() string {
 	return u.String()
 }
 
-// IsAvailable reports whether the WebSocket is currently connected.
-func (t *Transport) IsAvailable() bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.connected && t.conn != nil
-}
-
-// PongCount returns the total number of keepalive pongs received since Start.
-func (t *Transport) PongCount() int64 {
-	return t.pongCount.Load()
-}
-
-// ReconnectCount returns the number of reconnect attempts initiated after disconnect.
-func (t *Transport) ReconnectCount() int64 {
-	return t.reconnectCount.Load()
-}
-
-// LastPongAt returns the timestamp of the most recent keepalive pong, or zero Time.
-func (t *Transport) LastPongAt() time.Time {
-	sec := t.lastPongUnixSec.Load()
-	if sec == 0 {
-		return time.Time{}
-	}
-	return time.Unix(sec, 0).UTC()
-}
-
-// Incoming returns the receive-only channel of incoming SyncEnvelopes.
-func (t *Transport) Incoming() <-chan model.SyncEnvelope {
-	return t.incoming
-}
-
-// Start launches the WebSocket supervisor goroutine (idempotent if already running).
 func (t *Transport) Start(ctx context.Context) error {
 	t.mu.Lock()
 	if t.running {
@@ -272,20 +178,16 @@ func (t *Transport) Start(ctx context.Context) error {
 		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	t.running = true
-	t.cancel = cancel
-	t.doneCh = make(chan struct{})
+	t.running, t.cancel, t.doneCh = true, cancel, make(chan struct{})
 	t.pongCount.Store(0)
 	t.reconnectCount.Store(0)
 	t.lastPongUnixSec.Store(0)
 	doneCh := t.doneCh
 	t.mu.Unlock()
-
 	go t.supervisor(runCtx, doneCh)
 	return nil
 }
 
-// Stop closes the active WebSocket connection and waits for the supervisor to exit.
 func (t *Transport) Stop() {
 	t.mu.Lock()
 	if !t.running {
@@ -293,117 +195,85 @@ func (t *Transport) Stop() {
 		return
 	}
 	t.running = false
-	cancel := t.cancel
-	doneCh := t.doneCh
-	conn := t.conn
-	wasConnected := t.connected
-	t.conn = nil
-	t.connected = false
+	cancel, doneCh, conn, wasConnected := t.cancel, t.doneCh, t.conn, t.connected
+	t.conn, t.connected = nil, false
 	t.mu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
 	if conn != nil {
 		t.writeMu.Lock()
-		_ = conn.WriteControl(
-			websocket.CloseMessage,
-			websocket.FormatCloseMessage(websocket.CloseGoingAway, ""),
-			time.Now().Add(time.Second),
-		)
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Now().Add(time.Second))
 		t.writeMu.Unlock()
 		_ = conn.Close()
 	}
 	if doneCh != nil {
 		<-doneCh
 	}
-	if wasConnected && t.onStateChange != nil {
-		t.onStateChange(false)
+	if wasConnected && t.cfg.OnStateChange != nil {
+		t.cfg.OnStateChange(false)
 	}
 }
 
-// Send encodes and transmits a SyncEnvelope over the active WebSocket connection.
+func (t *Transport) writeMessage(conn *websocket.Conn, msgType int, payload []byte, deadline time.Time) error {
+	t.writeMu.Lock()
+	_ = conn.SetWriteDeadline(deadline)
+	err := conn.WriteMessage(msgType, payload)
+	_ = conn.SetWriteDeadline(time.Time{})
+	t.writeMu.Unlock()
+	if err != nil {
+		t.dropConn(conn)
+	}
+	return err
+}
+
+func (t *Transport) dropConn(conn *websocket.Conn) {
+	t.setConnState(conn, false)
+	_ = conn.Close()
+}
+
 func (t *Transport) Send(ctx context.Context, envelope model.SyncEnvelope) error {
 	t.mu.Lock()
-	conn := t.conn
-	connected := t.connected
+	conn, connected := t.conn, t.connected
 	t.mu.Unlock()
 	if !connected || conn == nil {
 		return ErrNotConnected
 	}
-
 	payload, err := json.Marshal(envelope)
 	if err != nil {
 		return err
 	}
-
-	t.writeMu.Lock()
-	deadline := time.Now().Add(15 * time.Second)
-	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
-		deadline = dl
+	dl := time.Now().Add(15 * time.Second)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		dl = ctxDL
 	}
-	_ = conn.SetWriteDeadline(deadline)
-	err = conn.WriteMessage(websocket.BinaryMessage, payload)
-	_ = conn.SetWriteDeadline(time.Time{})
-	t.writeMu.Unlock()
-
-	if err != nil {
-		t.setDisconnected(conn)
-		_ = conn.Close()
-		return err
-	}
-	return nil
+	return t.writeMessage(conn, websocket.BinaryMessage, payload, dl)
 }
 
-func (t *Transport) makeHeaders() http.Header {
-	h := make(http.Header)
-	if t.roomAuthToken != "" {
-		h.Set(RoomAuthHeader, t.roomAuthToken)
-	}
-	return h
-}
-
-func (t *Transport) setConnected(conn *websocket.Conn) {
+func (t *Transport) setConnState(conn *websocket.Conn, connected bool) {
 	t.mu.Lock()
-	changed := !t.connected
-	t.conn = conn
-	t.connected = true
-	cb := t.onStateChange
-	t.mu.Unlock()
-	if changed && cb != nil {
-		cb(true)
+	var changed bool
+	if connected {
+		changed, t.conn, t.connected = !t.connected, conn, true
+	} else if t.conn == conn {
+		changed, t.conn, t.connected = t.connected, nil, false
 	}
-}
-
-func (t *Transport) setDisconnected(conn *websocket.Conn) {
-	t.mu.Lock()
-	changed := false
-	if t.conn == conn {
-		changed = t.connected
-		t.conn = nil
-		t.connected = false
-	}
-	cb := t.onStateChange
 	t.mu.Unlock()
-	if changed && cb != nil {
-		cb(false)
+	if changed && t.cfg.OnStateChange != nil {
+		t.cfg.OnStateChange(connected)
 	}
 }
 
 func (t *Transport) supervisor(ctx context.Context, doneCh chan struct{}) {
 	defer close(doneCh)
-
-	attempt := 0
-	firstConnect := true
-
-	for {
-		if ctx.Err() != nil {
-			return
-		}
-		if !firstConnect {
-			delay := ReconnectDelay(attempt, t.initialReconnectDelay, t.maxReconnectDelay)
+	headers := http.Header{}
+	if t.cfg.RoomAuthToken != "" {
+		headers.Set(RoomAuthHeader, t.cfg.RoomAuthToken)
+	}
+	for attempt, first := 0, true; ctx.Err() == nil; first = false {
+		if !first {
+			timer := time.NewTimer(ReconnectDelay(attempt, t.cfg.InitialReconnectDelay, t.cfg.MaxReconnectDelay))
 			attempt++
-			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
 				timer.Stop()
@@ -412,47 +282,31 @@ func (t *Transport) supervisor(ctx context.Context, doneCh chan struct{}) {
 			}
 			t.reconnectCount.Add(1)
 		}
-		firstConnect = false
-
-		dialURL := t.buildDialURL()
-		conn, resp, err := t.dialer.DialContext(ctx, dialURL, t.makeHeaders())
+		conn, resp, err := t.cfg.Dialer.DialContext(ctx, t.buildDialURL(), headers)
 		if resp != nil && resp.Body != nil {
 			_ = resp.Body.Close()
 		}
 		if err != nil {
 			continue
 		}
-
 		connectedAt := time.Now().UTC()
-		t.setConnected(conn)
+		t.setConnState(conn, true)
 
-		var unansweredPings atomic.Int32
-		stopCloser := make(chan struct{})
-		pingDone := make(chan struct{})
-		if t.pingInterval > 0 {
-			go t.runPingLoop(ctx, conn, &unansweredPings, stopCloser, pingDone)
+		var unanswered atomic.Int32
+		stop, pingDone := make(chan struct{}), make(chan struct{})
+		stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+		if t.cfg.PingInterval > 0 {
+			go t.runPingLoop(ctx, conn, &unanswered, stop, pingDone)
 		} else {
 			close(pingDone)
 		}
-
-		// Close conn promptly if ctx is cancelled while blocked in ReadMessage.
-		go func(c *websocket.Conn) {
-			select {
-			case <-ctx.Done():
-				_ = c.Close()
-			case <-stopCloser:
-			}
-		}(conn)
-
-		// Receive loop
 		for {
 			_, data, readErr := conn.ReadMessage()
 			if readErr != nil {
 				break
 			}
-			unansweredPings.Store(0)
-			frame := ParseIncomingData(data)
-			switch frame.Kind {
+			unanswered.Store(0)
+			switch frame := ParseIncomingData(data); frame.Kind {
 			case FrameEnvelope:
 				attempt = 0
 				env := frame.Envelope
@@ -470,28 +324,19 @@ func (t *Transport) supervisor(ctx context.Context, doneCh chan struct{}) {
 				attempt = 0
 				t.pongCount.Add(1)
 				t.lastPongUnixSec.Store(time.Now().UTC().Unix())
-			case FrameIgnored:
 			}
 		}
-
-		close(stopCloser)
-		t.setDisconnected(conn)
-		_ = conn.Close()
+		stopClose()
+		close(stop)
+		t.dropConn(conn)
 		<-pingDone
 	}
 }
 
-func (t *Transport) runPingLoop(
-	ctx context.Context,
-	conn *websocket.Conn,
-	unanswered *atomic.Int32,
-	stop <-chan struct{},
-	done chan struct{},
-) {
+func (t *Transport) runPingLoop(ctx context.Context, conn *websocket.Conn, unanswered *atomic.Int32, stop <-chan struct{}, done chan struct{}) {
 	defer close(done)
-	ticker := time.NewTicker(t.pingInterval)
+	ticker := time.NewTicker(t.cfg.PingInterval)
 	defer ticker.Stop()
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -499,31 +344,20 @@ func (t *Transport) runPingLoop(
 		case <-stop:
 			return
 		case <-ticker.C:
-			if !t.isActiveConn(conn) {
+			t.mu.Lock()
+			active := t.running && t.connected && t.conn == conn
+			t.mu.Unlock()
+			if !active {
 				return
 			}
 			if unanswered.Load() >= 2 {
-				t.setDisconnected(conn)
-				_ = conn.Close()
+				t.dropConn(conn)
 				return
 			}
 			unanswered.Add(1)
-			t.writeMu.Lock()
-			_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-			err := conn.WriteMessage(websocket.TextMessage, []byte(PingFrameText))
-			_ = conn.SetWriteDeadline(time.Time{})
-			t.writeMu.Unlock()
-			if err != nil {
-				t.setDisconnected(conn)
-				_ = conn.Close()
+			if t.writeMessage(conn, websocket.TextMessage, []byte(PingFrameText), time.Now().Add(5*time.Second)) != nil {
 				return
 			}
 		}
 	}
-}
-
-func (t *Transport) isActiveConn(conn *websocket.Conn) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return t.running && t.connected && t.conn == conn
 }

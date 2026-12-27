@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
 	"math"
 	"strconv"
@@ -8,188 +9,84 @@ import (
 	"time"
 )
 
-// HLCTimestamp represents a lexicographically sortable Hybrid Logical Clock timestamp:
-// `<13-digit-zero-padded-ms>-<4-hex-lower-counter>-<deviceID>`
-// matching Swift `ClipNestCore.HLCTimestamp`.
-type HLCTimestamp struct {
-	PhysicalMs int64
-	Counter    uint16
-	DeviceID   string
-}
+type (
+	HLCTimestamp struct {
+		PhysicalMs int64
+		Counter    uint16
+		DeviceID   string
+	}
+	HybridLogicalClock struct {
+		DeviceID       string
+		LastPhysicalMs int64
+		Counter        uint16
+	}
+)
 
-// ParseHLCTimestamp parses a serialized HLC string.
 func ParseHLCTimestamp(raw string) (HLCTimestamp, bool) {
-	firstDash := strings.IndexByte(raw, '-')
-	if firstDash <= 0 || firstDash+1 >= len(raw) {
+	msPart, rest, ok1 := strings.Cut(raw, "-")
+	cntPart, devPart, ok2 := strings.Cut(rest, "-")
+	ms, err1 := strconv.ParseInt(msPart, 10, 64)
+	cnt, err2 := strconv.ParseUint(cntPart, 16, 16)
+	if !ok1 || !ok2 || devPart == "" || err1 != nil || err2 != nil || ms < 0 {
 		return HLCTimestamp{}, false
 	}
-	rest := raw[firstDash+1:]
-	secondDash := strings.IndexByte(rest, '-')
-	if secondDash <= 0 || secondDash+1 >= len(rest) {
-		return HLCTimestamp{}, false
-	}
-	msPart := raw[:firstDash]
-	counterPart := rest[:secondDash]
-	devicePart := rest[secondDash+1:]
-	if devicePart == "" {
-		return HLCTimestamp{}, false
-	}
-	ms, err := strconv.ParseInt(msPart, 10, 64)
-	if err != nil || ms < 0 {
-		return HLCTimestamp{}, false
-	}
-	counterU64, err := strconv.ParseUint(counterPart, 16, 16)
-	if err != nil {
-		return HLCTimestamp{}, false
-	}
-	return HLCTimestamp{
-		PhysicalMs: ms,
-		Counter:    uint16(counterU64),
-		DeviceID:   devicePart,
-	}, true
+	return HLCTimestamp{ms, uint16(cnt), devPart}, true
 }
 
-// String formats the HLC timestamp in canonical `<13-digit-ms>-<4-hex-counter>-<deviceID>` form.
 func (t HLCTimestamp) String() string {
-	ms := t.PhysicalMs
-	if ms < 0 {
-		ms = 0
-	}
-	return fmt.Sprintf("%013d-%04x-%s", ms, t.Counter, t.DeviceID)
+	return fmt.Sprintf("%013d-%04x-%s", max(t.PhysicalMs, 0), t.Counter, t.DeviceID)
 }
 
-// CompareHLCTimestamps compares two serialized HLC strings using structured HLC order
-// with lexicographical fallback, returning -1, 0, or +1.
 func CompareHLCTimestamps(lhs, rhs string) int {
 	a, okA := ParseHLCTimestamp(lhs)
 	b, okB := ParseHLCTimestamp(rhs)
 	if okA && okB {
-		if a.PhysicalMs < b.PhysicalMs {
-			return -1
-		}
-		if a.PhysicalMs > b.PhysicalMs {
-			return 1
-		}
-		if a.Counter < b.Counter {
-			return -1
-		}
-		if a.Counter > b.Counter {
-			return 1
-		}
-		if a.DeviceID < b.DeviceID {
-			return -1
-		}
-		if a.DeviceID > b.DeviceID {
-			return 1
-		}
-		return 0
+		return cmp.Or(cmp.Compare(a.PhysicalMs, b.PhysicalMs), cmp.Compare(a.Counter, b.Counter), cmp.Compare(a.DeviceID, b.DeviceID))
 	}
-	if lhs < rhs {
-		return -1
-	}
-	if lhs > rhs {
-		return 1
-	}
-	return 0
+	return cmp.Compare(lhs, rhs)
 }
 
-// HybridLogicalClock generates strictly monotonic, lexicographically sortable HLC timestamps.
-type HybridLogicalClock struct {
-	DeviceID       string
-	LastPhysicalMs int64
-	Counter        uint16
-}
-
-// NewHybridLogicalClock constructs a HybridLogicalClock for deviceID.
 func NewHybridLogicalClock(deviceID string) HybridLogicalClock {
-	if strings.TrimSpace(deviceID) == "" {
-		deviceID = "unknown"
-	}
-	return HybridLogicalClock{DeviceID: deviceID}
+	return HybridLogicalClock{DeviceID: cmp.Or(strings.TrimSpace(deviceID), "unknown")}
 }
 
-// Tick produces a strictly newer local HLC timestamp.
 func (c *HybridLogicalClock) Tick(now time.Time) string {
-	if c.DeviceID == "" {
-		c.DeviceID = "unknown"
-	}
-	physicalMs := timeToHLCMillis(now)
-	if physicalMs > c.LastPhysicalMs {
-		c.LastPhysicalMs = physicalMs
-		c.Counter = 0
-	} else if c.Counter < math.MaxUint16 {
-		c.Counter++
+	if ms := max(now.UTC().UnixMilli(), 0); ms > c.LastPhysicalMs {
+		c.LastPhysicalMs, c.Counter = ms, 0
 	} else {
-		c.LastPhysicalMs++
-		c.Counter = 0
+		c.bump(c.LastPhysicalMs, c.Counter)
 	}
-	return HLCTimestamp{
-		PhysicalMs: c.LastPhysicalMs,
-		Counter:    c.Counter,
-		DeviceID:   c.DeviceID,
-	}.String()
+	return c.format()
 }
 
-// Receive merges a remote HLC timestamp into the local clock and returns the updated local HLC.
 func (c *HybridLogicalClock) Receive(remoteRaw string, now time.Time) string {
 	remote, ok := ParseHLCTimestamp(remoteRaw)
 	if !ok {
 		return c.Tick(now)
 	}
-	if c.DeviceID == "" {
-		c.DeviceID = "unknown"
+	ms := max(now.UTC().UnixMilli(), 0)
+	switch maxP := max(ms, c.LastPhysicalMs, remote.PhysicalMs); {
+	case maxP == c.LastPhysicalMs && maxP == remote.PhysicalMs:
+		c.bump(maxP, max(c.Counter, remote.Counter))
+	case maxP == c.LastPhysicalMs:
+		c.bump(maxP, c.Counter)
+	case maxP == remote.PhysicalMs:
+		c.bump(maxP, remote.Counter)
+	default:
+		c.LastPhysicalMs, c.Counter = ms, 0
 	}
-	physicalMs := timeToHLCMillis(now)
-	maxPhysical := physicalMs
-	if c.LastPhysicalMs > maxPhysical {
-		maxPhysical = c.LastPhysicalMs
-	}
-	if remote.PhysicalMs > maxPhysical {
-		maxPhysical = remote.PhysicalMs
-	}
-
-	if maxPhysical == c.LastPhysicalMs && maxPhysical == remote.PhysicalMs {
-		nextBase := c.Counter
-		if remote.Counter > nextBase {
-			nextBase = remote.Counter
-		}
-		if nextBase < math.MaxUint16 {
-			c.Counter = nextBase + 1
-		} else {
-			c.LastPhysicalMs = maxPhysical + 1
-			c.Counter = 0
-		}
-	} else if maxPhysical == c.LastPhysicalMs {
-		if c.Counter < math.MaxUint16 {
-			c.Counter++
-		} else {
-			c.LastPhysicalMs = maxPhysical + 1
-			c.Counter = 0
-		}
-	} else if maxPhysical == remote.PhysicalMs {
-		c.LastPhysicalMs = maxPhysical
-		if remote.Counter < math.MaxUint16 {
-			c.Counter = remote.Counter + 1
-		} else {
-			c.LastPhysicalMs = maxPhysical + 1
-			c.Counter = 0
-		}
-	} else {
-		c.LastPhysicalMs = physicalMs
-		c.Counter = 0
-	}
-
-	return HLCTimestamp{
-		PhysicalMs: c.LastPhysicalMs,
-		Counter:    c.Counter,
-		DeviceID:   c.DeviceID,
-	}.String()
+	return c.format()
 }
 
-func timeToHLCMillis(t time.Time) int64 {
-	ms := t.UTC().UnixMilli()
-	if ms < 0 {
-		return 0
+func (c *HybridLogicalClock) bump(ms int64, base uint16) {
+	if base < math.MaxUint16 {
+		c.LastPhysicalMs, c.Counter = ms, base+1
+		return
 	}
-	return ms
+	c.LastPhysicalMs, c.Counter = ms+1, 0
+}
+
+func (c *HybridLogicalClock) format() string {
+	c.DeviceID = cmp.Or(c.DeviceID, "unknown")
+	return HLCTimestamp{c.LastPhysicalMs, c.Counter, c.DeviceID}.String()
 }

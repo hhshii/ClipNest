@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"image"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,116 +19,84 @@ import (
 )
 
 const (
-	cfUnicodeText = 13
-	cfDIB         = 8
-	cfHDROP       = 15
-	cfDIBV5       = 17
-
-	gmemMoveable = 0x0002
-	gmemZeroInit = 0x0040
-
-	wmDestroy         = 0x0002
-	wmClipboardUpdate = 0x031D
-	wmQuit            = 0x0012
-
-	hwndMessage = ^uintptr(2) // (HWND)-3
+	cfUnicodeText, cfDIB, cfHDROP, cfDIBV5 = 13, 8, 15, 17
+	gmemMoveable, gmemZeroInit             = 0x0002, 0x0040
+	wmClose, wmClipboardUpdate             = 0x0010, 0x031D
+	hwndMessage                            = ^uintptr(2) // (HWND)-3
 )
 
 var (
 	user32   = windows.NewLazySystemDLL("user32.dll")
 	kernel32 = windows.NewLazySystemDLL("kernel32.dll")
 	shell32  = windows.NewLazySystemDLL("shell32.dll")
+	ntdll    = windows.NewLazySystemDLL("ntdll.dll")
 
-	procRegisterClassExW              = user32.NewProc("RegisterClassExW")
-	procCreateWindowExW               = user32.NewProc("CreateWindowExW")
-	procDestroyWindow                 = user32.NewProc("DestroyWindow")
-	procDefWindowProcW                = user32.NewProc("DefWindowProcW")
-	procGetMessageW                   = user32.NewProc("GetMessageW")
-	procTranslateMessage              = user32.NewProc("TranslateMessage")
-	procDispatchMessageW              = user32.NewProc("DispatchMessageW")
-	procPostMessageW                  = user32.NewProc("PostMessageW")
-	procPostQuitMessage               = user32.NewProc("PostQuitMessage")
-	procAddClipboardFormatListener    = user32.NewProc("AddClipboardFormatListener")
-	procRemoveClipboardFormatListener = user32.NewProc("RemoveClipboardFormatListener")
-	procOpenClipboard                 = user32.NewProc("OpenClipboard")
-	procCloseClipboard                = user32.NewProc("CloseClipboard")
-	procEmptyClipboard                = user32.NewProc("EmptyClipboard")
-	procGetClipboardData              = user32.NewProc("GetClipboardData")
-	procSetClipboardData              = user32.NewProc("SetClipboardData")
-	procIsClipboardFormatAvailable    = user32.NewProc("IsClipboardFormatAvailable")
-	procRegisterClipboardFormatW      = user32.NewProc("RegisterClipboardFormatW")
-	procGetClipboardSequenceNumber    = user32.NewProc("GetClipboardSequenceNumber")
-
-	procGetModuleHandleW = kernel32.NewProc("GetModuleHandleW")
-	procGlobalAlloc      = kernel32.NewProc("GlobalAlloc")
-	procGlobalLock       = kernel32.NewProc("GlobalLock")
-	procGlobalUnlock     = kernel32.NewProc("GlobalUnlock")
-	procGlobalSize       = kernel32.NewProc("GlobalSize")
-	procGlobalFree       = kernel32.NewProc("GlobalFree")
-
+	u32 = struct {
+		registerClass, createWindow, destroyWindow, defWndProc, getMsg, translateMsg, dispatchMsg,
+		postMsg, postQuit, addListener, removeListener, openClip, closeClip, emptyClip, getClipData,
+		setClipData, isFmtAvail, registerFmt, getSeq *windows.LazyProc
+	}{
+		user32.NewProc("RegisterClassExW"), user32.NewProc("CreateWindowExW"), user32.NewProc("DestroyWindow"),
+		user32.NewProc("DefWindowProcW"), user32.NewProc("GetMessageW"), user32.NewProc("TranslateMessage"),
+		user32.NewProc("DispatchMessageW"), user32.NewProc("PostMessageW"), user32.NewProc("PostQuitMessage"),
+		user32.NewProc("AddClipboardFormatListener"), user32.NewProc("RemoveClipboardFormatListener"),
+		user32.NewProc("OpenClipboard"), user32.NewProc("CloseClipboard"), user32.NewProc("EmptyClipboard"),
+		user32.NewProc("GetClipboardData"), user32.NewProc("SetClipboardData"),
+		user32.NewProc("IsClipboardFormatAvailable"), user32.NewProc("RegisterClipboardFormatW"),
+		user32.NewProc("GetClipboardSequenceNumber"),
+	}
+	k32 = struct{ getMod, gAlloc, gLock, gUnlock, gSize, gFree *windows.LazyProc }{
+		kernel32.NewProc("GetModuleHandleW"), kernel32.NewProc("GlobalAlloc"), kernel32.NewProc("GlobalLock"),
+		kernel32.NewProc("GlobalUnlock"), kernel32.NewProc("GlobalSize"), kernel32.NewProc("GlobalFree"),
+	}
+	procMoveMemory     = ntdll.NewProc("RtlMoveMemory")
 	procDragQueryFileW = shell32.NewProc("DragQueryFileW")
+
+	winMonMu     sync.RWMutex
+	winMonReg    = map[uintptr]*windowsMonitor{}
+	winRegOnce   sync.Once
+	winClassAtom uintptr
+	winWndProcCB uintptr
 )
 
-type wndClassExW struct {
-	Size       uint32
-	Style      uint32
-	WndProc    uintptr
-	ClsExtra   int32
-	WndExtra   int32
-	Instance   uintptr
-	Icon       uintptr
-	Cursor     uintptr
-	Background uintptr
-	MenuName   *uint16
-	ClassName  *uint16
-	IconSm     uintptr
-}
-
-type winPoint struct {
-	X, Y int32
-}
-
-type winMsg struct {
-	HWND    uintptr
-	Message uint32
-	WParam  uintptr
-	LParam  uintptr
-	Time    uint32
-	Pt      winPoint
-}
-
-type dropFilesHeader struct {
-	PFiles uint32
-	Pt     winPoint
-	FNC    int32
-	FWide  int32
-}
-
-var (
-	winMonitorRegistryMu sync.RWMutex
-	winMonitorRegistry   = map[uintptr]*windowsMonitor{}
-
-	winRegisterClassOnce sync.Once
-	winClassAtom         uintptr
-	winWndProcCallback   uintptr
+type (
+	winPoint        struct{ X, Y int32 }
+	dropFilesHeader struct {
+		PFiles     uint32
+		Pt         winPoint
+		FNC, FWide int32
+	}
+	// Exact Win32 MSG ABI layout (do not reorder fields).
+	winMsg struct {
+		HWND    uintptr
+		Message uint32
+		WParam  uintptr
+		LParam  uintptr
+		Time    uint32
+		Pt      winPoint
+	}
+	// Exact Win32 WNDCLASSEXW ABI layout.
+	wndClassExW struct {
+		Size, Style                        uint32
+		WndProc                            uintptr
+		ClsExtra, WndExtra                 int32
+		Instance, Icon, Cursor, Background uintptr
+		MenuName, ClassName                *uint16
+		IconSm                             uintptr
+	}
+	windowsMonitor struct {
+		mu                            sync.Mutex
+		hwnd                          uintptr
+		started, stopped              bool
+		paused                        atomic.Bool
+		onCopy                        Handler
+		guard                         LoopGuard
+		lastSeq                       uint32
+		cfPNG, cfExclude, cfNoHistory uint32
+		done                          chan struct{}
+	}
 )
 
-type windowsMonitor struct {
-	mu          sync.Mutex
-	hwnd        uintptr
-	started     bool
-	stopped     bool
-	paused      atomic.Bool
-	onCopy      Handler
-	guard       LoopGuard
-	lastSeq     uint32
-	cfPNG       uint32
-	cfExclude   uint32
-	cfNoHistory uint32
-	done        chan struct{}
-}
-
-// NewMonitor creates the native Win32 AddClipboardFormatListener monitor.
 func NewMonitor() Monitor {
 	return &windowsMonitor{
 		cfPNG:       registerClipboardFormat("PNG"),
@@ -138,18 +105,17 @@ func NewMonitor() Monitor {
 	}
 }
 
+func (m *windowsMonitor) SetPaused(paused bool) { m.paused.Store(paused) }
+func (m *windowsMonitor) IsPaused() bool        { return m.paused.Load() }
+
 func (m *windowsMonitor) Start(onCopy Handler) error {
 	m.mu.Lock()
 	if m.started {
 		m.mu.Unlock()
 		return nil
 	}
-	m.started = true
-	m.onCopy = onCopy
-	m.done = make(chan struct{})
-	m.lastSeq = getClipboardSequenceNumber()
+	m.started, m.onCopy, m.done, m.lastSeq = true, onCopy, make(chan struct{}), getClipboardSeq()
 	m.mu.Unlock()
-
 	ready := make(chan error, 1)
 	go m.runMessageLoop(ready)
 	return <-ready
@@ -162,12 +128,10 @@ func (m *windowsMonitor) Stop() {
 		return
 	}
 	m.stopped = true
-	hwnd := m.hwnd
-	done := m.done
+	hwnd, done := m.hwnd, m.done
 	m.mu.Unlock()
-
 	if hwnd != 0 {
-		procPostMessageW.Call(hwnd, wmDestroy, 0, 0)
+		u32.postMsg.Call(hwnd, wmClose, 0, 0)
 	}
 	if done != nil {
 		select {
@@ -177,104 +141,82 @@ func (m *windowsMonitor) Stop() {
 	}
 }
 
-func (m *windowsMonitor) SetPaused(paused bool) {
-	m.paused.Store(paused)
-}
-
-func (m *windowsMonitor) IsPaused() bool {
-	return m.paused.Load()
-}
-
 func (m *windowsMonitor) runMessageLoop(ready chan<- error) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
-	defer close(m.done)
+	defer func() {
+		m.mu.Lock()
+		m.hwnd, m.started, m.stopped = 0, false, false
+		close(m.done)
+		m.mu.Unlock()
+	}()
 
-	hInstance, _, _ := procGetModuleHandleW.Call(0)
-	className, err := windows.UTF16PtrFromString("ClipNestClipboardListenerClass")
+	hInst, _, _ := k32.getMod.Call(0)
+	cls, err := windows.UTF16PtrFromString("ClipNestClipboardListenerClass")
 	if err != nil {
 		ready <- err
 		return
 	}
-
-	winRegisterClassOnce.Do(func() {
-		winWndProcCallback = syscall.NewCallback(clipWndProc)
-		wc := wndClassExW{
-			Size:      uint32(unsafe.Sizeof(wndClassExW{})),
-			WndProc:   winWndProcCallback,
-			Instance:  hInstance,
-			ClassName: className,
-		}
-		winClassAtom, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
+	winRegOnce.Do(func() {
+		winWndProcCB = syscall.NewCallback(clipWndProc)
+		wc := wndClassExW{Size: uint32(unsafe.Sizeof(wndClassExW{})), WndProc: winWndProcCB, Instance: hInst, ClassName: cls}
+		winClassAtom, _, _ = u32.registerClass.Call(uintptr(unsafe.Pointer(&wc)))
 	})
 	if winClassAtom == 0 {
 		ready <- errors.New("win32: RegisterClassExW failed")
 		return
 	}
-
-	hwnd, _, callErr := procCreateWindowExW.Call(
-		0,
-		uintptr(unsafe.Pointer(className)),
-		0,
-		0,
-		0, 0, 0, 0,
-		hwndMessage,
-		0,
-		hInstance,
-		0,
-	)
+	hwnd, _, callErr := u32.createWindow.Call(0, uintptr(unsafe.Pointer(cls)), 0, 0, 0, 0, 0, 0, hwndMessage, 0, hInst, 0)
 	if hwnd == 0 {
 		ready <- fmt.Errorf("win32: CreateWindowExW failed: %w", callErr)
 		return
 	}
-
-	winMonitorRegistryMu.Lock()
-	winMonitorRegistry[hwnd] = m
-	winMonitorRegistryMu.Unlock()
+	winMonMu.Lock()
+	winMonReg[hwnd] = m
+	winMonMu.Unlock()
+	defer func() { winMonMu.Lock(); delete(winMonReg, hwnd); winMonMu.Unlock() }()
+	defer u32.destroyWindow.Call(hwnd)
 
 	m.mu.Lock()
 	m.hwnd = hwnd
+	stopped := m.stopped
 	m.mu.Unlock()
-
-	ok, _, addErr := procAddClipboardFormatListener.Call(hwnd)
-	if ok == 0 {
-		procDestroyWindow.Call(hwnd)
+	if stopped {
+		ready <- errors.New("win32: listener stopped during startup")
+		return
+	}
+	if ok, _, addErr := u32.addListener.Call(hwnd); ok == 0 {
 		ready <- fmt.Errorf("win32: AddClipboardFormatListener failed: %w", addErr)
 		return
 	}
+	defer u32.removeListener.Call(hwnd)
 	ready <- nil
 
 	var msg winMsg
 	for {
-		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0)
-		if int32(ret) <= 0 {
-			break
+		if ret, _, _ := u32.getMsg.Call(uintptr(unsafe.Pointer(&msg)), 0, 0, 0); int32(ret) <= 0 {
+			return
 		}
-		procTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
-		procDispatchMessageW.Call(uintptr(unsafe.Pointer(&msg)))
+		u32.translateMsg.Call(uintptr(unsafe.Pointer(&msg)))
+		u32.dispatchMsg.Call(uintptr(unsafe.Pointer(&msg)))
 	}
-
-	procRemoveClipboardFormatListener.Call(hwnd)
-	winMonitorRegistryMu.Lock()
-	delete(winMonitorRegistry, hwnd)
-	winMonitorRegistryMu.Unlock()
 }
 
 func clipWndProc(hwnd uintptr, msg uint32, wParam, lParam uintptr) uintptr {
 	switch msg {
 	case wmClipboardUpdate:
-		winMonitorRegistryMu.RLock()
-		m := winMonitorRegistry[hwnd]
-		winMonitorRegistryMu.RUnlock()
+		winMonMu.RLock()
+		m := winMonReg[hwnd]
+		winMonMu.RUnlock()
 		if m != nil {
 			go m.handleClipboardUpdate()
 		}
 		return 0
-	case wmDestroy:
-		procPostQuitMessage.Call(0)
+	case wmClose:
+		u32.postQuit.Call(0)
 		return 0
 	}
-	ret, _, _ := procDefWindowProcW.Call(hwnd, uintptr(msg), wParam, lParam)
+	ret, _, _ := u32.defWndProc.Call(hwnd, uintptr(msg), wParam, lParam)
 	return ret
 }
 
@@ -282,7 +224,7 @@ func (m *windowsMonitor) handleClipboardUpdate() {
 	if m.paused.Load() {
 		return
 	}
-	seq := getClipboardSequenceNumber()
+	seq := getClipboardSeq()
 	m.mu.Lock()
 	if seq != 0 && seq == m.lastSeq {
 		m.mu.Unlock()
@@ -294,95 +236,63 @@ func (m *windowsMonitor) handleClipboardUpdate() {
 	if onCopy == nil {
 		return
 	}
-
 	ev, ok := m.readCurrentEvent()
 	if !ok {
 		return
 	}
-	var guardPayload []byte
+	payload := ev.Data
 	if ev.Kind == KindText {
-		guardPayload = []byte(ev.Text)
-	} else {
-		guardPayload = ev.Data
+		payload = []byte(ev.Text)
 	}
-	if m.guard.ShouldIgnore(ev.Kind, guardPayload) {
-		return
+	if !m.guard.ShouldIgnore(ev.Kind, payload) {
+		onCopy(ev)
 	}
-	onCopy(ev)
 }
 
 func (m *windowsMonitor) readCurrentEvent() (Event, bool) {
 	if !openClipboardWithRetry(0) {
 		return Event{}, false
 	}
-	defer procCloseClipboard.Call()
-
-	// Respect Windows password manager concealed flags.
-	if m.isClipboardConcealedLocked() {
+	defer closeClipboard()
+	if m.isConcealedLocked() {
 		return Event{}, false
 	}
-
-	// 1. Check CF_HDROP (copied files, videos, or image files from Explorer).
-	if isFormatAvailable(cfHDROP) {
+	if isFmtAvail(cfHDROP) {
 		if paths := readHDROPLocked(); len(paths) > 0 {
 			if ev, ok := EventFromFile(paths[0]); ok {
 				return ev, true
 			}
 		}
 	}
-
-	// 2. Check PNG registered format or CF_DIBV5 / CF_DIB for screenshots & images.
-	if m.cfPNG != 0 && isFormatAvailable(m.cfPNG) {
+	if m.cfPNG != 0 && isFmtAvail(m.cfPNG) {
 		if raw := readGlobalBytesLocked(m.cfPNG); len(raw) > 0 && len(raw) <= MaxImageBytes {
-			return Event{
-				Kind:          KindImage,
-				Data:          raw,
-				ThumbnailData: MakeImageThumbnail(raw),
-				FileName:      "screenshot.png",
-				MimeType:      "image/png",
-			}, true
+			return Event{Kind: KindImage, Data: raw, ThumbnailData: MakeImageThumbnail(raw), FileName: "screenshot.png", MimeType: "image/png"}, true
 		}
 	}
-	for _, fmtID := range []uint32{cfDIBV5, cfDIB} {
-		if isFormatAvailable(fmtID) {
-			if raw := readGlobalBytesLocked(fmtID); len(raw) > 0 {
-				if img, err := DecodeDIB(raw); err == nil {
-					if pngBytes, err := EncodePNG(img); err == nil && len(pngBytes) <= MaxImageBytes {
-						return Event{
-							Kind:          KindImage,
-							Data:          pngBytes,
-							ThumbnailData: EncodeThumbnail(img),
-							FileName:      "screenshot.png",
-							MimeType:      "image/png",
-						}, true
-					}
+	for _, fmtID := range [2]uint32{cfDIBV5, cfDIB} {
+		if isFmtAvail(fmtID) {
+			if img, err := DecodeDIB(readGlobalBytesLocked(fmtID)); err == nil {
+				if pngBytes, err := EncodePNG(img); err == nil && len(pngBytes) <= MaxImageBytes {
+					return Event{Kind: KindImage, Data: pngBytes, ThumbnailData: EncodeThumbnail(img), FileName: "screenshot.png", MimeType: "image/png"}, true
 				}
 			}
 		}
 	}
-
-	// 3. Check CF_UNICODETEXT.
-	if isFormatAvailable(cfUnicodeText) {
+	if isFmtAvail(cfUnicodeText) {
 		if text := readUnicodeTextLocked(); text != "" && !IsExcludedSecretText(text) {
-			return Event{
-				Kind: KindText,
-				Text: text,
-			}, true
+			return Event{Kind: KindText, Text: text}, true
 		}
 	}
-
 	return Event{}, false
 }
 
-func (m *windowsMonitor) isClipboardConcealedLocked() bool {
-	if m.cfExclude != 0 && isFormatAvailable(m.cfExclude) {
+func (m *windowsMonitor) isConcealedLocked() bool {
+	if m.cfExclude != 0 && isFmtAvail(m.cfExclude) {
 		return true
 	}
-	if m.cfNoHistory != 0 && isFormatAvailable(m.cfNoHistory) {
+	if m.cfNoHistory != 0 && isFmtAvail(m.cfNoHistory) {
 		raw := readGlobalBytesLocked(m.cfNoHistory)
-		if len(raw) >= 4 && binary.LittleEndian.Uint32(raw[:4]) == 0 {
-			return true
-		}
+		return len(raw) >= 4 && binary.LittleEndian.Uint32(raw[:4]) == 0
 	}
 	return false
 }
@@ -391,134 +301,137 @@ func (m *windowsMonitor) ReadText() (string, error) {
 	if !openClipboardWithRetry(0) {
 		return "", errors.New("win32: unable to open clipboard")
 	}
-	defer procCloseClipboard.Call()
-	if !isFormatAvailable(cfUnicodeText) {
+	defer closeClipboard()
+	if !isFmtAvail(cfUnicodeText) {
 		return "", nil
 	}
 	return readUnicodeTextLocked(), nil
 }
 
 func (m *windowsMonitor) Write(req WriteRequest) error {
-	if !openClipboardWithRetry(0) {
-		return errors.New("win32: unable to open clipboard for write")
+	m.mu.Lock()
+	owner, stopped := m.hwnd, m.stopped
+	m.mu.Unlock()
+	if owner == 0 || stopped {
+		return errors.New("win32: clipboard listener unavailable")
 	}
-	defer procCloseClipboard.Call()
-
-	procEmptyClipboard.Call()
-
-	switch req.Kind {
-	case KindText:
-		m.guard.MarkWritten(KindText, []byte(req.Text))
-		u16, err := windows.UTF16FromString(req.Text)
+	// Prepare payloads before taking clipboard ownership.
+	var text, dib, files []byte
+	var err error
+	if req.Kind == KindText || ((req.Kind == KindFile || req.Kind == KindVideo) && req.FilePath == "" && req.Text != "") {
+		units, err := windows.UTF16FromString(req.Text)
 		if err != nil {
 			return err
 		}
-		buf := make([]byte, len(u16)*2)
-		for i, v := range u16 {
-			binary.LittleEndian.PutUint16(buf[i*2:], v)
+		text = unsafe.Slice((*byte)(unsafe.Pointer(&units[0])), len(units)*2)
+	}
+	if req.Kind == KindImage && len(req.ImagePNG) > 0 {
+		if img, _, decErr := image.Decode(bytes.NewReader(req.ImagePNG)); decErr == nil {
+			dib = EncodeDIB(img)
+		} else if req.FilePath == "" {
+			return decErr
 		}
-		if err := setGlobalBytesLocked(cfUnicodeText, buf); err != nil {
+	}
+	if req.Kind != KindText && req.FilePath != "" {
+		if files, err = encodeHDROP(req.FilePath); err != nil {
 			return err
 		}
+	}
+	if len(text)+len(dib)+len(files) == 0 {
+		return errors.New("win32: no clipboard content available")
+	}
+	if req.Concealed && (m.cfExclude == 0 || m.cfNoHistory == 0) {
+		return errors.New("win32: private clipboard format unavailable")
+	}
 
-	case KindImage:
-		if len(req.ImagePNG) > 0 {
-			m.guard.MarkWritten(KindImage, req.ImagePNG)
-			if m.cfPNG != 0 {
-				_ = setGlobalBytesLocked(m.cfPNG, req.ImagePNG)
-			}
-			if img, _, err := image.Decode(bytes.NewReader(req.ImagePNG)); err == nil {
-				dib := EncodeDIB(img)
-				if err := setGlobalBytesLocked(cfDIB, dib); err != nil {
-					return err
-				}
-			}
-		}
-		if req.FilePath != "" {
-			m.guard.MarkWrittenFile(KindImage, req.FilePath)
-			_ = setHDROPLocked([]string{req.FilePath})
-		}
-
-	case KindVideo, KindFile:
-		if req.FilePath != "" {
-			m.guard.MarkWrittenFile(req.Kind, req.FilePath)
-			if err := setHDROPLocked([]string{req.FilePath}); err != nil {
+	if !openClipboardWithRetry(owner) {
+		return errors.New("win32: unable to open clipboard for write")
+	}
+	defer closeClipboard()
+	if ok, _, err := u32.emptyClip.Call(); ok == 0 {
+		return fmt.Errorf("win32: EmptyClipboard failed: %w", err)
+	}
+	if req.Concealed {
+		for _, f := range [2]uint32{m.cfExclude, m.cfNoHistory} {
+			if err := setGlobalBytesLocked(f, make([]byte, 4)); err != nil {
 				return err
 			}
-		} else if req.Text != "" {
-			m.guard.MarkWritten(KindText, []byte(req.Text))
-			u16, _ := windows.UTF16FromString(req.Text)
-			buf := make([]byte, len(u16)*2)
-			for i, v := range u16 {
-				binary.LittleEndian.PutUint16(buf[i*2:], v)
-			}
-			_ = setGlobalBytesLocked(cfUnicodeText, buf)
 		}
 	}
-
-	if req.Concealed {
-		zero := []byte{0, 0, 0, 0}
-		if m.cfExclude != 0 {
-			_ = setGlobalBytesLocked(m.cfExclude, zero)
+	if len(text) > 0 {
+		if err := setGlobalBytesLocked(cfUnicodeText, text); err != nil {
+			return err
 		}
-		if m.cfNoHistory != 0 {
-			_ = setGlobalBytesLocked(m.cfNoHistory, zero)
+		m.guard.MarkWritten(KindText, []byte(req.Text))
+	}
+	if len(dib) > 0 {
+		if m.cfPNG != 0 && bytes.HasPrefix(req.ImagePNG, []byte("\x89PNG\r\n\x1a\n")) {
+			_ = setGlobalBytesLocked(m.cfPNG, req.ImagePNG)
+		}
+		if err := setGlobalBytesLocked(cfDIB, dib); err != nil {
+			return err
+		}
+		m.guard.MarkWritten(KindImage, req.ImagePNG)
+	}
+	if len(files) > 0 {
+		if err := setGlobalBytesLocked(cfHDROP, files); err != nil && len(dib) == 0 {
+			return err
+		}
+		if len(dib) == 0 {
+			m.guard.MarkWrittenFile(req.Kind, req.FilePath)
 		}
 	}
-
 	m.mu.Lock()
-	m.lastSeq = getClipboardSequenceNumber()
+	m.lastSeq = getClipboardSeq()
 	m.mu.Unlock()
 	return nil
 }
 
+// Win32 clipboard ownership is thread-affine; pin OS thread across Open/Close.
 func openClipboardWithRetry(hwnd uintptr) bool {
-	for i := 0; i < 8; i++ {
-		ret, _, _ := procOpenClipboard.Call(hwnd)
-		if ret != 0 {
+	for range 8 {
+		runtime.LockOSThread()
+		if ret, _, _ := u32.openClip.Call(hwnd); ret != 0 {
 			return true
 		}
+		runtime.UnlockOSThread()
 		time.Sleep(15 * time.Millisecond)
 	}
 	return false
 }
 
-func isFormatAvailable(format uint32) bool {
-	ret, _, _ := procIsClipboardFormatAvailable.Call(uintptr(format))
+func closeClipboard() { u32.closeClip.Call(); runtime.UnlockOSThread() }
+func isFmtAvail(format uint32) bool {
+	ret, _, _ := u32.isFmtAvail.Call(uintptr(format))
 	return ret != 0
 }
+func getClipboardSeq() uint32 { ret, _, _ := u32.getSeq.Call(); return uint32(ret) }
 
 func registerClipboardFormat(name string) uint32 {
 	ptr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return 0
 	}
-	ret, _, _ := procRegisterClipboardFormatW.Call(uintptr(unsafe.Pointer(ptr)))
-	return uint32(ret)
-}
-
-func getClipboardSequenceNumber() uint32 {
-	ret, _, _ := procGetClipboardSequenceNumber.Call()
+	ret, _, _ := u32.registerFmt.Call(uintptr(unsafe.Pointer(ptr)))
 	return uint32(ret)
 }
 
 func readGlobalBytesLocked(format uint32) []byte {
-	h, _, _ := procGetClipboardData.Call(uintptr(format))
+	h, _, _ := u32.getClipData.Call(uintptr(format))
 	if h == 0 {
 		return nil
 	}
-	size, _, _ := procGlobalSize.Call(h)
+	size, _, _ := k32.gSize.Call(h)
 	if size == 0 || size > MaxVideoBytes {
 		return nil
 	}
-	ptr, _, _ := procGlobalLock.Call(h)
+	ptr, _, _ := k32.gLock.Call(h)
 	if ptr == 0 {
 		return nil
 	}
-	defer procGlobalUnlock.Call(h)
-	src := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), size)
+	defer k32.gUnlock.Call(h)
 	out := make([]byte, size)
-	copy(out, src)
+	procMoveMemory.Call(uintptr(unsafe.Pointer(&out[0])), ptr, size)
 	return out
 }
 
@@ -527,16 +440,11 @@ func readUnicodeTextLocked() string {
 	if len(raw) < 2 {
 		return ""
 	}
-	n := len(raw) / 2
-	u16 := make([]uint16, n)
-	for i := 0; i < n; i++ {
-		u16[i] = binary.LittleEndian.Uint16(raw[i*2:])
-	}
-	return strings.TrimRight(windows.UTF16ToString(u16), "\x00")
+	return windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Pointer(&raw[0])), len(raw)/2))
 }
 
 func readHDROPLocked() []string {
-	h, _, _ := procGetClipboardData.Call(uintptr(cfHDROP))
+	h, _, _ := u32.getClipData.Call(uintptr(cfHDROP))
 	if h == 0 {
 		return nil
 	}
@@ -545,7 +453,7 @@ func readHDROPLocked() []string {
 		return nil
 	}
 	paths := make([]string, 0, count)
-	for i := uintptr(0); i < count; i++ {
+	for i := range count {
 		length, _, _ := procDragQueryFileW.Call(h, i, 0, 0)
 		if length == 0 || length > 32768 {
 			continue
@@ -563,48 +471,33 @@ func setGlobalBytesLocked(format uint32, data []byte) error {
 	if len(data) == 0 {
 		return nil
 	}
-	h, _, err := procGlobalAlloc.Call(gmemMoveable|gmemZeroInit, uintptr(len(data)))
+	h, _, err := k32.gAlloc.Call(gmemMoveable|gmemZeroInit, uintptr(len(data)))
 	if h == 0 {
 		return fmt.Errorf("win32: GlobalAlloc failed: %w", err)
 	}
-	ptr, _, lockErr := procGlobalLock.Call(h)
+	ptr, _, lockErr := k32.gLock.Call(h)
 	if ptr == 0 {
-		procGlobalFree.Call(h)
+		k32.gFree.Call(h)
 		return fmt.Errorf("win32: GlobalLock failed: %w", lockErr)
 	}
-	dst := unsafe.Slice((*byte)(unsafe.Pointer(ptr)), len(data))
-	copy(dst, data)
-	procGlobalUnlock.Call(h)
-
-	ret, _, setErr := procSetClipboardData.Call(uintptr(format), h)
-	if ret == 0 {
-		procGlobalFree.Call(h)
+	procMoveMemory.Call(ptr, uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+	k32.gUnlock.Call(h)
+	if ret, _, setErr := u32.setClipData.Call(uintptr(format), h); ret == 0 {
+		k32.gFree.Call(h)
 		return fmt.Errorf("win32: SetClipboardData(%d) failed: %w", format, setErr)
 	}
 	return nil
 }
 
-func setHDROPLocked(paths []string) error {
+func encodeHDROP(path string) ([]byte, error) {
+	units, err := windows.UTF16FromString(path)
+	if err != nil {
+		return nil, err
+	}
 	hdrSize := int(unsafe.Sizeof(dropFilesHeader{}))
-	var utf16Payload []uint16
-	for _, p := range paths {
-		u, err := windows.UTF16FromString(p)
-		if err != nil {
-			return err
-		}
-		utf16Payload = append(utf16Payload, u...)
-	}
-	utf16Payload = append(utf16Payload, 0) // double NUL terminator
-
-	totalBytes := hdrSize + len(utf16Payload)*2
-	buf := make([]byte, totalBytes)
-	hdr := dropFilesHeader{
-		PFiles: uint32(hdrSize),
-		FWide:  1,
-	}
-	copy(buf[:hdrSize], unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), hdrSize))
-	for i, v := range utf16Payload {
-		binary.LittleEndian.PutUint16(buf[hdrSize+i*2:], v)
-	}
-	return setGlobalBytesLocked(cfHDROP, buf)
+	buf := make([]byte, hdrSize+(len(units)+1)*2)
+	hdr := dropFilesHeader{PFiles: uint32(hdrSize), FWide: 1}
+	copy(buf, unsafe.Slice((*byte)(unsafe.Pointer(&hdr)), hdrSize))
+	copy(buf[hdrSize:], unsafe.Slice((*byte)(unsafe.Pointer(&units[0])), len(units)*2))
+	return buf, nil
 }

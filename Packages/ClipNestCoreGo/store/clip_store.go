@@ -1,12 +1,14 @@
 package store
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"math"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -15,26 +17,11 @@ import (
 )
 
 const (
-	// DefaultMaxUnpinnedItems matches Swift FileClipStore default maxUnpinnedItems.
 	DefaultMaxUnpinnedItems = 200
-
-	// CrossDeviceDedupWindow is the symmetric time window within which items
-	// sharing a ContentHash across any devices are collapsed into one canonical item.
-	CrossDeviceDedupWindow = 30 * time.Second
-
-	// TombstoneRetention matches Swift ClipStoreDefaults.tombstoneRetention (7 days).
-	TombstoneRetention = 7 * 24 * time.Hour
+	CrossDeviceDedupWindow  = 30 * time.Second
+	TombstoneRetention      = 7 * 24 * time.Hour
 )
 
-// DeviceSummary describes a known origin device present in the ClipStore.
-type DeviceSummary struct {
-	DeviceID   string    `json:"deviceID"`
-	DeviceName string    `json:"deviceName"`
-	ItemCount  int       `json:"itemCount"`
-	LastSeenAt time.Time `json:"lastSeenAt"`
-}
-
-// UpsertStatus describes the result of a ClipStore.Upsert call.
 type UpsertStatus int
 
 const (
@@ -43,356 +30,461 @@ const (
 	UpsertIgnoredDuplicate
 )
 
-// UpsertOutcome pairs the UpsertStatus with the resulting/existing ClipItem.
-type UpsertOutcome struct {
-	Status UpsertStatus
-	Item   model.ClipItem
+type (
+	DeviceSummary struct {
+		DeviceID   string    `json:"deviceID"`
+		DeviceName string    `json:"deviceName"`
+		ItemCount  int       `json:"itemCount"`
+		LastSeenAt time.Time `json:"lastSeenAt"`
+	}
+	UpsertOutcome struct {
+		Status UpsertStatus
+		Item   model.ClipItem
+	}
+	ClipStore interface {
+		Upsert(item model.ClipItem) (UpsertOutcome, error)
+		UpdateLocalMedia(id, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error)
+		AttachLocalMedia(expected model.ClipItem, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error)
+		List(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error)
+		ListFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error)
+		ListDevices() ([]DeviceSummary, error)
+		Item(id string, includeDeleted bool) (*model.ClipItem, error)
+		TogglePin(id string) (*model.ClipItem, error)
+		Delete(id string) error
+		PruneExpired(now time.Time, maxUnpinnedItems int) error
+	}
+	baseStore struct {
+		mu               *sync.Mutex
+		path             string
+		maxUnpinnedItems int
+		items            []model.ClipItem
+		clock            model.HybridLogicalClock
+		lastFile         os.FileInfo
+		loaded           bool
+	}
+	MemoryClipStore  struct{ baseStore }
+	FileClipStore    struct{ baseStore }
+	PreferencesStore struct {
+		mu   sync.Mutex
+		path string
+	}
+)
+
+var historyFileLocks sync.Map
+
+func NewMemoryClipStore(initial ...model.ClipItem) *MemoryClipStore {
+	s := &MemoryClipStore{baseStore{mu: &sync.Mutex{}, loaded: true}}
+	s.resetItems(initial)
+	return s
 }
 
-// ClipStore is the persistence interface for ClipNest clipboard history.
-type ClipStore interface {
-	Upsert(item model.ClipItem) (UpsertOutcome, error)
-	UpdateLocalMedia(id string, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error)
-	AttachLocalMedia(expected model.ClipItem, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error)
-	List(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error)
-	ListFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error)
-	ListDevices() ([]DeviceSummary, error)
-	Item(id string, includeDeleted bool) (*model.ClipItem, error)
-	TogglePin(id string) (*model.ClipItem, error)
-	Delete(id string) error
-	PruneExpired(now time.Time, maxUnpinnedItems int) error
+func NewFileClipStore(path string, maxUnpinnedItems int) *FileClipStore {
+	if abs, err := filepath.Abs(path); err == nil {
+		path = abs
+	}
+	lock, _ := historyFileLocks.LoadOrStore(path, &sync.Mutex{})
+	return &FileClipStore{baseStore{mu: lock.(*sync.Mutex), path: path, maxUnpinnedItems: model.If(maxUnpinnedItems <= 0, DefaultMaxUnpinnedItems, maxUnpinnedItems)}}
 }
 
-// clipHistory holds the in-memory sorted, deduplicated history matching Swift ClipHistory.
-type clipHistory struct {
-	items []model.ClipItem
-	clock model.HybridLogicalClock
+func runStore[T any](s *baseStore, fn func(time.Time) (T, bool)) (T, error) {
+	var zero T
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.path != "" {
+		if err := s.reloadLocked(); err != nil {
+			return zero, err
+		}
+	}
+	res, changed := fn(time.Now().UTC())
+	if !changed || s.path == "" {
+		return res, nil
+	}
+	payload, err := json.Marshal(s.items)
+	if err == nil {
+		err = model.WriteFileAtomic(s.path, payload, 0o600)
+	}
+	if err != nil {
+		s.loaded, s.lastFile = false, nil
+		return zero, err
+	}
+	if s.lastFile, err = os.Stat(s.path); err != nil {
+		s.loaded = false
+	}
+	return res, nil
 }
 
-func newClipHistory(initial []model.ClipItem) *clipHistory {
-	byID := make(map[string]int, len(initial))
-	unique := make([]model.ClipItem, 0, len(initial))
+func (s *baseStore) reloadLocked() error {
+	info, err := os.Stat(s.path)
+	if errors.Is(err, os.ErrNotExist) {
+		if !s.loaded || s.lastFile != nil {
+			s.resetItems(nil)
+			s.lastFile = nil
+		}
+		return nil
+	}
+	if err != nil || (s.loaded && model.SameFileStat(s.lastFile, info)) {
+		return err
+	}
+	data, err := os.ReadFile(s.path)
+	if err != nil {
+		return err
+	}
+	var items []model.ClipItem
+	if len(bytes.TrimSpace(data)) > 0 {
+		if err := json.Unmarshal(data, &items); err != nil {
+			return err
+		}
+	}
+	s.resetItems(items)
+	s.lastFile = info
+	return nil
+}
+
+func (s *baseStore) resetItems(initial []model.ClipItem) {
+	byID, unique := make(map[string]int, len(initial)), make([]model.ClipItem, 0, len(initial))
 	for _, raw := range initial {
 		item := raw.Clone()
 		if !item.IsDeleted() && item.Text != nil && model.IsExcludedSecretText(*item.Text) {
 			continue
 		}
-		key := strings.ToLower(item.ID)
-		if idx, ok := byID[key]; ok {
-			if isNewerItem(item, unique[idx]) {
+		if key := strings.ToLower(item.ID); byID[key] > 0 {
+			if idx := byID[key] - 1; isNewerItem(item, unique[idx]) {
 				unique[idx] = preserveOrigin(unique[idx], item)
 			}
 		} else {
-			byID[key] = len(unique)
 			unique = append(unique, item)
+			byID[key] = len(unique)
 		}
 	}
 	sortItems(unique)
-	return &clipHistory{
-		items: unique,
-		clock: model.NewHybridLogicalClock("go-store"),
-	}
+	s.items, s.clock, s.loaded = unique, model.NewHybridLogicalClock("go-store"), true
 }
 
-func (h *clipHistory) upsert(item model.ClipItem, now time.Time) UpsertOutcome {
-	cloned := item.Clone()
-	if !cloned.IsDeleted() && !cloned.CanUseContent(now) {
-		return UpsertOutcome{Status: UpsertIgnoredDuplicate, Item: cloned}
-	}
+func (s *baseStore) indexByID(id string) int {
+	return slices.IndexFunc(s.items, func(it model.ClipItem) bool { return strings.EqualFold(it.ID, id) })
+}
 
-	if cloned.HLCTimestamp != nil && *cloned.HLCTimestamp != "" {
-		h.clock.Receive(*cloned.HLCTimestamp, now)
+func (s *baseStore) nextHLC(prev *string, now time.Time) string {
+	if h := model.Deref(prev); h != "" {
+		s.clock.Receive(h, now)
 	}
+	return s.clock.Tick(now)
+}
 
-	existingIdx := -1
-	for i := range h.items {
-		if strings.EqualFold(h.items[i].ID, cloned.ID) {
-			existingIdx = i
-			break
+func (s *baseStore) putAt(idx int, item model.ClipItem) {
+	if idx >= 0 {
+		s.items[idx] = item
+	} else {
+		s.items = append(s.items, item)
+	}
+	sortItems(s.items)
+}
+
+func (s *baseStore) Upsert(item model.ClipItem) (UpsertOutcome, error) {
+	if !item.IsDeleted() && !item.CanUseContent(time.Now().UTC()) {
+		return UpsertOutcome{UpsertIgnoredDuplicate, item.Clone()}, nil
+	}
+	return runStore(s, func(now time.Time) (UpsertOutcome, bool) {
+		out := s.upsertLocked(item, now)
+		if out.Status == UpsertIgnoredDuplicate {
+			return out, false
 		}
+		if s.maxUnpinnedItems > 0 {
+			s.pruneLocked(now, s.maxUnpinnedItems)
+		}
+		return out, true
+	})
+}
+
+func (s *baseStore) upsertLocked(item model.ClipItem, now time.Time) UpsertOutcome {
+	cloned := item.Clone()
+	if h := model.Deref(cloned.HLCTimestamp); h != "" {
+		s.clock.Receive(h, now)
 	}
-	if existingIdx >= 0 && (h.items[existingIdx].IsDeleted() || !isExpired(h.items[existingIdx], now)) {
-		existing := h.items[existingIdx]
+	existingIdx := s.indexByID(cloned.ID)
+	if existingIdx >= 0 && (s.items[existingIdx].IsDeleted() || !isExpired(s.items[existingIdx], now)) {
+		existing := s.items[existingIdx]
 		if !isNewerItem(cloned, existing) {
-			return UpsertOutcome{Status: UpsertIgnoredDuplicate, Item: existing.Clone()}
+			return UpsertOutcome{UpsertIgnoredDuplicate, existing.Clone()}
 		}
 		merged := preserveOrigin(existing, cloned)
-		h.items[existingIdx] = merged
+		s.putAt(existingIdx, merged)
 		if merged.IsDeleted() {
-			h.purgeEchoesCoveredByTombstone(merged)
+			s.purgeEchoesLocked(merged)
 		}
-		sortItems(h.items)
-		return UpsertOutcome{Status: UpsertUpdated, Item: merged.Clone()}
+		return UpsertOutcome{UpsertUpdated, merged.Clone()}
 	}
-
-	// Persist tombstones for unknown IDs so out-of-order older items cannot resurrect them,
-	// and purge any pre-deletion cross-device echoes already stored within the 30s window.
 	if cloned.IsDeleted() {
-		if existingIdx >= 0 {
-			h.items[existingIdx] = cloned
-		} else {
-			h.items = append(h.items, cloned)
-		}
-		h.purgeEchoesCoveredByTombstone(cloned)
-		sortItems(h.items)
-		return UpsertOutcome{Status: UpsertInserted, Item: cloned.Clone()}
+		s.putAt(existingIdx, cloned)
+		s.purgeEchoesLocked(cloned)
+		return UpsertOutcome{UpsertInserted, cloned.Clone()}
 	}
-
-	// Reject late-arriving pre-deletion echoes covered by an already-persisted tombstone.
-	for i := range h.items {
-		if isSuppressedByTombstone(cloned, h.items[i]) {
-			return UpsertOutcome{Status: UpsertIgnoredDuplicate, Item: h.items[i].Clone()}
+	recentIdx, latestIdx := -1, -1
+	for i, cur := range s.items {
+		if isSuppressedByTombstone(cloned, cur) {
+			return UpsertOutcome{UpsertIgnoredDuplicate, cur.Clone()}
 		}
-	}
-
-	// Cross-device & same-device dedup within 30 seconds by ContentHash.
-	// Pick the canonical earliest matching active item so merges are order-independent.
-	recentIdx := -1
-	for i := range h.items {
-		cur := h.items[i]
 		if cur.IsDeleted() || isExpired(cur, now) {
 			continue
 		}
 		if strings.EqualFold(cur.ContentHash, cloned.ContentHash) &&
-			math.Abs(cur.CreatedAt.Time.Sub(cloned.CreatedAt.Time).Seconds()) < CrossDeviceDedupWindow.Seconds() {
-			if recentIdx < 0 || isEarlierCanonical(cur, h.items[recentIdx]) {
-				recentIdx = i
-			}
+			math.Abs(cur.CreatedAt.Time.Sub(cloned.CreatedAt.Time).Seconds()) < CrossDeviceDedupWindow.Seconds() &&
+			(recentIdx < 0 || isEarlierCanonical(cur, s.items[recentIdx])) {
+			recentIdx = i
 		}
-	}
-	if recentIdx >= 0 {
-		existing := h.items[recentIdx]
-		merged, changed := resolveCanonicalDuplicate(cloned, existing)
-		if changed {
-			h.items[recentIdx] = merged
-			sortItems(h.items)
-			return UpsertOutcome{Status: UpsertUpdated, Item: merged.Clone()}
-		}
-		return UpsertOutcome{Status: UpsertIgnoredDuplicate, Item: existing.Clone()}
-	}
-
-	// Same-origin consecutive top-of-history dedup (> 30s cold re-capture) without breaking cross-device associativity.
-	latestIdx := -1
-	for i := range h.items {
-		cur := h.items[i]
-		if cur.IsDeleted() || isExpired(cur, now) {
-			continue
-		}
-		if latestIdx < 0 || cur.CreatedAt.Time.After(h.items[latestIdx].CreatedAt.Time) ||
-			(cur.CreatedAt.Time.Equal(h.items[latestIdx].CreatedAt.Time) && isEarlierCanonical(cur, h.items[latestIdx])) {
+		if latestIdx < 0 || cur.CreatedAt.Time.After(s.items[latestIdx].CreatedAt.Time) ||
+			(cur.CreatedAt.Time.Equal(s.items[latestIdx].CreatedAt.Time) && isEarlierCanonical(cur, s.items[latestIdx])) {
 			latestIdx = i
 		}
 	}
+	if recentIdx >= 0 {
+		if merged, changed := resolveCanonicalDuplicate(cloned, s.items[recentIdx]); changed {
+			s.putAt(recentIdx, merged)
+			return UpsertOutcome{UpsertUpdated, merged.Clone()}
+		}
+		return UpsertOutcome{UpsertIgnoredDuplicate, s.items[recentIdx].Clone()}
+	}
 	if latestIdx >= 0 {
-		latest := h.items[latestIdx]
-		if strings.TrimSpace(latest.OriginDeviceID) != "" &&
-			latest.OriginDeviceID == cloned.OriginDeviceID &&
-			!cloned.CreatedAt.Time.Before(latest.CreatedAt.Time) &&
-			strings.EqualFold(latest.ContentHash, cloned.ContentHash) {
-			return UpsertOutcome{Status: UpsertIgnoredDuplicate, Item: latest.Clone()}
+		if l := s.items[latestIdx]; strings.TrimSpace(l.OriginDeviceID) != "" && l.OriginDeviceID == cloned.OriginDeviceID &&
+			!cloned.CreatedAt.Time.Before(l.CreatedAt.Time) && strings.EqualFold(l.ContentHash, cloned.ContentHash) {
+			return UpsertOutcome{UpsertIgnoredDuplicate, l.Clone()}
 		}
 	}
-
-	if existingIdx >= 0 {
-		h.items[existingIdx] = cloned
-	} else {
-		h.items = append(h.items, cloned)
-	}
-	sortItems(h.items)
-	return UpsertOutcome{Status: UpsertInserted, Item: cloned.Clone()}
+	s.putAt(existingIdx, cloned)
+	return UpsertOutcome{UpsertInserted, cloned.Clone()}
 }
 
-func (h *clipHistory) purgeEchoesCoveredByTombstone(tombstone model.ClipItem) {
-	if !tombstone.IsDeleted() || strings.TrimSpace(tombstone.ContentHash) == "" {
-		return
-	}
-	kept := h.items[:0]
-	for _, candidate := range h.items {
-		if !strings.EqualFold(candidate.ID, tombstone.ID) && isSuppressedByTombstone(candidate, tombstone) {
-			continue
-		}
-		kept = append(kept, candidate)
-	}
-	h.items = kept
+func (s *baseStore) UpdateLocalMedia(id, name string, size int) (*model.ClipItem, error) {
+	return s.setMedia(id, nil, name, size)
+}
+func (s *baseStore) AttachLocalMedia(exp model.ClipItem, name string, size int) (*model.ClipItem, error) {
+	return s.setMedia(exp.ID, &exp, name, size)
 }
 
-func isSuppressedByTombstone(activeItem, tombstone model.ClipItem) bool {
-	if activeItem.IsDeleted() || tombstone.DeletedAt == nil || strings.TrimSpace(tombstone.ContentHash) == "" {
-		return false
-	}
-	if !strings.EqualFold(activeItem.ContentHash, tombstone.ContentHash) {
-		return false
-	}
-	if math.Abs(activeItem.CreatedAt.Time.Sub(tombstone.CreatedAt.Time).Seconds()) >= CrossDeviceDedupWindow.Seconds() {
-		return false
-	}
-	return !activeItem.CreatedAt.Time.After(tombstone.DeletedAt.Time)
-}
-
-func (h *clipHistory) item(id string, includeDeleted bool, now time.Time) *model.ClipItem {
-	for i := range h.items {
-		if strings.EqualFold(h.items[i].ID, id) {
-			cur := h.items[i]
-			if !includeDeleted && (cur.IsDeleted() || isExpired(cur, now)) {
-				return nil
-			}
-			out := cur.Clone()
-			return &out
+func (s *baseStore) setMedia(id string, expected *model.ClipItem, name string, size int) (*model.ClipItem, error) {
+	return runStore(s, func(now time.Time) (*model.ClipItem, bool) {
+		i := s.indexByID(id)
+		if i < 0 {
+			return nil, false
 		}
-	}
-	return nil
-}
-
-func (h *clipHistory) updateLocalMedia(id, localMediaFileName string, mediaByteSize int, now time.Time) *model.ClipItem {
-	for i := range h.items {
-		if strings.EqualFold(h.items[i].ID, id) && !h.items[i].IsDeleted() && !isExpired(h.items[i], now) {
-			name := localMediaFileName
-			size := mediaByteSize
-			h.items[i].LocalMediaFileName = &name
-			h.items[i].MediaByteSize = &size
-			h.items[i].UpdatedAt = model.NewTimestamp(now)
-			out := h.items[i].Clone()
-			return &out
+		cur := &s.items[i]
+		if cur.IsDeleted() || isExpired(*cur, now) || (expected != nil &&
+			(cur.Kind != expected.Kind || !strings.EqualFold(cur.ContentHash, expected.ContentHash) ||
+				cur.LocalMediaFileName != nil || !cur.CanUseContent(now))) {
+			return nil, false
 		}
-	}
-	return nil
-}
-
-func (h *clipHistory) attachLocalMedia(expected model.ClipItem, localMediaFileName string, mediaByteSize int, now time.Time) *model.ClipItem {
-	for i := range h.items {
-		cur := &h.items[i]
-		if !strings.EqualFold(cur.ID, expected.ID) {
-			continue
-		}
-		if cur.IsDeleted() || cur.Kind != expected.Kind || !strings.EqualFold(cur.ContentHash, expected.ContentHash) ||
-			cur.LocalMediaFileName != nil || !cur.CanUseContent(now) {
-			return nil
-		}
-		name := localMediaFileName
-		size := mediaByteSize
-		cur.LocalMediaFileName = &name
-		cur.MediaByteSize = &size
-		cur.UpdatedAt = model.NewTimestamp(now)
+		cur.LocalMediaFileName, cur.MediaByteSize, cur.UpdatedAt = &name, &size, model.NewTimestamp(now)
 		out := cur.Clone()
-		return &out
-	}
-	return nil
-}
-
-func (h *clipHistory) listFiltered(limit int, query string, pinnedOnly bool, originDeviceID string, now time.Time) []model.ClipItem {
-	needle := strings.ToLower(strings.TrimSpace(query))
-	deviceFilter := strings.TrimSpace(originDeviceID)
-	out := make([]model.ClipItem, 0, len(h.items))
-	for i := range h.items {
-		item := h.items[i]
-		if pinnedOnly && !item.IsPinned {
-			break // pinned items are always sorted first
-		}
-		if item.IsDeleted() || !item.CanUseContent(now) {
-			continue
-		}
-		if deviceFilter != "" && !strings.EqualFold(strings.TrimSpace(item.OriginDeviceID), deviceFilter) {
-			continue
-		}
-		if needle != "" && !matchesQuery(item, needle) {
-			continue
-		}
-		out = append(out, item.Clone())
-		if limit > 0 && len(out) >= limit {
-			break
-		}
-	}
-	return out
-}
-
-func (h *clipHistory) listDevices(now time.Time) []DeviceSummary {
-	byID := make(map[string]*DeviceSummary)
-	for i := range h.items {
-		item := h.items[i]
-		if item.IsDeleted() || !item.CanUseContent(now) {
-			continue
-		}
-		devID := strings.TrimSpace(item.OriginDeviceID)
-		if devID == "" {
-			continue
-		}
-		key := strings.ToLower(devID)
-		seenAt := item.CreatedAt.Time.UTC()
-		if existing, ok := byID[key]; ok {
-			existing.ItemCount++
-			if seenAt.After(existing.LastSeenAt) {
-				existing.LastSeenAt = seenAt
-				if name := strings.TrimSpace(item.OriginDeviceName); name != "" {
-					existing.DeviceName = name
-				}
-			} else if existing.DeviceName == "" && strings.TrimSpace(item.OriginDeviceName) != "" {
-				existing.DeviceName = strings.TrimSpace(item.OriginDeviceName)
-			}
-		} else {
-			name := strings.TrimSpace(item.OriginDeviceName)
-			if name == "" {
-				name = devID
-			}
-			byID[key] = &DeviceSummary{
-				DeviceID:   devID,
-				DeviceName: name,
-				ItemCount:  1,
-				LastSeenAt: seenAt,
-			}
-		}
-	}
-	out := make([]DeviceSummary, 0, len(byID))
-	for _, s := range byID {
-		out = append(out, *s)
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if !out[i].LastSeenAt.Equal(out[j].LastSeenAt) {
-			return out[i].LastSeenAt.After(out[j].LastSeenAt)
-		}
-		return out[i].DeviceID < out[j].DeviceID
+		return &out, true
 	})
-	return out
 }
 
-func isNewerItem(candidate, existing model.ClipItem) bool {
-	if candidate.HLCTimestamp != nil && *candidate.HLCTimestamp != "" &&
-		existing.HLCTimestamp != nil && *existing.HLCTimestamp != "" {
-		cmp := model.CompareHLCTimestamps(*candidate.HLCTimestamp, *existing.HLCTimestamp)
-		if cmp > 0 {
-			return true
+func (s *baseStore) List(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error) {
+	return s.ListFiltered(limit, query, pinnedOnly, "")
+}
+
+func (s *baseStore) ListFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error) {
+	return runStore(s, func(now time.Time) ([]model.ClipItem, bool) {
+		needle, devFilter := strings.ToLower(strings.TrimSpace(query)), strings.TrimSpace(originDeviceID)
+		out := make([]model.ClipItem, 0, len(s.items))
+		for _, it := range s.items {
+			if pinnedOnly && !it.IsPinned {
+				break
+			}
+			if it.IsDeleted() || !it.CanUseContent(now) ||
+				(devFilter != "" && !strings.EqualFold(strings.TrimSpace(it.OriginDeviceID), devFilter)) ||
+				(needle != "" && !matchesQuery(it, needle)) {
+				continue
+			}
+			out = append(out, it.Clone())
+			if limit > 0 && len(out) >= limit {
+				break
+			}
 		}
-		if cmp < 0 {
-			return false
+		return out, false
+	})
+}
+
+func (s *baseStore) LatestActiveItem() (*model.ClipItem, error) {
+	return runStore(s, func(now time.Time) (*model.ClipItem, bool) {
+		var best *model.ClipItem
+		for i := range s.items {
+			it := &s.items[i]
+			if it.IsDeleted() || !it.CanUseContent(now) {
+				continue
+			}
+			if best == nil || it.CreatedAt.After(best.CreatedAt.Time) {
+				best = it
+			}
+			if !it.IsPinned {
+				break
+			}
 		}
-		if candidate.IsDeleted() != existing.IsDeleted() {
-			return candidate.IsDeleted()
+		if best == nil {
+			return nil, false
 		}
-		if candidate.IsPinned != existing.IsPinned {
-			return candidate.IsPinned
+		cp := best.Clone()
+		return &cp, false
+	})
+}
+
+func (s *baseStore) ListDevices() ([]DeviceSummary, error) {
+	return runStore(s, func(now time.Time) ([]DeviceSummary, bool) {
+		byID := map[string]*DeviceSummary{}
+		for _, it := range s.items {
+			devID := strings.TrimSpace(it.OriginDeviceID)
+			if it.IsDeleted() || !it.CanUseContent(now) || devID == "" {
+				continue
+			}
+			key, seenAt, name := strings.ToLower(devID), it.CreatedAt.Time.UTC(), strings.TrimSpace(it.OriginDeviceName)
+			if cur, ok := byID[key]; ok {
+				cur.ItemCount++
+				if seenAt.After(cur.LastSeenAt) {
+					cur.LastSeenAt, cur.DeviceName = seenAt, cmp.Or(name, cur.DeviceName)
+				} else if cur.DeviceName == "" {
+					cur.DeviceName = name
+				}
+			} else {
+				byID[key] = &DeviceSummary{devID, cmp.Or(name, devID), 1, seenAt}
+			}
 		}
-		return false
+		out := make([]DeviceSummary, 0, len(byID))
+		for _, d := range byID {
+			out = append(out, *d)
+		}
+		slices.SortFunc(out, func(a, b DeviceSummary) int {
+			return cmp.Or(b.LastSeenAt.Compare(a.LastSeenAt), cmp.Compare(a.DeviceID, b.DeviceID))
+		})
+		return out, false
+	})
+}
+
+func (s *baseStore) Item(id string, includeDeleted bool) (*model.ClipItem, error) {
+	return runStore(s, func(now time.Time) (*model.ClipItem, bool) {
+		i := s.indexByID(id)
+		if i < 0 || (!includeDeleted && (s.items[i].IsDeleted() || isExpired(s.items[i], now))) {
+			return nil, false
+		}
+		out := s.items[i].Clone()
+		return &out, false
+	})
+}
+
+func (s *baseStore) TogglePin(id string) (*model.ClipItem, error) {
+	return runStore(s, func(now time.Time) (*model.ClipItem, bool) {
+		i := s.indexByID(id)
+		if i < 0 || s.items[i].IsDeleted() || isExpired(s.items[i], now) {
+			return nil, false
+		}
+		it := &s.items[i]
+		hlc := s.nextHLC(it.HLCTimestamp, now)
+		it.IsPinned, it.UpdatedAt, it.HLCTimestamp = !it.IsPinned, model.Timestamp{Time: model.MonotonicUpdatedAt(it.UpdatedAt.Time, now)}, &hlc
+		updated := it.Clone()
+		sortItems(s.items)
+		if s.maxUnpinnedItems > 0 && !updated.IsPinned {
+			s.pruneLocked(now, s.maxUnpinnedItems)
+		}
+		return &updated, true
+	})
+}
+
+func (s *baseStore) Delete(id string) error {
+	_, err := runStore(s, func(now time.Time) (struct{}, bool) {
+		i := s.indexByID(id)
+		if i < 0 || s.items[i].IsDeleted() {
+			return struct{}{}, false
+		}
+		tomb := MakeTombstone(s.items[i], now, s.nextHLC(s.items[i].HLCTimestamp, now))
+		s.putAt(i, tomb)
+		s.purgeEchoesLocked(tomb)
+		return struct{}{}, true
+	})
+	return err
+}
+
+func (s *baseStore) PruneExpired(now time.Time, maxUnpinned int) error {
+	_, err := runStore(s, func(time.Time) (struct{}, bool) { return struct{}{}, s.pruneLocked(now, maxUnpinned) })
+	return err
+}
+
+func (s *baseStore) purgeEchoesLocked(tomb model.ClipItem) {
+	if tomb.IsDeleted() && strings.TrimSpace(tomb.ContentHash) != "" {
+		s.items = slices.DeleteFunc(s.items, func(c model.ClipItem) bool {
+			return !strings.EqualFold(c.ID, tomb.ID) && isSuppressedByTombstone(c, tomb)
+		})
 	}
-	if candidate.UpdatedAt.Time.After(existing.UpdatedAt.Time) {
-		return true
+}
+
+func (s *baseStore) pruneLocked(now time.Time, maxUnpinned int) bool {
+	maxUnpinned = max(maxUnpinned, 0)
+	kept, unpinned, changed := make([]model.ClipItem, 0, len(s.items)), 0, false
+	for _, it := range s.items {
+		if (it.IsDeleted() && now.Sub(it.DeletedAt.Time) >= TombstoneRetention) || (!it.IsDeleted() && isExpired(it, now)) {
+			changed = true
+			continue
+		}
+		if !it.IsDeleted() && !it.IsPinned {
+			if unpinned++; unpinned > maxUnpinned {
+				changed = true
+				continue
+			}
+		}
+		kept = append(kept, it)
 	}
-	if candidate.UpdatedAt.Time.Before(existing.UpdatedAt.Time) {
-		return false
+	if changed {
+		s.items = kept
 	}
-	if candidate.IsDeleted() != existing.IsDeleted() {
-		return candidate.IsDeleted()
+	return changed
+}
+
+func MakeTombstone(base model.ClipItem, now time.Time, hlc string) model.ClipItem {
+	delTS, t := model.Timestamp{Time: now.UTC()}, base.Clone()
+	t.Text, t.PayloadData, t.ThumbnailData, t.LocalMediaFileName, t.RemoteBlobID, t.ExpiresAt = nil, nil, nil, nil, nil, nil
+	t.IsPinned, t.Tags, t.DeletedAt = false, []string{}, &delTS
+	t.UpdatedAt, t.HLCTimestamp = model.Timestamp{Time: model.MonotonicUpdatedAt(base.UpdatedAt.Time, now)}, &hlc
+	return t
+}
+
+func isSuppressedByTombstone(active, tomb model.ClipItem) bool {
+	return !active.IsDeleted() && tomb.DeletedAt != nil && strings.TrimSpace(tomb.ContentHash) != "" &&
+		strings.EqualFold(active.ContentHash, tomb.ContentHash) &&
+		math.Abs(active.CreatedAt.Time.Sub(tomb.CreatedAt.Time).Seconds()) < CrossDeviceDedupWindow.Seconds() &&
+		!active.CreatedAt.Time.After(tomb.DeletedAt.Time)
+}
+
+func isNewerItem(cand, exist model.ClipItem) bool {
+	ch, eh := model.Deref(cand.HLCTimestamp), model.Deref(exist.HLCTimestamp)
+	if ch != "" && eh != "" {
+		if c := model.CompareHLCTimestamps(ch, eh); c != 0 {
+			return c > 0
+		}
+	} else {
+		if c := cand.UpdatedAt.Time.Compare(exist.UpdatedAt.Time); c != 0 {
+			return c > 0
+		}
+		if cand.IsDeleted() != exist.IsDeleted() {
+			return cand.IsDeleted()
+		}
+		if (ch != "") != (eh != "") {
+			return ch != ""
+		}
 	}
-	candHasHLC := candidate.HLCTimestamp != nil && *candidate.HLCTimestamp != ""
-	existHasHLC := existing.HLCTimestamp != nil && *existing.HLCTimestamp != ""
-	if candHasHLC && !existHasHLC {
-		return true
+	return model.If(cand.IsDeleted() != exist.IsDeleted(), cand.IsDeleted(), cand.IsPinned && !exist.IsPinned)
+}
+
+func fillMissingMedia(dst *model.ClipItem, src model.ClipItem) {
+	if dst.LocalMediaFileName == nil {
+		dst.LocalMediaFileName = model.ClonePtr(src.LocalMediaFileName)
 	}
-	if !candHasHLC && existHasHLC {
-		return false
+	if dst.MediaByteSize == nil {
+		dst.MediaByteSize = model.ClonePtr(src.MediaByteSize)
 	}
-	if candidate.IsPinned != existing.IsPinned {
-		return candidate.IsPinned
+	if dst.RemoteBlobID == nil {
+		dst.RemoteBlobID = model.ClonePtr(src.RemoteBlobID)
 	}
-	return false
+	if len(dst.ThumbnailData) == 0 && len(src.ThumbnailData) > 0 {
+		dst.ThumbnailData = bytes.Clone(src.ThumbnailData)
+	}
 }
 
 func preserveOrigin(existing, incoming model.ClipItem) model.ClipItem {
@@ -400,98 +492,38 @@ func preserveOrigin(existing, incoming model.ClipItem) model.ClipItem {
 		return incoming
 	}
 	merged := incoming.Clone()
-	if strings.TrimSpace(existing.OriginDeviceID) != "" {
-		merged.OriginDeviceID = existing.OriginDeviceID
-	}
-	if strings.TrimSpace(existing.OriginDeviceName) != "" {
-		merged.OriginDeviceName = existing.OriginDeviceName
-	}
+	merged.OriginDeviceID = model.If(strings.TrimSpace(existing.OriginDeviceID) != "", existing.OriginDeviceID, merged.OriginDeviceID)
+	merged.OriginDeviceName = model.If(strings.TrimSpace(existing.OriginDeviceName) != "", existing.OriginDeviceName, merged.OriginDeviceName)
 	if !merged.IsDeleted() && strings.EqualFold(existing.ContentHash, merged.ContentHash) {
-		if merged.LocalMediaFileName == nil && existing.LocalMediaFileName != nil {
-			v := *existing.LocalMediaFileName
-			merged.LocalMediaFileName = &v
-		}
-		if merged.MediaByteSize == nil && existing.MediaByteSize != nil {
-			v := *existing.MediaByteSize
-			merged.MediaByteSize = &v
-		}
-		if merged.RemoteBlobID == nil && existing.RemoteBlobID != nil {
-			v := *existing.RemoteBlobID
-			merged.RemoteBlobID = &v
-		}
-		if len(merged.ThumbnailData) == 0 && len(existing.ThumbnailData) > 0 {
-			merged.ThumbnailData = append([]byte(nil), existing.ThumbnailData...)
-		}
-		if merged.Kind == model.KindImage &&
-			(merged.Text == nil || strings.TrimSpace(*merged.Text) == "") &&
-			existing.Text != nil && strings.TrimSpace(*existing.Text) != "" {
-			v := *existing.Text
-			merged.Text = &v
+		fillMissingMedia(&merged, existing)
+		if merged.Kind == model.KindImage && strings.TrimSpace(model.Deref(merged.Text)) == "" && strings.TrimSpace(model.Deref(existing.Text)) != "" {
+			merged.Text = model.ClonePtr(existing.Text)
 		}
 	}
 	return merged
 }
 
-func isEarlierCanonical(candidate, existing model.ClipItem) bool {
-	if candidate.CreatedAt.Time.Before(existing.CreatedAt.Time) {
-		return true
+func isEarlierCanonical(cand, exist model.ClipItem) bool {
+	if c := cand.CreatedAt.Time.Compare(exist.CreatedAt.Time); c != 0 {
+		return c < 0
 	}
-	if candidate.CreatedAt.Time.After(existing.CreatedAt.Time) {
-		return false
+	if co, eo := strings.TrimSpace(cand.OriginDeviceID), strings.TrimSpace(exist.OriginDeviceID); co != eo {
+		return co != "" && (eo == "" || co < eo)
 	}
-	candOrigin := strings.TrimSpace(candidate.OriginDeviceID)
-	existOrigin := strings.TrimSpace(existing.OriginDeviceID)
-	if candOrigin != existOrigin {
-		if candOrigin == "" {
-			return false
-		}
-		if existOrigin == "" {
-			return true
-		}
-		return candOrigin < existOrigin
-	}
-	return strings.ToLower(candidate.ID) < strings.ToLower(existing.ID)
-}
-
-func mergeCanonicalDuplicate(winner, loser model.ClipItem) model.ClipItem {
-	merged := winner.Clone()
-	if strings.TrimSpace(merged.OriginDeviceID) == "" && strings.TrimSpace(loser.OriginDeviceID) != "" {
-		merged.OriginDeviceID = loser.OriginDeviceID
-	}
-	if strings.TrimSpace(merged.OriginDeviceName) == "" && strings.TrimSpace(loser.OriginDeviceName) != "" {
-		merged.OriginDeviceName = loser.OriginDeviceName
-	}
-	merged.IsPinned = winner.IsPinned || loser.IsPinned
-	if merged.LocalMediaFileName == nil && loser.LocalMediaFileName != nil {
-		v := *loser.LocalMediaFileName
-		merged.LocalMediaFileName = &v
-	}
-	if merged.RemoteBlobID == nil && loser.RemoteBlobID != nil {
-		v := *loser.RemoteBlobID
-		merged.RemoteBlobID = &v
-	}
-	if merged.MediaByteSize == nil && loser.MediaByteSize != nil {
-		v := *loser.MediaByteSize
-		merged.MediaByteSize = &v
-	}
-	if len(merged.ThumbnailData) == 0 && len(loser.ThumbnailData) > 0 {
-		merged.ThumbnailData = append([]byte(nil), loser.ThumbnailData...)
-	}
-	if len(merged.Tags) == 0 && len(loser.Tags) > 0 {
-		merged.Tags = append([]string(nil), loser.Tags...)
-	}
-	return merged
+	return strings.ToLower(cand.ID) < strings.ToLower(exist.ID)
 }
 
 func resolveCanonicalDuplicate(incoming, existing model.ClipItem) (model.ClipItem, bool) {
 	incomingWins := isEarlierCanonical(incoming, existing)
-	var winner, loser model.ClipItem
-	if incomingWins {
-		winner, loser = incoming, existing
-	} else {
-		winner, loser = existing, incoming
+	winner, loser := model.If(incomingWins, incoming, existing), model.If(incomingWins, existing, incoming)
+	merged := winner.Clone()
+	merged.OriginDeviceID = model.If(strings.TrimSpace(merged.OriginDeviceID) == "" && strings.TrimSpace(loser.OriginDeviceID) != "", loser.OriginDeviceID, merged.OriginDeviceID)
+	merged.OriginDeviceName = model.If(strings.TrimSpace(merged.OriginDeviceName) == "" && strings.TrimSpace(loser.OriginDeviceName) != "", loser.OriginDeviceName, merged.OriginDeviceName)
+	merged.IsPinned = winner.IsPinned || loser.IsPinned
+	fillMissingMedia(&merged, loser)
+	if len(merged.Tags) == 0 && len(loser.Tags) > 0 {
+		merged.Tags = slices.Clone(loser.Tags)
 	}
-	merged := mergeCanonicalDuplicate(winner, loser)
 	if incomingWins || !equalMergedMetadata(merged, existing) {
 		return merged, true
 	}
@@ -499,475 +531,48 @@ func resolveCanonicalDuplicate(incoming, existing model.ClipItem) (model.ClipIte
 }
 
 func equalMergedMetadata(a, b model.ClipItem) bool {
-	if !strings.EqualFold(a.ID, b.ID) ||
-		a.OriginDeviceID != b.OriginDeviceID ||
-		a.OriginDeviceName != b.OriginDeviceName ||
-		a.IsPinned != b.IsPinned ||
-		!a.CreatedAt.Time.Equal(b.CreatedAt.Time) {
-		return false
-	}
-	if !equalStringPtr(a.LocalMediaFileName, b.LocalMediaFileName) ||
-		!equalStringPtr(a.RemoteBlobID, b.RemoteBlobID) ||
-		!equalIntPtr(a.MediaByteSize, b.MediaByteSize) {
-		return false
-	}
-	if len(a.ThumbnailData) != len(b.ThumbnailData) {
-		return false
-	}
-	for i := range a.ThumbnailData {
-		if a.ThumbnailData[i] != b.ThumbnailData[i] {
-			return false
-		}
-	}
-	if len(a.Tags) != len(b.Tags) {
-		return false
-	}
-	for i := range a.Tags {
-		if a.Tags[i] != b.Tags[i] {
-			return false
-		}
-	}
-	return true
+	return strings.EqualFold(a.ID, b.ID) &&
+		a.OriginDeviceID == b.OriginDeviceID && a.OriginDeviceName == b.OriginDeviceName &&
+		a.IsPinned == b.IsPinned && a.CreatedAt.Time.Equal(b.CreatedAt.Time) &&
+		equalPtr(a.LocalMediaFileName, b.LocalMediaFileName) && equalPtr(a.RemoteBlobID, b.RemoteBlobID) &&
+		equalPtr(a.MediaByteSize, b.MediaByteSize) && bytes.Equal(a.ThumbnailData, b.ThumbnailData) && slices.Equal(a.Tags, b.Tags)
 }
 
-func equalStringPtr(a, b *string) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
-func equalIntPtr(a, b *int) bool {
-	if a == nil && b == nil {
-		return true
-	}
-	if a == nil || b == nil {
-		return false
-	}
-	return *a == *b
-}
-
-func (h *clipHistory) togglePin(id string, now time.Time) *model.ClipItem {
-	for i := range h.items {
-		if strings.EqualFold(h.items[i].ID, id) && !h.items[i].IsDeleted() && !isExpired(h.items[i], now) {
-			if h.items[i].HLCTimestamp != nil && *h.items[i].HLCTimestamp != "" {
-				h.clock.Receive(*h.items[i].HLCTimestamp, now)
-			}
-			h.items[i].IsPinned = !h.items[i].IsPinned
-			nextUpdated := now.UTC()
-			minUpdated := h.items[i].UpdatedAt.Time.Add(time.Millisecond)
-			if minUpdated.After(nextUpdated) {
-				nextUpdated = minUpdated
-			}
-			h.items[i].UpdatedAt = model.Timestamp{Time: nextUpdated}
-			hlc := h.clock.Tick(now)
-			h.items[i].HLCTimestamp = &hlc
-			updated := h.items[i].Clone()
-			sortItems(h.items)
-			return &updated
-		}
-	}
-	return nil
-}
-
-func (h *clipHistory) delete(id string, now time.Time) bool {
-	for i := range h.items {
-		if strings.EqualFold(h.items[i].ID, id) {
-			existing := h.items[i]
-			if existing.IsDeleted() {
-				return false
-			}
-			if existing.HLCTimestamp != nil && *existing.HLCTimestamp != "" {
-				h.clock.Receive(*existing.HLCTimestamp, now)
-			}
-			freshHLC := h.clock.Tick(now)
-			delTS := model.Timestamp{Time: now.UTC()}
-			nextUpdated := now.UTC()
-			minUpdated := existing.UpdatedAt.Time.Add(time.Millisecond)
-			if minUpdated.After(nextUpdated) {
-				nextUpdated = minUpdated
-			}
-			tombstone := existing.Clone()
-			tombstone.Text = nil
-			tombstone.PayloadData = nil
-			tombstone.ThumbnailData = nil
-			tombstone.LocalMediaFileName = nil
-			tombstone.RemoteBlobID = nil
-			tombstone.IsPinned = false
-			tombstone.Tags = []string{}
-			tombstone.ExpiresAt = nil
-			tombstone.DeletedAt = &delTS
-			tombstone.UpdatedAt = model.Timestamp{Time: nextUpdated}
-			tombstone.HLCTimestamp = &freshHLC
-			h.items[i] = tombstone
-			sortItems(h.items)
-			return true
-		}
-	}
-	return false
-}
-
-func (h *clipHistory) pruneExpired(now time.Time, maxUnpinned int) bool {
-	if maxUnpinned < 0 {
-		maxUnpinned = 0
-	}
-	kept := make([]model.ClipItem, 0, len(h.items))
-	unpinned := 0
-	changed := false
-	for _, item := range h.items {
-		if item.IsDeleted() {
-			if now.Sub(item.DeletedAt.Time) >= TombstoneRetention {
-				changed = true
-				continue
-			}
-			kept = append(kept, item)
-			continue
-		}
-		if isExpired(item, now) {
-			changed = true
-			continue
-		}
-		if !item.IsPinned {
-			unpinned++
-			if unpinned > maxUnpinned {
-				changed = true
-				continue
-			}
-		}
-		kept = append(kept, item)
-	}
-	if changed {
-		h.items = kept
-	}
-	return changed
-}
+func equalPtr[T comparable](a, b *T) bool { return a == b || (a != nil && b != nil && *a == *b) }
 
 func sortItems(items []model.ClipItem) {
-	sort.SliceStable(items, func(i, j int) bool {
-		if items[i].IsPinned != items[j].IsPinned {
-			return items[i].IsPinned
-		}
-		return items[i].CreatedAt.Time.After(items[j].CreatedAt.Time)
+	slices.SortStableFunc(items, func(a, b model.ClipItem) int {
+		return cmp.Or(model.If(a.IsPinned == b.IsPinned, 0, model.If(a.IsPinned, -1, 1)), b.CreatedAt.Time.Compare(a.CreatedAt.Time))
 	})
 }
 
-func isExpired(item model.ClipItem, now time.Time) bool {
-	return item.ExpiresAt != nil && !item.ExpiresAt.Time.After(now)
+func isExpired(it model.ClipItem, now time.Time) bool {
+	return it.ExpiresAt != nil && !it.ExpiresAt.Time.After(now)
 }
 
-func matchesQuery(item model.ClipItem, needle string) bool {
-	if item.Text != nil && strings.Contains(strings.ToLower(*item.Text), needle) {
-		return true
-	}
-	for _, tag := range item.Tags {
-		if strings.Contains(strings.ToLower(tag), needle) {
-			return true
-		}
-	}
-	return strings.Contains(strings.ToLower(item.OriginDeviceName), needle)
+func matchesQuery(it model.ClipItem, needle string) bool {
+	return strings.Contains(strings.ToLower(model.Deref(it.MediaFileName)), needle) ||
+		strings.Contains(strings.ToLower(model.Deref(it.Text)), needle) ||
+		strings.Contains(strings.ToLower(it.OriginDeviceName), needle) ||
+		slices.ContainsFunc(it.Tags, func(t string) bool { return strings.Contains(strings.ToLower(t), needle) })
 }
 
-// MemoryClipStore is a thread-safe in-memory ClipStore.
-type MemoryClipStore struct {
-	mu      sync.RWMutex
-	history *clipHistory
-}
+func NewPreferencesStore(path string) *PreferencesStore { return &PreferencesStore{path: path} }
 
-// NewMemoryClipStore creates an in-memory ClipStore with optional initial items.
-func NewMemoryClipStore(initial ...model.ClipItem) *MemoryClipStore {
-	return &MemoryClipStore{history: newClipHistory(initial)}
-}
-
-func (s *MemoryClipStore) Upsert(item model.ClipItem) (UpsertOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.history.upsert(item, time.Now().UTC()), nil
-}
-
-func (s *MemoryClipStore) UpdateLocalMedia(id, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.history.updateLocalMedia(id, localMediaFileName, mediaByteSize, time.Now().UTC()), nil
-}
-
-func (s *MemoryClipStore) AttachLocalMedia(expected model.ClipItem, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.history.attachLocalMedia(expected, localMediaFileName, mediaByteSize, time.Now().UTC()), nil
-}
-
-func (s *MemoryClipStore) List(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error) {
-	return s.ListFiltered(limit, query, pinnedOnly, "")
-}
-
-func (s *MemoryClipStore) ListFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.history.listFiltered(limit, query, pinnedOnly, originDeviceID, time.Now().UTC()), nil
-}
-
-func (s *MemoryClipStore) ListDevices() ([]DeviceSummary, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.history.listDevices(time.Now().UTC()), nil
-}
-
-func (s *MemoryClipStore) Item(id string, includeDeleted bool) (*model.ClipItem, error) {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.history.item(id, includeDeleted, time.Now().UTC()), nil
-}
-
-func (s *MemoryClipStore) TogglePin(id string) (*model.ClipItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.history.togglePin(id, time.Now().UTC()), nil
-}
-
-func (s *MemoryClipStore) Delete(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.history.delete(id, time.Now().UTC())
-	return nil
-}
-
-func (s *MemoryClipStore) PruneExpired(now time.Time, maxUnpinnedItems int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.history.pruneExpired(now, maxUnpinnedItems)
-	return nil
-}
-
-// FileClipStore is a thread-safe, atomic JSON file-backed ClipStore (`clips-v1.json`).
-type FileClipStore struct {
-	mu               sync.Mutex
-	path             string
-	maxUnpinnedItems int
-	history          *clipHistory
-	loaded           bool
-	lastModTime      time.Time
-	lastSize         int64
-}
-
-// NewFileClipStore constructs a FileClipStore at path. If maxUnpinnedItems <= 0, DefaultMaxUnpinnedItems is used.
-func NewFileClipStore(path string, maxUnpinnedItems int) *FileClipStore {
-	if maxUnpinnedItems <= 0 {
-		maxUnpinnedItems = DefaultMaxUnpinnedItems
-	}
-	return &FileClipStore{
-		path:             path,
-		maxUnpinnedItems: maxUnpinnedItems,
-		history:          newClipHistory(nil),
-	}
-}
-
-func (s *FileClipStore) Upsert(item model.ClipItem) (UpsertOutcome, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return UpsertOutcome{}, err
-	}
-	now := time.Now().UTC()
-	outcome := s.history.upsert(item, now)
-	if outcome.Status == UpsertIgnoredDuplicate {
-		return outcome, nil
-	}
-	s.history.pruneExpired(now, s.maxUnpinnedItems)
-	if err := s.persistLocked(); err != nil {
-		return UpsertOutcome{}, err
-	}
-	return outcome, nil
-}
-
-func (s *FileClipStore) UpdateLocalMedia(id, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return nil, err
-	}
-	updated := s.history.updateLocalMedia(id, localMediaFileName, mediaByteSize, time.Now().UTC())
-	if updated == nil {
-		return nil, nil
-	}
-	if err := s.persistLocked(); err != nil {
-		return nil, err
-	}
-	return updated, nil
-}
-
-func (s *FileClipStore) AttachLocalMedia(expected model.ClipItem, localMediaFileName string, mediaByteSize int) (*model.ClipItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return nil, err
-	}
-	updated := s.history.attachLocalMedia(expected, localMediaFileName, mediaByteSize, time.Now().UTC())
-	if updated == nil {
-		return nil, nil
-	}
-	if err := s.persistLocked(); err != nil {
-		return nil, err
-	}
-	return updated, nil
-}
-
-func (s *FileClipStore) List(limit int, query string, pinnedOnly bool) ([]model.ClipItem, error) {
-	return s.ListFiltered(limit, query, pinnedOnly, "")
-}
-
-func (s *FileClipStore) ListFiltered(limit int, query string, pinnedOnly bool, originDeviceID string) ([]model.ClipItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return nil, err
-	}
-	return s.history.listFiltered(limit, query, pinnedOnly, originDeviceID, time.Now().UTC()), nil
-}
-
-func (s *FileClipStore) ListDevices() ([]DeviceSummary, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return nil, err
-	}
-	return s.history.listDevices(time.Now().UTC()), nil
-}
-
-func (s *FileClipStore) Item(id string, includeDeleted bool) (*model.ClipItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return nil, err
-	}
-	return s.history.item(id, includeDeleted, time.Now().UTC()), nil
-}
-
-func (s *FileClipStore) TogglePin(id string) (*model.ClipItem, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return nil, err
-	}
-	updated := s.history.togglePin(id, time.Now().UTC())
-	if updated == nil {
-		return nil, nil
-	}
-	if err := s.persistLocked(); err != nil {
-		return nil, err
-	}
-	return updated, nil
-}
-
-func (s *FileClipStore) Delete(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return err
-	}
-	if !s.history.delete(id, time.Now().UTC()) {
-		return nil
-	}
-	return s.persistLocked()
-}
-
-func (s *FileClipStore) PruneExpired(now time.Time, maxUnpinnedItems int) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if err := s.reloadIfChangedLocked(); err != nil {
-		return err
-	}
-	if !s.history.pruneExpired(now, maxUnpinnedItems) {
-		return nil
-	}
-	return s.persistLocked()
-}
-
-func (s *FileClipStore) reloadIfChangedLocked() error {
-	info, err := os.Stat(s.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			s.history = newClipHistory(nil)
-			s.loaded = true
-			s.lastModTime = time.Time{}
-			s.lastSize = 0
-			return nil
-		}
-		return err
-	}
-	if s.loaded && info.ModTime().Equal(s.lastModTime) && info.Size() == s.lastSize {
-		return nil
-	}
-	data, err := os.ReadFile(s.path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			s.history = newClipHistory(nil)
-			s.loaded = true
-			return nil
-		}
-		return err
-	}
-	var items []model.ClipItem
-	if len(strings.TrimSpace(string(data))) > 0 {
-		if err := json.Unmarshal(data, &items); err != nil {
-			return err
-		}
-	}
-	s.history = newClipHistory(items)
-	s.loaded = true
-	s.lastModTime = info.ModTime()
-	s.lastSize = info.Size()
-	return nil
-}
-
-func (s *FileClipStore) persistLocked() error {
-	payload, err := json.Marshal(s.history.items)
-	if err != nil {
-		return err
-	}
-	if err := writeFileAtomic(s.path, payload, 0o600); err != nil {
-		return err
-	}
-	if info, err := os.Stat(s.path); err == nil {
-		s.lastModTime = info.ModTime()
-		s.lastSize = info.Size()
-	}
-	s.loaded = true
-	return nil
-}
-
-// PreferencesStore persists model.SyncPreferences atomically as JSON.
-type PreferencesStore struct {
-	mu   sync.Mutex
-	path string
-}
-
-// NewPreferencesStore constructs a PreferencesStore at path.
-func NewPreferencesStore(path string) *PreferencesStore {
-	return &PreferencesStore{path: path}
-}
-
-// Load reads SyncPreferences from disk, returning DefaultSyncPreferences if missing.
 func (p *PreferencesStore) Load() (model.SyncPreferences, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	prefs := model.DefaultSyncPreferences()
 	data, err := os.ReadFile(p.path)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return model.DefaultSyncPreferences(), nil
-		}
-		return model.DefaultSyncPreferences(), err
+		return prefs, model.If(errors.Is(err, os.ErrNotExist), nil, err)
 	}
-	prefs := model.DefaultSyncPreferences()
 	if err := json.Unmarshal(data, &prefs); err != nil {
 		return model.DefaultSyncPreferences(), err
 	}
 	return prefs.Normalized(), nil
 }
 
-// Save writes SyncPreferences atomically to disk.
 func (p *PreferencesStore) Save(prefs model.SyncPreferences) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -975,44 +580,5 @@ func (p *PreferencesStore) Save(prefs model.SyncPreferences) error {
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-	return writeFileAtomic(p.path, data, 0o600)
-}
-
-func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	tmp, err := os.CreateTemp(dir, ".clipnest-tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+	return model.WriteFileAtomic(p.path, append(data, '\n'), 0o600)
 }

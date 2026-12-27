@@ -156,6 +156,21 @@ func TestCoordinatorChannelTogglesFanoutAndUUIDDedup(t *testing.T) {
 		t.Fatalf("expected only relay send after LAN toggle off, got lan=%d relay=%d", lanMock.SentCount(), relayMock.SentCount())
 	}
 
+	if err := sender.SetLANEnabled(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	image := []byte("inline image payload")
+	if _, err := sender.CaptureLocalImage(ctx, image, nil, "capture.jpg", "image/jpeg", nil); err != nil {
+		t.Fatal(err)
+	}
+	lanImage, relayImage := lanMock.Sent()[1], relayMock.Sent()[2]
+	if lanImage.MessageID != relayImage.MessageID || !bytes.Equal(lanImage.Ciphertext, relayImage.Ciphertext) {
+		t.Fatal("expected both channels to use the same sealed image")
+	}
+	if opened, err := c2.Open(lanImage); err != nil || !bytes.Equal(opened.PayloadData, image) {
+		t.Fatalf("inline image round trip failed: %v", err)
+	}
+
 	// Receiver deduplicates identical UUID arriving over both LAN and Relay
 	var receivedCount atomic.Int32
 	receiver, err := New(Config{

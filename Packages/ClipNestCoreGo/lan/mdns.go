@@ -13,15 +13,10 @@ import (
 )
 
 const (
-	// ServiceType matches Swift AppGroupConfig.bonjourServiceType.
-	ServiceType = "_clipnest._tcp"
-	// MDNSDomain is the local multicast DNS domain.
-	MDNSDomain = "local."
-	// ServiceFullName is the FQDN queried/advertised over mDNS.
-	ServiceFullName = "_clipnest._tcp.local."
-	// TXTRoomTagKey matches Swift LANTransport NWTXTRecord(["r": credentials.roomTag]).
-	TXTRoomTagKey = "r"
-	// MDNSMulticastIPv4 is the standard RFC 6762 IPv4 mDNS multicast address.
+	ServiceType       = "_clipnest._tcp"
+	MDNSDomain        = "local."
+	ServiceFullName   = "_clipnest._tcp.local."
+	TXTRoomTagKey     = "r"
 	MDNSMulticastIPv4 = "224.0.0.251:5353"
 
 	dnsTypeA   uint16 = 1
@@ -31,45 +26,34 @@ const (
 	dnsClassIN uint16 = 1
 )
 
-// ServiceName returns the ClipNest Bonjour instance name ("clipnest-<first 8 chars of deviceID>").
 func ServiceName(deviceID string) string {
-	trimmed := strings.TrimSpace(deviceID)
-	if len(trimmed) > 8 {
-		trimmed = trimmed[:8]
+	t := strings.TrimSpace(deviceID)
+	if len(t) > 8 {
+		t = t[:8]
 	}
-	if trimmed == "" {
-		trimmed = "device"
+	if t == "" {
+		t = "device"
 	}
-	return "clipnest-" + trimmed
+	return "clipnest-" + t
 }
 
-// Peer represents a LAN peer discovered via mDNS `_clipnest._tcp`.
 type Peer struct {
-	InstanceName string
-	Host         string
-	Port         uint16
-	V2Port       uint16
-	RoomTag      string
-	Addrs        []net.IP
-	SeenAt       time.Time
+	InstanceName, Host, RoomTag string
+	Port, V2Port                uint16
+	Addrs                       []net.IP
+	SeenAt                      time.Time
 }
 
-// BuildMDNSQuery constructs an RFC 6762 PTR query packet for `_clipnest._tcp.local.`.
 func BuildMDNSQuery(serviceFQDN string) []byte {
 	if serviceFQDN == "" {
 		serviceFQDN = ServiceFullName
 	}
 	buf := make([]byte, 12, 64)
-	// Header: ID=0, Flags=0 (standard query), QDCOUNT=1
 	binary.BigEndian.PutUint16(buf[4:6], 1)
 	buf = appendDNSName(buf, serviceFQDN)
-	buf = binary.BigEndian.AppendUint16(buf, dnsTypePTR)
-	buf = binary.BigEndian.AppendUint16(buf, dnsClassIN)
-	return buf
+	return binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint16(buf, dnsTypePTR), dnsClassIN)
 }
 
-// BuildMDNSAnnouncement constructs an unsolicited RFC 6762 mDNS response advertising
-// `_clipnest._tcp.local.` with PTR, SRV, TXT (`r=<roomTag>`), and optional A records.
 func BuildMDNSAnnouncement(instanceName, host string, port uint16, roomTag string, ipv4s []net.IP, ttlSeconds uint32) []byte {
 	if ttlSeconds == 0 {
 		ttlSeconds = 120
@@ -79,185 +63,119 @@ func BuildMDNSAnnouncement(instanceName, host string, port uint16, roomTag strin
 	if !strings.HasSuffix(strings.ToLower(hostFQDN), ".local.") {
 		hostFQDN = strings.TrimSuffix(hostFQDN, ".") + ".local."
 	}
-
 	var validIPv4 []net.IP
 	for _, ip := range ipv4s {
 		if v4 := ip.To4(); v4 != nil && !v4.IsLoopback() {
 			validIPv4 = append(validIPv4, v4)
 		}
 	}
-
-	anCount := uint16(3 + len(validIPv4))
 	buf := make([]byte, 12, 256)
-	// Header: ID=0, Flags=0x8400 (QR=1, AA=1), ANCOUNT=anCount
 	binary.BigEndian.PutUint16(buf[2:4], 0x8400)
-	binary.BigEndian.PutUint16(buf[6:8], anCount)
-
-	// 1. PTR: _clipnest._tcp.local. -> <instance>.<service>
-	ptrData := appendDNSName(nil, instanceFQDN)
-	buf = appendRR(buf, ServiceFullName, dnsTypePTR, dnsClassIN, ttlSeconds, ptrData)
-
-	// 2. SRV: <instance>.<service> -> priority=0, weight=0, port, target=hostFQDN
-	srvData := make([]byte, 0, 6+len(hostFQDN)+2)
-	srvData = binary.BigEndian.AppendUint16(srvData, 0)
-	srvData = binary.BigEndian.AppendUint16(srvData, 0)
-	srvData = binary.BigEndian.AppendUint16(srvData, port)
-	srvData = appendDNSName(srvData, hostFQDN)
-	buf = appendRR(buf, instanceFQDN, dnsTypeSRV, dnsClassIN|0x8000, ttlSeconds, srvData)
-
-	// 3. TXT: <instance>.<service> -> "r=<roomTag>", "v=2"
-	txtEntries := []string{
-		TXTRoomTagKey + "=" + strings.ToLower(strings.TrimSpace(roomTag)),
-		"v=2",
-	}
-	txtData := make([]byte, 0, 32)
-	for _, entry := range txtEntries {
+	binary.BigEndian.PutUint16(buf[6:8], uint16(3+len(validIPv4)))
+	buf = appendRR(buf, ServiceFullName, dnsTypePTR, dnsClassIN, ttlSeconds, appendDNSName(nil, instanceFQDN))
+	srvData := make([]byte, 6, 6+len(hostFQDN)+2)
+	binary.BigEndian.PutUint16(srvData[4:6], port)
+	buf = appendRR(buf, instanceFQDN, dnsTypeSRV, dnsClassIN|0x8000, ttlSeconds, appendDNSName(srvData, hostFQDN))
+	var txtData []byte
+	for _, entry := range [2]string{TXTRoomTagKey + "=" + strings.ToLower(strings.TrimSpace(roomTag)), "v=2"} {
 		if len(entry) <= 255 {
-			txtData = append(txtData, byte(len(entry)))
-			txtData = append(txtData, []byte(entry)...)
+			txtData = append(append(txtData, byte(len(entry))), entry...)
 		}
 	}
 	buf = appendRR(buf, instanceFQDN, dnsTypeTXT, dnsClassIN|0x8000, ttlSeconds, txtData)
-
-	// 4. A records for local IPv4 addresses
 	for _, ip4 := range validIPv4 {
 		buf = appendRR(buf, hostFQDN, dnsTypeA, dnsClassIN|0x8000, ttlSeconds, ip4)
 	}
-
 	return buf
 }
 
-// ParseMDNSPacket extracts discovered `_clipnest._tcp` peers from a raw mDNS UDP packet.
 func ParseMDNSPacket(pkt []byte, now time.Time) ([]Peer, error) {
 	if len(pkt) < 12 {
 		return nil, errors.New("clipnest/lan: truncated mDNS header")
 	}
 	qdCount := int(binary.BigEndian.Uint16(pkt[4:6]))
-	anCount := int(binary.BigEndian.Uint16(pkt[6:8]))
-	nsCount := int(binary.BigEndian.Uint16(pkt[8:10]))
-	arCount := int(binary.BigEndian.Uint16(pkt[10:12]))
-
+	totalRRs := int(binary.BigEndian.Uint16(pkt[6:8])) + int(binary.BigEndian.Uint16(pkt[8:10])) + int(binary.BigEndian.Uint16(pkt[10:12]))
 	off := 12
-	for i := 0; i < qdCount; i++ {
+	for range qdCount {
 		_, next, err := readDNSName(pkt, off, 0)
 		if err != nil || next+4 > len(pkt) {
 			return nil, errors.New("clipnest/lan: malformed mDNS question")
 		}
 		off = next + 4
 	}
-
 	type srvInfo struct {
 		host string
 		port uint16
 	}
-	ptrs := map[string]struct{}{}
-	srvs := map[string]srvInfo{}
-	txts := map[string]map[string]string{}
-	addrs := map[string][]net.IP{}
-
-	totalRRs := anCount + nsCount + arCount
+	candidates, srvs, txts, addrs := map[string]string{}, map[string]srvInfo{}, map[string]map[string]string{}, map[string][]net.IP{}
+	suffix := "." + ServiceFullName
 	for i := 0; i < totalRRs && off < len(pkt); i++ {
 		name, next, err := readDNSName(pkt, off, 0)
 		if err != nil || next+10 > len(pkt) {
 			break
 		}
-		rrType := binary.BigEndian.Uint16(pkt[next : next+2])
-		rdLen := int(binary.BigEndian.Uint16(pkt[next+8 : next+10]))
-		rdataStart := next + 10
-		rdataEnd := rdataStart + rdLen
-		if rdataEnd > len(pkt) {
+		rrType, rdLen := binary.BigEndian.Uint16(pkt[next:next+2]), int(binary.BigEndian.Uint16(pkt[next+8:next+10]))
+		start, end := next+10, next+10+rdLen
+		if end > len(pkt) {
 			break
 		}
-		off = rdataEnd
-
-		lowerName := strings.ToLower(name)
+		off = end
+		lower := strings.ToLower(name)
 		switch rrType {
 		case dnsTypePTR:
-			if lowerName == ServiceFullName {
-				target, _, err := readDNSName(pkt, rdataStart, 0)
-				if err == nil {
-					ptrs[target] = struct{}{}
+			if lower == ServiceFullName {
+				if target, _, err := readDNSName(pkt, start, 0); err == nil {
+					candidates[strings.ToLower(target)] = target
 				}
 			}
 		case dnsTypeSRV:
 			if rdLen >= 6 {
-				port := binary.BigEndian.Uint16(pkt[rdataStart+4 : rdataStart+6])
-				target, _, err := readDNSName(pkt, rdataStart+6, 0)
-				if err == nil {
-					srvs[lowerName] = srvInfo{host: target, port: port}
+				if target, _, err := readDNSName(pkt, start+6, 0); err == nil {
+					srvs[lower] = srvInfo{target, binary.BigEndian.Uint16(pkt[start+4 : start+6])}
+					if strings.HasSuffix(lower, suffix) && candidates[lower] == "" {
+						candidates[lower] = name
+					}
 				}
 			}
 		case dnsTypeTXT:
-			txts[lowerName] = parseTXTRecord(pkt[rdataStart:rdataEnd])
+			txts[lower] = parseTXTRecord(pkt[start:end])
+			if strings.HasSuffix(lower, suffix) && candidates[lower] == "" {
+				candidates[lower] = name
+			}
 		case dnsTypeA:
 			if rdLen == 4 {
-				ip := make(net.IP, 4)
-				copy(ip, pkt[rdataStart:rdataEnd])
-				addrs[lowerName] = append(addrs[lowerName], ip)
+				addrs[lower] = append(addrs[lower], append(net.IP(nil), pkt[start:end]...))
 			}
 		}
 	}
-
-	// Collect candidate instance FQDNs from PTR, SRV, and TXT entries under _clipnest._tcp.local.
-	candidates := map[string]string{} // lower -> original
-	suffix := "." + ServiceFullName
-	for fqdn := range ptrs {
-		candidates[strings.ToLower(fqdn)] = fqdn
-	}
-	for lower := range srvs {
-		if strings.HasSuffix(lower, suffix) {
-			if _, ok := candidates[lower]; !ok {
-				candidates[lower] = lower
-			}
-		}
-	}
-	for lower := range txts {
-		if strings.HasSuffix(lower, suffix) {
-			if _, ok := candidates[lower]; !ok {
-				candidates[lower] = lower
-			}
-		}
-	}
-
 	peers := make([]Peer, 0, len(candidates))
 	for lower, orig := range candidates {
 		if !strings.HasSuffix(lower, suffix) {
 			continue
 		}
-		instance := orig[:len(orig)-len(suffix)]
-		srv := srvs[lower]
-		txt := txts[lower]
+		srv, txt := srvs[lower], txts[lower]
 		var v2Port uint16
 		if strings.TrimSpace(txt["v"]) == "2" && srv.port > 0 {
 			v2Port = srv.port
-		} else if rawX := strings.TrimSpace(txt["x"]); rawX != "" {
-			if parsed, err := strconv.Atoi(rawX); err == nil && parsed > 0 && parsed <= 65535 {
-				v2Port = uint16(parsed)
-			}
+		} else if parsed, err := strconv.Atoi(strings.TrimSpace(txt["x"])); err == nil && parsed > 0 && parsed <= 65535 {
+			v2Port = uint16(parsed)
 		}
-		peer := Peer{
-			InstanceName: instance,
-			Host:         srv.host,
-			Port:         srv.port,
-			V2Port:       v2Port,
-			RoomTag:      strings.ToLower(txt[TXTRoomTagKey]),
-			SeenAt:       now,
-		}
+		var peerAddrs []net.IP
 		if srv.host != "" {
-			peer.Addrs = append([]net.IP(nil), addrs[strings.ToLower(srv.host)]...)
+			peerAddrs = append([]net.IP(nil), addrs[strings.ToLower(srv.host)]...)
 		}
-		peers = append(peers, peer)
+		peers = append(peers, Peer{
+			InstanceName: orig[:len(orig)-len(suffix)], Host: srv.host, Port: srv.port, V2Port: v2Port,
+			RoomTag: strings.ToLower(txt[TXTRoomTagKey]), Addrs: peerAddrs, SeenAt: now,
+		})
 	}
 	return peers, nil
 }
 
-// MDNSDiscovery browses and optionally advertises `_clipnest._tcp.local.` over IPv4 multicast UDP.
 type MDNSDiscovery struct {
-	LocalInstance string
-	RoomTag       string
-	AdvertisePort uint16
-	HostName      string
-	OnPeer        func(Peer)
+	LocalInstance, RoomTag, HostName string
+	AdvertisePort                    uint16
+	OnPeer                           func(Peer)
 
 	mu     sync.RWMutex
 	peers  map[string]Peer
@@ -266,62 +184,38 @@ type MDNSDiscovery struct {
 	conn   *net.UDPConn
 }
 
-// NewMDNSDiscovery constructs an mDNS discovery helper for `_clipnest._tcp`.
 func NewMDNSDiscovery(deviceID, roomTag string, advertisePort uint16, onPeer func(Peer)) *MDNSDiscovery {
-	host, err := localMDNSHost()
-	if err != nil {
-		host = "clipnest.local."
-	}
 	return &MDNSDiscovery{
-		LocalInstance: ServiceName(deviceID),
-		RoomTag:       strings.ToLower(strings.TrimSpace(roomTag)),
-		AdvertisePort: advertisePort,
-		HostName:      host,
-		OnPeer:        onPeer,
-		peers:         make(map[string]Peer),
+		LocalInstance: ServiceName(deviceID), RoomTag: strings.ToLower(strings.TrimSpace(roomTag)),
+		AdvertisePort: advertisePort, HostName: "clipnest.local.", OnPeer: onPeer, peers: map[string]Peer{},
 	}
 }
 
-// Start joins IPv4 mDNS multicast (224.0.0.251:5353), queries `_clipnest._tcp.local.`,
-// and advertises the local instance if AdvertisePort > 0.
 func (d *MDNSDiscovery) Start(ctx context.Context) error {
 	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.cancel != nil {
-		d.mu.Unlock()
 		return nil
 	}
 	groupAddr, err := net.ResolveUDPAddr("udp4", MDNSMulticastIPv4)
 	if err != nil {
-		d.mu.Unlock()
 		return err
 	}
 	conn, err := net.ListenMulticastUDP("udp4", nil, groupAddr)
 	if err != nil {
-		d.mu.Unlock()
 		return fmt.Errorf("clipnest/lan: listen multicast mDNS: %w", err)
 	}
 	runCtx, cancel := context.WithCancel(ctx)
-	d.conn = conn
-	d.cancel = cancel
-	d.doneCh = make(chan struct{})
-	doneCh := d.doneCh
-	d.mu.Unlock()
-
-	go d.loop(runCtx, conn, groupAddr, doneCh)
+	d.conn, d.cancel, d.doneCh = conn, cancel, make(chan struct{})
+	go d.loop(runCtx, conn, groupAddr, d.doneCh)
 	return nil
 }
 
-// Stop terminates mDNS browsing and closes the multicast socket.
 func (d *MDNSDiscovery) Stop() {
 	d.mu.Lock()
-	cancel := d.cancel
-	conn := d.conn
-	doneCh := d.doneCh
-	d.cancel = nil
-	d.conn = nil
-	d.doneCh = nil
+	cancel, conn, doneCh := d.cancel, d.conn, d.doneCh
+	d.cancel, d.conn, d.doneCh = nil, nil, nil
 	d.mu.Unlock()
-
 	if cancel != nil {
 		cancel()
 	}
@@ -333,7 +227,6 @@ func (d *MDNSDiscovery) Stop() {
 	}
 }
 
-// Peers returns a snapshot of discovered peers matching this room's `r=<lanRoomTag>`.
 func (d *MDNSDiscovery) Peers() []Peer {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -344,26 +237,24 @@ func (d *MDNSDiscovery) Peers() []Peer {
 	return out
 }
 
-// ProcessPacket feeds an mDNS packet into the discovery peer table (exported for unit tests).
 func (d *MDNSDiscovery) ProcessPacket(pkt []byte, now time.Time) []Peer {
 	found, err := ParseMDNSPacket(pkt, now)
 	if err != nil {
 		return nil
 	}
 	var matched []Peer
+	d.mu.Lock()
+	cb := d.OnPeer
 	for _, peer := range found {
-		if strings.EqualFold(peer.InstanceName, d.LocalInstance) {
+		if strings.EqualFold(peer.InstanceName, d.LocalInstance) || (d.RoomTag != "" && !strings.EqualFold(peer.RoomTag, d.RoomTag)) {
 			continue
 		}
-		if d.RoomTag != "" && !strings.EqualFold(peer.RoomTag, d.RoomTag) {
-			continue
-		}
-		d.mu.Lock()
 		d.peers[strings.ToLower(peer.InstanceName)] = peer
-		cb := d.OnPeer
-		d.mu.Unlock()
 		matched = append(matched, peer)
-		if cb != nil {
+	}
+	d.mu.Unlock()
+	if cb != nil {
+		for _, peer := range matched {
 			cb(peer)
 		}
 	}
@@ -372,174 +263,118 @@ func (d *MDNSDiscovery) ProcessPacket(pkt []byte, now time.Time) []Peer {
 
 func (d *MDNSDiscovery) loop(ctx context.Context, conn *net.UDPConn, groupAddr *net.UDPAddr, doneCh chan struct{}) {
 	defer close(doneCh)
+	loopCtx, loopCancel := context.WithCancel(ctx)
+	defer loopCancel()
+	stopClose := context.AfterFunc(loopCtx, func() { _ = conn.Close() })
+	defer stopClose()
 
-	sendQueryAndAnnounce := func() {
+	announce := func() {
 		_, _ = conn.WriteToUDP(BuildMDNSQuery(ServiceFullName), groupAddr)
 		if d.AdvertisePort > 0 && d.RoomTag != "" {
-			pkt := BuildMDNSAnnouncement(d.LocalInstance, d.HostName, d.AdvertisePort, d.RoomTag, localNonLoopbackIPv4s(), 120)
-			_, _ = conn.WriteToUDP(pkt, groupAddr)
+			_, _ = conn.WriteToUDP(BuildMDNSAnnouncement(d.LocalInstance, d.HostName, d.AdvertisePort, d.RoomTag, localNonLoopbackIPv4s(), 120), groupAddr)
 		}
 	}
-
-	sendQueryAndAnnounce()
-
-	stopTick := make(chan struct{})
+	announce()
 	go func() {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
-				_ = conn.Close()
-				return
-			case <-stopTick:
+			case <-loopCtx.Done():
 				return
 			case <-ticker.C:
-				sendQueryAndAnnounce()
+				announce()
 			}
 		}
 	}()
-
-	buf := make([]byte, 4096)
-	for {
+	for buf := make([]byte, 4096); ; {
 		n, _, err := conn.ReadFromUDP(buf)
 		if err != nil {
-			break
+			return
 		}
 		d.ProcessPacket(buf[:n], time.Now().UTC())
 	}
-	close(stopTick)
 }
 
 func appendRR(buf []byte, name string, rrType, rrClass uint16, ttl uint32, rdata []byte) []byte {
-	buf = appendDNSName(buf, name)
-	buf = binary.BigEndian.AppendUint16(buf, rrType)
-	buf = binary.BigEndian.AppendUint16(buf, rrClass)
-	buf = binary.BigEndian.AppendUint32(buf, ttl)
-	buf = binary.BigEndian.AppendUint16(buf, uint16(len(rdata)))
-	buf = append(buf, rdata...)
-	return buf
+	buf = binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint16(appendDNSName(buf, name), rrType), rrClass)
+	buf = binary.BigEndian.AppendUint16(binary.BigEndian.AppendUint32(buf, ttl), uint16(len(rdata)))
+	return append(buf, rdata...)
 }
 
 func appendDNSName(buf []byte, fqdn string) []byte {
-	trimmed := strings.TrimSuffix(fqdn, ".")
-	if trimmed != "" {
+	if trimmed := strings.TrimSuffix(fqdn, "."); trimmed != "" {
 		for _, label := range strings.Split(trimmed, ".") {
-			if len(label) == 0 || len(label) > 63 {
-				continue
+			if len(label) > 0 && len(label) <= 63 {
+				buf = append(append(buf, byte(len(label))), label...)
 			}
-			buf = append(buf, byte(len(label)))
-			buf = append(buf, []byte(label)...)
 		}
 	}
 	return append(buf, 0)
 }
 
-func readDNSName(pkt []byte, offset int, depth int) (string, int, error) {
+func readDNSName(pkt []byte, offset, depth int) (string, int, error) {
 	if depth > 16 || offset < 0 || offset >= len(pkt) {
 		return "", 0, errors.New("invalid DNS name pointer")
 	}
 	var labels []string
-	cur := offset
-	jumped := false
-	nextAfter := offset
-
-	for {
-		if cur >= len(pkt) {
-			return "", 0, errors.New("truncated DNS name")
+	for cur := offset; cur < len(pkt); {
+		n := int(pkt[cur])
+		if n == 0 {
+			return joinDNSLabels(labels), cur + 1, nil
 		}
-		length := int(pkt[cur])
-		if length == 0 {
-			if !jumped {
-				nextAfter = cur + 1
-			}
-			break
-		}
-		if length&0xC0 == 0xC0 {
+		if n&0xC0 == 0xC0 {
 			if cur+1 >= len(pkt) {
 				return "", 0, errors.New("truncated DNS compression pointer")
 			}
-			ptr := int(binary.BigEndian.Uint16(pkt[cur:cur+2]) & 0x3FFF)
-			if !jumped {
-				nextAfter = cur + 2
-				jumped = true
-			}
-			target, _, err := readDNSName(pkt, ptr, depth+1)
+			target, _, err := readDNSName(pkt, int(binary.BigEndian.Uint16(pkt[cur:cur+2])&0x3FFF), depth+1)
 			if err != nil {
 				return "", 0, err
 			}
-			if target != "" {
-				labels = append(labels, strings.TrimSuffix(target, "."))
+			if target = strings.TrimSuffix(target, "."); target != "" {
+				labels = append(labels, target)
 			}
-			break
+			return joinDNSLabels(labels), cur + 2, nil
 		}
-		cur++
-		if cur+length > len(pkt) {
+		if cur+1+n > len(pkt) {
 			return "", 0, errors.New("truncated DNS label")
 		}
-		labels = append(labels, string(pkt[cur:cur+length]))
-		cur += length
-		if !jumped {
-			nextAfter = cur
-		}
+		labels, cur = append(labels, string(pkt[cur+1:cur+1+n])), cur+1+n
 	}
+	return "", 0, errors.New("truncated DNS name")
+}
 
+func joinDNSLabels(labels []string) string {
 	if len(labels) == 0 {
-		return ".", nextAfter, nil
+		return "."
 	}
-	return strings.Join(labels, ".") + ".", nextAfter, nil
+	return strings.Join(labels, ".") + "."
 }
 
 func parseTXTRecord(rdata []byte) map[string]string {
-	out := make(map[string]string)
-	off := 0
-	for off < len(rdata) {
+	out := map[string]string{}
+	for off := 0; off < len(rdata); {
 		n := int(rdata[off])
-		off++
-		if n == 0 || off+n > len(rdata) {
+		if off++; n == 0 || off+n > len(rdata) {
 			break
 		}
-		kv := string(rdata[off : off+n])
+		k, v, _ := strings.Cut(string(rdata[off:off+n]), "=")
+		out[strings.ToLower(k)] = v
 		off += n
-		if idx := strings.IndexByte(kv, '='); idx >= 0 {
-			out[strings.ToLower(kv[:idx])] = kv[idx+1:]
-		} else {
-			out[strings.ToLower(kv)] = ""
-		}
 	}
 	return out
 }
 
-func ensureDot(s string) string {
-	if strings.HasSuffix(s, ".") {
-		return s
-	}
-	return s + "."
-}
-
-func localMDNSHost() (string, error) {
-	// Keep pure-Go stdlib compatible on all platforms.
-	ifaces, err := net.Interfaces()
-	if err != nil || len(ifaces) == 0 {
-		return "clipnest.local.", err
-	}
-	return "clipnest.local.", nil
-}
+func ensureDot(s string) string { return strings.TrimSuffix(s, ".") + "." }
 
 func localNonLoopbackIPv4s() []net.IP {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil
-	}
+	addrs, _ := net.InterfaceAddrs()
 	var out []net.IP
 	for _, a := range addrs {
-		ipNet, ok := a.(*net.IPNet)
-		if !ok {
-			continue
-		}
-		v4 := ipNet.IP.To4()
-		if v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
-			out = append(out, v4)
+		if ipNet, ok := a.(*net.IPNet); ok {
+			if v4 := ipNet.IP.To4(); v4 != nil && !v4.IsLoopback() && !v4.IsLinkLocalUnicast() {
+				out = append(out, v4)
+			}
 		}
 	}
 	return out

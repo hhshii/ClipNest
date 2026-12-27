@@ -11,9 +11,7 @@ import (
 )
 
 const (
-	// HeaderByteCount is the 4-byte big-endian uint32 payload length prefix.
-	HeaderByteCount = 4
-	// DefaultMaxFrameSize is the 20 MiB safety cap for Go LAN frame payloads.
+	HeaderByteCount     = 4
 	DefaultMaxFrameSize = 20 * 1024 * 1024
 )
 
@@ -25,14 +23,23 @@ var (
 	ErrInvalidPayload    = errors.New("clipnest/lan: invalid SyncEnvelope JSON payload")
 )
 
-func effectiveMaxFrameSize(maxFrameSize int) int {
-	if maxFrameSize <= 0 {
+func effectiveMaxFrameSize(n int) int {
+	if n <= 0 {
 		return DefaultMaxFrameSize
 	}
-	return maxFrameSize
+	return n
 }
 
-// EncodeEnvelope serializes a SyncEnvelope to JSON and prepends its 4-byte big-endian length header.
+func checkFrameLen(n, maxFrameSize int) error {
+	if n <= 0 {
+		return ErrEmptyFrame
+	}
+	if limit := effectiveMaxFrameSize(maxFrameSize); n > limit {
+		return fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, n, limit)
+	}
+	return nil
+}
+
 func EncodeEnvelope(env model.SyncEnvelope, maxFrameSize int) ([]byte, error) {
 	payload, err := json.Marshal(env)
 	if err != nil {
@@ -41,14 +48,9 @@ func EncodeEnvelope(env model.SyncEnvelope, maxFrameSize int) ([]byte, error) {
 	return EncodePayload(payload, maxFrameSize)
 }
 
-// EncodePayload prepends the 4-byte big-endian length header to raw payload bytes.
 func EncodePayload(payload []byte, maxFrameSize int) ([]byte, error) {
-	limit := effectiveMaxFrameSize(maxFrameSize)
-	if len(payload) == 0 {
-		return nil, ErrEmptyFrame
-	}
-	if len(payload) > limit {
-		return nil, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, len(payload), limit)
+	if err := checkFrameLen(len(payload), maxFrameSize); err != nil {
+		return nil, err
 	}
 	framed := make([]byte, HeaderByteCount+len(payload))
 	binary.BigEndian.PutUint32(framed[:HeaderByteCount], uint32(len(payload)))
@@ -56,30 +58,17 @@ func EncodePayload(payload []byte, maxFrameSize int) ([]byte, error) {
 	return framed, nil
 }
 
-// DecodeHeader parses and validates the 4-byte big-endian frame length header.
 func DecodeHeader(header []byte, maxFrameSize int) (int, error) {
-	limit := effectiveMaxFrameSize(maxFrameSize)
 	if len(header) != HeaderByteCount {
 		return 0, fmt.Errorf("%w: got %d bytes", ErrIncompleteHeader, len(header))
 	}
-	length := int(binary.BigEndian.Uint32(header))
-	if length <= 0 {
-		return 0, ErrEmptyFrame
-	}
-	if length > limit {
-		return 0, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, length, limit)
-	}
-	return length, nil
+	n := int(binary.BigEndian.Uint32(header))
+	return n, checkFrameLen(n, maxFrameSize)
 }
 
-// DecodePayload decodes a JSON SyncEnvelope payload bounded by maxFrameSize.
 func DecodePayload(payload []byte, maxFrameSize int) (model.SyncEnvelope, error) {
-	limit := effectiveMaxFrameSize(maxFrameSize)
-	if len(payload) == 0 {
-		return model.SyncEnvelope{}, ErrEmptyFrame
-	}
-	if len(payload) > limit {
-		return model.SyncEnvelope{}, fmt.Errorf("%w: %d > %d", ErrFrameTooLarge, len(payload), limit)
+	if err := checkFrameLen(len(payload), maxFrameSize); err != nil {
+		return model.SyncEnvelope{}, err
 	}
 	var env model.SyncEnvelope
 	if err := json.Unmarshal(payload, &env); err != nil {
@@ -91,7 +80,6 @@ func DecodePayload(payload []byte, maxFrameSize int) (model.SyncEnvelope, error)
 	return env, nil
 }
 
-// DecodeFrame decodes a single complete length-prefixed frame.
 func DecodeFrame(frame []byte, maxFrameSize int) (model.SyncEnvelope, error) {
 	if len(frame) < HeaderByteCount {
 		return model.SyncEnvelope{}, fmt.Errorf("%w: got %d bytes", ErrIncompleteHeader, len(frame))
@@ -100,38 +88,32 @@ func DecodeFrame(frame []byte, maxFrameSize int) (model.SyncEnvelope, error) {
 	if err != nil {
 		return model.SyncEnvelope{}, err
 	}
-	avail := len(frame) - HeaderByteCount
-	if avail < bodyLen {
+	if avail := len(frame) - HeaderByteCount; avail < bodyLen {
 		return model.SyncEnvelope{}, fmt.Errorf("%w: expected %d, got %d", ErrIncompletePayload, bodyLen, avail)
 	}
 	return DecodePayload(frame[HeaderByteCount:HeaderByteCount+bodyLen], maxFrameSize)
 }
 
-// ExtractFrames consumes all complete frames from buf, returning decoded envelopes and remaining bytes.
 func ExtractFrames(buf []byte, maxFrameSize int) ([]model.SyncEnvelope, []byte, error) {
-	var envelopes []model.SyncEnvelope
-	offset := 0
-	for len(buf)-offset >= HeaderByteCount {
-		bodyLen, err := DecodeHeader(buf[offset:offset+HeaderByteCount], maxFrameSize)
+	var envs []model.SyncEnvelope
+	off := 0
+	for len(buf)-off >= HeaderByteCount {
+		bodyLen, err := DecodeHeader(buf[off:off+HeaderByteCount], maxFrameSize)
 		if err != nil {
-			return envelopes, buf[offset:], err
+			return envs, buf[off:], err
 		}
-		totalLen := HeaderByteCount + bodyLen
-		if len(buf)-offset < totalLen {
+		if len(buf)-off < HeaderByteCount+bodyLen {
 			break
 		}
-		env, err := DecodePayload(buf[offset+HeaderByteCount:offset+totalLen], maxFrameSize)
+		env, err := DecodePayload(buf[off+HeaderByteCount:off+HeaderByteCount+bodyLen], maxFrameSize)
 		if err != nil {
-			return envelopes, buf[offset:], err
+			return envs, buf[off:], err
 		}
-		envelopes = append(envelopes, env)
-		offset += totalLen
+		envs, off = append(envs, env), off+HeaderByteCount+bodyLen
 	}
-	rem := append([]byte(nil), buf[offset:]...)
-	return envelopes, rem, nil
+	return envs, append([]byte(nil), buf[off:]...), nil
 }
 
-// WriteFrame writes a length-prefixed SyncEnvelope frame to w.
 func WriteFrame(w io.Writer, env model.SyncEnvelope, maxFrameSize int) error {
 	framed, err := EncodeEnvelope(env, maxFrameSize)
 	if err != nil {
@@ -141,13 +123,12 @@ func WriteFrame(w io.Writer, env model.SyncEnvelope, maxFrameSize int) error {
 	return err
 }
 
-// ReadFrame reads a single length-prefixed SyncEnvelope frame from r.
 func ReadFrame(r io.Reader, maxFrameSize int) (model.SyncEnvelope, error) {
-	var header [HeaderByteCount]byte
-	if _, err := io.ReadFull(r, header[:]); err != nil {
+	var hdr [HeaderByteCount]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
 		return model.SyncEnvelope{}, err
 	}
-	bodyLen, err := DecodeHeader(header[:], maxFrameSize)
+	bodyLen, err := DecodeHeader(hdr[:], maxFrameSize)
 	if err != nil {
 		return model.SyncEnvelope{}, err
 	}

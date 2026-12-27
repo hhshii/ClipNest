@@ -14,7 +14,7 @@ import (
 )
 
 type syncConsistencyVectors struct {
-	Version int `json:"version"`
+	Version     int `json:"version"`
 	HashVectors []struct {
 		Name                string  `json:"name"`
 		Kind                string  `json:"kind"`
@@ -221,7 +221,7 @@ func TestSyncConsistencyConvergenceVectorsAcrossAllGoStores(t *testing.T) {
 							t.Fatalf("tag mismatch in %s[%d]: got %v, want %v", ctx, i, got.Tags, exp.Tags)
 						}
 					}
-					if !equalStringPtr(got.RemoteBlobID, exp.RemoteBlobID) {
+					if !equalPtr(got.RemoteBlobID, exp.RemoteBlobID) {
 						t.Fatalf("remoteBlobID mismatch in %s[%d]: got %v, want %v", ctx, i, got.RemoteBlobID, exp.RemoteBlobID)
 					}
 					expCreated := base.Add(time.Duration(exp.CreatedOffsetSec) * time.Second)

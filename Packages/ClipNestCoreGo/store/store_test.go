@@ -73,7 +73,8 @@ func TestFileClipStoreDedupPinExpirySecretExclusionAndConcurrency(t *testing.T) 
 		t.Fatalf("search reload mismatch: %+v err=%v", reloaded, err)
 	}
 
-	// Concurrent upserts remain race-free
+	// Both instances must see updates before performing a read-modify-write.
+	stores := []*FileClipStore{fs, fs2}
 	var wg sync.WaitGroup
 	for i := 0; i < 8; i++ {
 		wg.Add(1)
@@ -81,7 +82,9 @@ func TestFileClipStoreDedupPinExpirySecretExclusionAndConcurrency(t *testing.T) 
 			defer wg.Done()
 			txt := fmt.Sprintf("concurrent-%d", idx)
 			it := model.NewClipItem(model.KindText, &txt, nil, "win-1", "Win")
-			_, _ = fs.Upsert(it)
+			if _, err := stores[idx%2].Upsert(it); err != nil {
+				t.Errorf("concurrent upsert: %v", err)
+			}
 		}(i)
 	}
 	wg.Wait()
@@ -97,8 +100,34 @@ func TestFileClipStoreDedupPinExpirySecretExclusionAndConcurrency(t *testing.T) 
 			unpinned++
 		}
 	}
-	if unpinned > 5 {
-		t.Fatalf("expected <=5 unpinned items after pruning, got %d", unpinned)
+	if unpinned != 5 {
+		t.Fatalf("expected 5 unpinned items after pruning, got %d", unpinned)
+	}
+}
+
+func TestLatestActiveItemSkipsOldPinsAndReturnsACopy(t *testing.T) {
+	fs := NewFileClipStore(filepath.Join(t.TempDir(), "clips.json"), 1)
+	first, second := "old", "fresh"
+	pin := model.NewClipItem(model.KindText, &first, nil, "d", "Desk")
+	pin.CreatedAt = model.NewTimestamp(time.Now().Add(-time.Minute))
+	pin.IsPinned = true
+	fresh := model.NewClipItem(model.KindText, &second, nil, "d", "Desk")
+	for _, item := range []model.ClipItem{pin, fresh} {
+		if _, err := fs.Upsert(item); err != nil {
+			t.Fatal(err)
+		}
+	}
+	latest, err := fs.LatestActiveItem()
+	if err != nil || latest == nil || latest.ID != fresh.ID {
+		t.Fatalf("latest: %v, %v", latest, err)
+	}
+	*latest.Text = "modified"
+	if _, err := fs.TogglePin(pin.ID); err != nil {
+		t.Fatal(err)
+	}
+	list, err := fs.List(0, "", false)
+	if err != nil || len(list) != 1 || *list[0].Text != second {
+		t.Fatalf("history after unpin: %v, %v", list, err)
 	}
 }
 
