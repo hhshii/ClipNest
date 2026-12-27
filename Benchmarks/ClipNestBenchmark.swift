@@ -78,7 +78,12 @@ struct ClipNestBenchmark {
         #if !BASELINE
         let sqliteHistoryURL = directory.appendingPathComponent("history.sqlite")
         let sqliteHistory = try await seedHistory(backend: .sqlite, at: sqliteHistoryURL)
-        print("seeded_history=\(sqliteHistory.count) store=sqlite bytes=\(try Data(contentsOf: sqliteHistoryURL).count) transport=\(transport)")
+        let persistentBytes = try ["", "-wal"].reduce(0) { total, suffix in
+            let path = sqliteHistoryURL.path + suffix
+            guard files.fileExists(atPath: path) else { return total }
+            return total + (try files.attributesOfItem(atPath: path)[.size] as? Int ?? 0)
+        }
+        print("seeded_history=\(sqliteHistory.count) store=sqlite bytes=\(persistentBytes) transport=\(transport)")
         let sqliteMetrics = try await runStorageSuite(
             backend: .sqlite,
             historyURL: sqliteHistoryURL,
@@ -95,6 +100,8 @@ struct ClipNestBenchmark {
         ))
 
         try runCoreComputeMicrobenchmarks(base6416K: base64)
+        try measureTokenSelection()
+        try await measureSearch(historyURL: sqliteHistoryURL, history: sqliteHistory)
         #else
         _ = fileMetrics
         #endif
@@ -195,6 +202,7 @@ struct ClipNestBenchmark {
         try copyStoreFiles(backend: backend, from: historyURL, to: senderURL)
         try copyStoreFiles(backend: backend, from: historyURL, to: receiverURL)
 
+        let setupStart = ContinuousClock.now
         let senderLAN = try lanTransport(deviceID: senderID)
         let receiverLAN = try lanTransport(deviceID: receiverID)
         let (deliveries, receipt) = AsyncStream<(ClipItem, SyncChannelKind)>.makeStream(bufferingPolicy: .bufferingOldest(1))
@@ -232,7 +240,8 @@ struct ClipNestBenchmark {
         }
         let sentItems = try await sender.recentItems(limit: readLimit)
         let receivedItems = try await receiver.recentItems(limit: readLimit)
-        let elapsed = start.duration(to: clock.now)
+        let end = clock.now
+        let elapsed = start.duration(to: end)
         await sender.stop()
         await receiver.stop()
 
@@ -259,7 +268,9 @@ struct ClipNestBenchmark {
 
         let ms = millisecondsValue(elapsed)
         print("\(name) store=\(backend.rawValue) ms=\(formatMs(ms)) captures=1 payload_bytes=\(text.utf8.count) writes=2 delivered=1 " +
-              "recent_calls=2 items=\(sentItems.count + receivedItems.count)")
+              "recent_calls=2 items=\(sentItems.count + receivedItems.count) " +
+              "setup_ms=\(formatMs(millisecondsValue(setupStart.duration(to: start)))) " +
+              "with_setup_ms=\(formatMs(millisecondsValue(setupStart.duration(to: end))))")
         return ms
     }
 
@@ -269,6 +280,8 @@ struct ClipNestBenchmark {
             return try await FileClipStore(fileURL: url).list()
         case .sqlite:
             let store = SQLiteClipStore(databaseURL: url)
+            // Force a separate SQLite connection, even when the process has a matching shared snapshot.
+            _ = try await store.journalMode()
             let items = try await store.list()
             await store.close()
             return items
@@ -305,6 +318,39 @@ struct ClipNestBenchmark {
         let ms = millisecondsValue(elapsed)
         print("\(name) store=\(backend.rawValue) ms=\(formatMs(ms)) calls=\(readIterations) items=\(itemCount) limit=\(readLimit)")
         return ms
+    }
+
+    private static func measureTokenSelection() throws {
+        let csv = (0..<96).map { "record-\($0),sensor-west,2026-01-10,sample-ok\n" }.joined()
+        let base64 = Data(csv.utf8.prefix(3072)).base64EncodedString()
+        let text = "data:application/octet-stream;base64," + base64
+        _ = TextTokenizer.tokenize("订单 SF1482930412 发往 team@example.com")
+        let start = ContinuousClock.now
+        let url = TextTokenizer.isSingleURL(text)
+        let multipleLines = TextTokenizer.supportsLineMode(for: text)
+        let tokens = TextTokenizer.tokenize(text, mode: .smart, preferURLBreakdown: url)
+        let selection = TextTokenizer.assemble(tokens: tokens, selectedIndices: Set(tokens.indices), originalText: text)
+        let ms = millisecondsValue(start.duration(to: .now))
+        try require(!url && !multipleLines && selection == text && text.utf8.count == 4133,
+                    "Big Bang failed to reconstruct the data URI")
+        try require(!tokens.isEmpty && tokens.allSatisfy { text[$0.range] == $0.text }, "Invalid token ranges")
+        let parts = tokens.map { "\($0.kind.rawValue):\($0.text):\($0.hasLineBreakAfter)" }.joined(separator: "|")
+        let digest = ClipItem.computeHash(kind: .text, text: parts, payloadData: nil)
+        print("big_bang ms=\(formatMs(ms)) payload_bytes=\(text.utf8.count) tokens=\(tokens.count) digest=\(digest)")
+    }
+
+    private static func measureSearch(historyURL: URL, history: [ClipItem]) async throws {
+        let reader = coordinator(backend: .sqlite, at: historyURL)
+        let expected = history.filter { $0.text?.contains("report") == true }
+        let initial = try await reader.recentItems(limit: 500, query: "report")
+        try require(!expected.isEmpty && initial == expected, "Unexpected search results")
+        let start = ContinuousClock.now
+        for _ in 0..<readIterations {
+            let rows = try await reader.recentItems(limit: 500, query: "report")
+            try require(rows == expected, "Repeated search returned a different history")
+        }
+        let ms = millisecondsValue(start.duration(to: .now))
+        print("search_warm store=sqlite ms=\(formatMs(ms)) calls=\(readIterations) hits=\(expected.count)")
     }
 
     // MARK: - Core Compute Microbenchmarks

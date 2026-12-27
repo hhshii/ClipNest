@@ -1,42 +1,56 @@
 # ClipNest loopback benchmark
 
-Run from the repository root on macOS with Apple Swift 6.4 or later. Both release builds use the benchmark source from the current checkout. The original library comes from `643a6d3`.
+Run from the repository root on macOS with Apple Swift 6.4 or later and the Go toolchain specified by ClipNestCoreGo. Both release builds use the benchmark source from the current checkout. The comparison uses the ClipNestCore sources and bundled libraries from `6a4d2cb` as the baseline.
 
 ```sh
 set -eu
 bench_dir=$(mktemp -d "${TMPDIR:-/tmp}/clipnest-benchmark.XXXXXX")
 trap 'rm -rf "$bench_dir"' EXIT
 mkdir "$bench_dir/baseline"
-git archive 643a6d3 Packages/ClipNestCore | tar -x -C "$bench_dir/baseline"
+git archive 6a4d2cb Packages/ClipNestCore Packages/ClipNestCoreGo | tar -x -C "$bench_dir/baseline"
 
 build_benchmark() {
   package_path=$1
   build_dir=$2
   executable=$3
-  shift 3
-  swift build -c release --build-system swiftbuild --package-path "$package_path" \
+  swift build -c release --package-path "$package_path" \
     --scratch-path "$build_dir" --target ClipNestCore
-  xcrun swiftc -parse-as-library -O -swift-version 6 -target "$(uname -m)-apple-macosx15.0" "$@" \
-    -I "$build_dir/release" Benchmarks/ClipNestBenchmark.swift \
-    "$build_dir/release/ClipNestCore.o" -o "$executable"
+  xcrun swiftc -parse-as-library -O -swift-version 6 -target "$(uname -m)-apple-macosx15.0" \
+    -I Packages/ClipNestCore/Sources/ClipNestSQLite \
+    -I "$build_dir/release" -I "$build_dir/release/include" -L "$build_dir/release" \
+    Benchmarks/ClipNestBenchmark.swift \
+    "$build_dir/release/ClipNestCore.o" "$build_dir/release/libclipnest_ffi.a" -lsqlite3 -o "$executable"
 }
 
-build_benchmark "$bench_dir/baseline/Packages/ClipNestCore" "$bench_dir/baseline-build" "$bench_dir/baseline-bin" -D BASELINE
+build_benchmark "$bench_dir/baseline/Packages/ClipNestCore" "$bench_dir/baseline-build" "$bench_dir/baseline-bin"
 build_benchmark Packages/ClipNestCore "$bench_dir/current-build" "$bench_dir/current-bin"
+
+capture_source="$PWD/Benchmarks/ClipNestCapture.go"
+build_capture() (
+  cd "$1"
+  go build -o "$2" "$capture_source"
+)
+build_capture "$bench_dir/baseline/Packages/ClipNestCoreGo" "$bench_dir/baseline-capture"
+build_capture Packages/ClipNestCoreGo "$bench_dir/current-capture"
 
 for run in 1 2 3 4 5 6 7; do
   printf '\nRun %s baseline\n' "$run"
   "$bench_dir/baseline-bin"
+  "$bench_dir/baseline-capture"
   printf 'Run %s current\n' "$run"
   "$bench_dir/current-bin"
+  "$bench_dir/current-capture"
 done
 ```
 
-- Use the median `sync_data_uri` time for the 100× comparison. It includes capture, end-to-end encryption, native TCP send and receive, decryption, both file-backed upserts, and both `recentItems` calls. The input has a 16 KiB Base64 payload plus the data URI prefix. `sync_short` measures the same path for a short text clip.
-- Both versions connect explicitly to `127.0.0.1` with Bonjour disabled. The current version uses a loopback-only listener and production TLS-PSK credentials. The original TCP listener keeps its default interface binding and uses end-to-end envelope encryption. Connection establishment and the TLS handshake finish before timing.
-- Each process creates a fresh in-memory master key and seeds 200 synthetic items in temporary files. After timing, it verifies the captured, delivered, and listed items and checks that both reopened stores contain the new item and the newest 199 seed items, matching the default retention limit. `recent_warm` and `recent_first_read` each cover 100 history reads with a limit of 120. A failed assertion or a 60-second process deadline exits with an error.
+- The local encrypted LAN tests exercise capture, send, receive, two persistent writes and both history reads. They use 200 seeded entries, local TLS-PSK connections and independent JSON and SQLite stores. Connection setup finishes before timing. The benchmark opens independent connections to verify both stores after the transfer. Each SQLite fixture includes the database and any WAL sidecar. The printed setup time begins before creating the transports and coordinators. The combined time ends after both history reads.
+- The Big Bang test measures URL and line-mode detection, smart tokenization and reassembly of the entire selection for a 4,133-byte data URI. Compare the token count and digest across builds. The program checks the source ranges and selected text on each run.
+- The warm search test checks all 50 expected matches on each of 100 searches of the same history. The initial query runs before timing. The history read tests cover 100 calls to one store or 100 separate instances.
+- The Go capture test repeats the latest text 100 times with 200 history entries, three pinned items and 100 thumbnails of 16 KiB each. It checks the returned ID and verifies the file contents after the loop.
+- For the fixed five-operation workload, sum the first ms value on the lines beginning with `big_bang`, `thumb=16384`, `search_warm store=sqlite`, `sync_short store=sqlite` and `sync_data_uri store=sqlite` in each run. Divide the median baseline total by the median current total. Compare the token count and digest before accepting the results.
+- Compare medians and ranges across the seven pairs for each operation. Rendering, clipboard polling, Wi-Fi, the public relay and iCloud run outside this benchmark.
 
-## Local results on December 16, 2026
+## Historical comparison on December 16, 2026
 
 The same 12-core arm64 Mac ran both Release builds on macOS 27.3 with Apple Swift 6.4.4. All seven alternating pairs passed the delivery, persistence and history checks. Times are medians in milliseconds with the observed minimum and maximum in parentheses. Speedup is the ratio of the two medians.
 
