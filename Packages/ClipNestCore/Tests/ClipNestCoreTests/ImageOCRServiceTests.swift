@@ -75,6 +75,31 @@ struct ImageOCRServiceTests {
         #expect(recognized == nil)
     }
 
+    @Test("A stale thumbnail result cannot replace a newer revision or resurrect an evicted slot")
+    @MainActor
+    func thumbnailRevisions() async throws {
+        let media = MediaFileStore(baseDirectory: FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString))
+        defer { try? FileManager.default.removeItem(at: media.baseDirectory) }
+        let png = try renderTextPNG(lines: [], width: 320, height: 120)
+        let name = try media.save(data: png, id: UUID(), fileExtension: "png")
+        let cache = ClipThumbnailCache<CGImage>(maxPixelSize: 80, count: 10) { slot, image in slot.image = image }
+        var item = ClipItem(kind: .image, thumbnailData: Data([0]), localMediaFileName: name,
+                            contentHash: "first", originDeviceID: "d", originDeviceName: "Mac")
+        let first = cache.slot(for: item, store: media)
+        #expect(cache.slot(for: item, store: media) === first)
+        item.contentHash = "next"
+        let second = cache.slot(for: item, store: media)
+        #expect(first !== second)
+        cache.remove(item)
+        let deadline = ContinuousClock.now + .seconds(5)
+        while (first.image == nil || second.image == nil) && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(first.image?.width == 80)
+        #expect(second.image?.height == 30)
+        #expect(cache.cachedImage(for: item) == nil)
+    }
+
     private func renderTextPNG(lines: [String], width: Int, height: Int) throws -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let context = CGContext(

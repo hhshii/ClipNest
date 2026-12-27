@@ -1,5 +1,22 @@
 import Foundation
 
+/// Shared wire settings for encrypted items, envelopes and relay responses.
+/// Configure once. JSONEncoder and JSONDecoder are Sendable on all supported Apple platforms.
+enum SyncJSON {
+    static let encoder: JSONEncoder = {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = .withoutEscapingSlashes
+        return encoder
+    }()
+
+    static let decoder: JSONDecoder = {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return decoder
+    }()
+}
+
 public struct SyncEnvelope: Codable, Hashable, Sendable {
     public static let currentVersion: Int = 1
 

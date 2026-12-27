@@ -99,4 +99,17 @@ struct ContentClassifierTests {
         #expect(code.kind == .text)
         #expect(code.tags == ["code"])
     }
+
+    @Test("Cleaning a link leaves the surviving query bytes and fragment intact")
+    func preservesEncodedParameters() {
+        let clean = "https://example.org/p?next=a%2Fb%3Fc%3D1&tag=1&tag=2&sig=a%2Bb%3D#frag?utm_test=1"
+        let dirty = clean.replacingOccurrences(of: "?next", with: "?%75tm_source=x&next")
+        #expect(ContentClassifier.cleanTrackingParameters(from: dirty) == clean)
+        #expect(ContentClassifier.cleanTrackingParameters(from: clean) == clean)
+        if RustCoreBridge.isAvailable {
+            #expect(RustCoreBridge.classifyText(dirty)?.cleanedText == clean)
+            let fragment = "https://example.org/#/details?utm_medium=keep"
+            #expect(RustCoreBridge.classifyText(fragment)?.cleanedText == fragment)
+        }
+    }
 }

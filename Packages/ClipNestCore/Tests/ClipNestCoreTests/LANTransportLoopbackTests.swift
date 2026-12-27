@@ -135,6 +135,66 @@ struct LANTransportLoopbackTests {
         #expect(await macLAN.listeningPort == nil)
     }
 
+    @Test("Concurrent starts install one listener and a ready peer automatically pulls stored history")
+    func automaticHistoryPullAfterConcurrentStart() async throws {
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let credentials = try crypto.transportCredentials().lan
+        let first = LANTransport(deviceID: "source", credentials: credentials, enableBonjour: false)
+        let second = LANTransport(deviceID: "reader", credentials: credentials, enableBonjour: false)
+        let item = ClipItem(kind: .text, text: "saved before connecting", originDeviceID: "source", originDeviceName: "Mac")
+        let source = SyncCoordinator(deviceID: "source", deviceName: "Mac", store: InMemoryClipStore(initialItems: [item]),
+                                     crypto: crypto, lanTransport: first)
+        let reader = SyncCoordinator(deviceID: "reader", deviceName: "Phone", store: InMemoryClipStore(),
+                                     crypto: crypto, lanTransport: second)
+        let received = DeliverySignal<SyncReceiveSource>()
+        await reader.setOnRemoteItemReceivedWithSource { saved, channel, source in
+            if saved.id == item.id && channel == .lan { await received.post(source) }
+        }
+        await source.start()
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<4 { group.addTask { await reader.start() } }
+        }
+        defer { Task { await reader.stop(); await source.stop() } }
+        let port = try #require(await first.listeningPort)
+        try await second.connect(host: "127.0.0.1", port: port)
+        #expect(try await received.next(timeout: .seconds(3)) == .backfill)
+        #expect(try await reader.recentItems().map(\.id) == [item.id])
+    }
+
+    @Test("Concurrent CNL2 sends deliver every frame over the same connection")
+    func concurrentCNL2Sends() async throws {
+        let credentials = try E2EECrypto(keyProvider: InMemoryKeyProvider()).transportCredentials()
+        let sender = LANTransport(deviceID: "sender", credentials: credentials.lan, enableBonjour: false)
+        let receiver = LANTransport(deviceID: "receiver", credentials: credentials.lan, enableBonjour: false)
+        let incoming = await receiver.incomingStream()
+        let received = DeliverySignal<UUID>()
+        let reader = Task {
+            for await message in incoming { await received.post(message.messageID) }
+        }
+        defer {
+            reader.cancel()
+            Task {
+                await sender.stop()
+                await receiver.stop()
+            }
+        }
+        try await receiver.start()
+        try await sender.start()
+        let port = try #require(await receiver.listeningV2Port)
+        try await sender.connectV2(host: "127.0.0.1", port: port)
+        let envelopes = (0..<96).map { index in
+            SyncEnvelope(roomID: credentials.roomID, senderDeviceID: "sender",
+                         ciphertext: Data(repeating: UInt8(index), count: index.isMultiple(of: 3) ? 8192 : 64))
+        }
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for envelope in envelopes { group.addTask { try await sender.send(envelope) } }
+            try await group.waitForAll()
+        }
+        var ids: Set<UUID> = []
+        for _ in envelopes { ids.insert(try await received.next(timeout: .seconds(3))) }
+        #expect(ids == Set(envelopes.map(\.messageID)))
+    }
+
     @Test("Rejects invalid connect endpoints and unavailable sends, and clears readiness on peer stop")
     func readinessAndErrorHandling() async throws {
         let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())

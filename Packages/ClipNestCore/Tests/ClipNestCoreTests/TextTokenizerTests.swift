@@ -130,4 +130,27 @@ struct TextTokenizerTests {
             }
         }
     }
+
+    @Test("Bounded tokenization preserves original graphemes, protected entities and URL delimiters")
+    func boundedSelection() {
+        let samples = [
+            "a1234\u{301} 联系 sf456@mail.example.com /bin/tool x1B1234 好👩🏽‍💻",
+            "https://example.org//a/b?empty=&x=a=b&&q=1234#top",
+            " \n  one \r\n \t\n two \n 三",
+            "data:text/plain;base64," + String(repeating: "a1B2", count: 1024),
+        ]
+        for text in samples {
+            for mode in TextTokenizationMode.allCases {
+                let full = TextTokenizer.tokenize(text, mode: mode)
+                let limited = TextTokenizer.tokenize(text, mode: mode, limit: 3)
+                #expect(limited.map(\.text) == full.prefix(3).map(\.text))
+                #expect(limited.map(\.kind) == full.prefix(3).map(\.kind))
+                #expect(full.allSatisfy { text[$0.range] == $0.text })
+                let assembled = TextTokenizer.assemble(tokens: full, selectedIndices: Set(full.indices), originalText: text, mode: mode)
+                #expect(assembled == text.trimmingCharacters(in: .whitespacesAndNewlines))
+            }
+        }
+        #expect(TextTokenizer.tokenize("a1234\u{301} 发货").first?.text == "a1234\u{301}")
+        #expect(TextTokenizer.tokenize("012345", limit: 0).isEmpty)
+    }
 }

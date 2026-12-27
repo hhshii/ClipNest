@@ -1,22 +1,37 @@
 import Foundation
 
-/// Automatic cleanup mode for iCloud sync records (CloudKit private database + iCloud KVS).
-public enum ICloudCleanupMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
-    case off
-    case byCount
-    case byDays
+private enum ICloudKVSLWW {
+    private static let encoder: JSONEncoder = { let e = JSONEncoder(); e.dateEncodingStrategy = .secondsSince1970; return e }()
+    private static let decoder: JSONDecoder = { let d = JSONDecoder(); d.dateDecodingStrategy = .secondsSince1970; return d }()
 
-    public var displayName: String {
-        switch self {
-        case .off: return "关闭"
-        case .byCount: return "按条数"
-        case .byDays: return "按天数"
-        }
+    static func encode<T: Encodable>(_ value: T) -> Data? { try? encoder.encode(value) }
+    static func decode<T: Decodable>(_ type: T.Type, from data: Data) -> T? { try? decoder.decode(type, from: data) }
+
+    static func loadDate(key: String, primary: UserDefaults, fallback: UserDefaults?) -> Date? {
+        let raw = (primary.object(forKey: key) as? Double) ?? (fallback?.object(forKey: key) as? Double)
+        guard let raw, raw > 0 else { return nil }
+        return Date(timeIntervalSince1970: raw)
+    }
+
+    enum Winner { case unchanged, remote, local }
+
+    static func compare(localUpdatedAt: Date?, remoteUpdatedAt: Date?) -> Winner {
+        guard let remote = remoteUpdatedAt else { return localUpdatedAt != nil ? .local : .unchanged }
+        guard let local = localUpdatedAt else { return .remote }
+        let delta = remote.timeIntervalSince1970 - local.timeIntervalSince1970
+        if delta > 0.001 { return .remote }
+        if delta < -0.001 { return .local }
+        return .unchanged
     }
 }
 
-/// User-configurable automatic cleanup policy for iCloud sync records.
-/// Cleanup only removes old cloud sync records to save personal iCloud storage and never deletes local history.
+public enum ICloudCleanupMode: String, Codable, Equatable, Hashable, Sendable, CaseIterable {
+    case off, byCount, byDays
+    public var displayName: String {
+        switch self { case .off: return "关闭"; case .byCount: return "按条数"; case .byDays: return "按天数" }
+    }
+}
+
 public struct ICloudCleanupPolicy: Codable, Equatable, Hashable, Sendable {
     public enum UserDefaultsKeys {
         public static let mode = "clipnest.sync.cloudkit.cleanup.mode"
@@ -25,19 +40,12 @@ public struct ICloudCleanupPolicy: Codable, Equatable, Hashable, Sendable {
         public static let updatedAt = "clipnest.sync.cloudkit.cleanup.updated_at"
     }
 
-    /// Dedicated iCloud KVS key for syncing the cleanup toggle and configuration across Apple devices.
-    /// Uses a separate prefix from clipboard envelopes (`clipnest.env.v1.`) so envelope pruning never touches it.
     public static let iCloudKVSKey = "clipnest.settings.icloud_cleanup.v1"
 
     public struct SyncedPayload: Codable, Equatable, Sendable {
-        public let version: Int
-        public let policy: ICloudCleanupPolicy
-        public let updatedAt: Date
-
+        public let version: Int, policy: ICloudCleanupPolicy, updatedAt: Date
         public init(version: Int = 1, policy: ICloudCleanupPolicy, updatedAt: Date) {
-            self.version = version
-            self.policy = policy
-            self.updatedAt = updatedAt
+            self.version = version; self.policy = policy; self.updatedAt = updatedAt
         }
     }
 
@@ -54,236 +62,122 @@ public struct ICloudCleanupPolicy: Codable, Equatable, Hashable, Sendable {
     public static let presetDays = [1, 3, 7, 14, 30, 60, 90, 180]
 
     public var mode: ICloudCleanupMode
-    public var maxCount: Int {
-        didSet {
-            if maxCount < 1 { maxCount = 1 }
-        }
-    }
-    public var maxDays: Int {
-        didSet {
-            if maxDays < 1 { maxDays = 1 }
-        }
-    }
+    public var maxCount: Int { didSet { if maxCount < 1 { maxCount = 1 } } }
+    public var maxDays: Int { didSet { if maxDays < 1 { maxDays = 1 } } }
 
-    public init(
-        mode: ICloudCleanupMode = .off,
-        maxCount: Int = ICloudCleanupPolicy.defaultMaxCount,
-        maxDays: Int = ICloudCleanupPolicy.defaultMaxDays
-    ) {
-        self.mode = mode
-        self.maxCount = max(1, maxCount)
-        self.maxDays = max(1, maxDays)
+    public init(mode: ICloudCleanupMode = .off, maxCount: Int = ICloudCleanupPolicy.defaultMaxCount, maxDays: Int = ICloudCleanupPolicy.defaultMaxDays) {
+        self.mode = mode; self.maxCount = max(1, maxCount); self.maxDays = max(1, maxDays)
     }
 
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let mode = try container.decodeIfPresent(ICloudCleanupMode.self, forKey: .mode) ?? .off
-        let maxCount = try container.decodeIfPresent(Int.self, forKey: .maxCount) ?? Self.defaultMaxCount
-        let maxDays = try container.decodeIfPresent(Int.self, forKey: .maxDays) ?? Self.defaultMaxDays
-        self.init(mode: mode, maxCount: maxCount, maxDays: maxDays)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.init(
+            mode: try c.decodeIfPresent(ICloudCleanupMode.self, forKey: .mode) ?? .off,
+            maxCount: try c.decodeIfPresent(Int.self, forKey: .maxCount) ?? Self.defaultMaxCount,
+            maxDays: try c.decodeIfPresent(Int.self, forKey: .maxDays) ?? Self.defaultMaxDays
+        )
     }
 
-    public var isEnabled: Bool {
-        mode != .off
-    }
-
+    public var isEnabled: Bool { mode != .off }
     public var summaryText: String {
-        switch mode {
-        case .off:
-            return "关闭"
-        case .byCount:
-            return "保留最新 \(maxCount) 条"
-        case .byDays:
-            return "保留最近 \(maxDays) 天"
-        }
+        switch mode { case .off: return "关闭"; case .byCount: return "保留最新 \(maxCount) 条"; case .byDays: return "保留最近 \(maxDays) 天" }
     }
 
-    /// Returns the cutoff date for `.byDays` cleanup (`sentAt < cutoff` should be deleted), or `nil` for other modes.
     public func cutoffDate(relativeTo now: Date = Date()) -> Date? {
-        guard mode == .byDays else { return nil }
-        return now.addingTimeInterval(-Double(maxDays) * 86_400)
+        mode == .byDays ? now.addingTimeInterval(-Double(maxDays) * 86_400) : nil
     }
 
-    /// Evaluates which record identifiers should be deleted from cloud storage under this policy.
-    public func recordIDsToDelete<ID>(
-        from records: [(id: ID, sentAt: Date)],
-        now: Date = Date()
-    ) -> [ID] {
+    public func recordIDsToDelete<ID>(from records: [(id: ID, sentAt: Date)], now: Date = Date()) -> [ID] {
         switch mode {
-        case .off:
-            return []
-        case .byCount:
-            guard records.count > maxCount else { return [] }
-            let sorted = records.sorted { $0.sentAt > $1.sentAt }
-            return sorted.dropFirst(maxCount).map(\.id)
+        case .off: return []
+        case .byCount: return records.count > maxCount ? records.sorted { $0.sentAt > $1.sentAt }.dropFirst(maxCount).map(\.id) : []
         case .byDays:
             guard let cutoff = cutoffDate(relativeTo: now) else { return [] }
-            return records.compactMap { record in
-                record.sentAt < cutoff ? record.id : nil
-            }
+            return records.compactMap { $0.sentAt < cutoff ? $0.id : nil }
         }
     }
 
-    public static func load(
-        from primary: UserDefaults = .standard,
-        fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)
-    ) -> ICloudCleanupPolicy {
-        let rawMode = primary.string(forKey: UserDefaultsKeys.mode)
-            ?? fallback?.string(forKey: UserDefaultsKeys.mode)
-        let mode = rawMode.flatMap(ICloudCleanupMode.init(rawValue:)) ?? .off
-
-        let countObj = primary.object(forKey: UserDefaultsKeys.maxCount)
-            ?? fallback?.object(forKey: UserDefaultsKeys.maxCount)
-        let maxCount = (countObj as? Int) ?? Self.defaultMaxCount
-
-        let daysObj = primary.object(forKey: UserDefaultsKeys.maxDays)
-            ?? fallback?.object(forKey: UserDefaultsKeys.maxDays)
-        let maxDays = (daysObj as? Int) ?? Self.defaultMaxDays
-
-        return ICloudCleanupPolicy(mode: mode, maxCount: maxCount, maxDays: maxDays)
+    public static func load(from primary: UserDefaults = .standard, fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)) -> ICloudCleanupPolicy {
+        let rawMode = primary.string(forKey: UserDefaultsKeys.mode) ?? fallback?.string(forKey: UserDefaultsKeys.mode)
+        let count = (primary.object(forKey: UserDefaultsKeys.maxCount) ?? fallback?.object(forKey: UserDefaultsKeys.maxCount)) as? Int
+        let days = (primary.object(forKey: UserDefaultsKeys.maxDays) ?? fallback?.object(forKey: UserDefaultsKeys.maxDays)) as? Int
+        return ICloudCleanupPolicy(mode: rawMode.flatMap(ICloudCleanupMode.init(rawValue:)) ?? .off, maxCount: count ?? defaultMaxCount, maxDays: days ?? defaultMaxDays)
     }
 
-    public static func loadUpdatedAt(
-        from primary: UserDefaults = .standard,
-        fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)
-    ) -> Date? {
-        let raw = (primary.object(forKey: UserDefaultsKeys.updatedAt) as? Double)
-            ?? (fallback?.object(forKey: UserDefaultsKeys.updatedAt) as? Double)
-        guard let raw, raw > 0 else { return nil }
-        return Date(timeIntervalSince1970: raw)
+    public static func loadUpdatedAt(from primary: UserDefaults = .standard, fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)) -> Date? {
+        ICloudKVSLWW.loadDate(key: UserDefaultsKeys.updatedAt, primary: primary, fallback: fallback)
     }
 
     public func save(to targets: [UserDefaults], updatedAt: Date? = nil) {
-        for target in targets {
-            target.set(mode.rawValue, forKey: UserDefaultsKeys.mode)
-            target.set(max(1, maxCount), forKey: UserDefaultsKeys.maxCount)
-            target.set(max(1, maxDays), forKey: UserDefaultsKeys.maxDays)
-            if let updatedAt {
-                target.set(updatedAt.timeIntervalSince1970, forKey: UserDefaultsKeys.updatedAt)
-            }
+        for t in targets {
+            t.set(mode.rawValue, forKey: UserDefaultsKeys.mode)
+            t.set(max(1, maxCount), forKey: UserDefaultsKeys.maxCount)
+            t.set(max(1, maxDays), forKey: UserDefaultsKeys.maxDays)
+            if let updatedAt { t.set(updatedAt.timeIntervalSince1970, forKey: UserDefaultsKeys.updatedAt) }
         }
     }
 
-    /// Saves a user-initiated local change and pushes the updated configuration to iCloud KVS.
     @discardableResult
-    public func saveAndSyncToICloud(
-        targets: [UserDefaults],
-        updatedAt: Date = Date(),
-        keyValueStore: NSUbiquitousKeyValueStore = .default
-    ) -> Bool {
+    public func saveAndSyncToICloud(targets: [UserDefaults], updatedAt: Date = Date(), keyValueStore: NSUbiquitousKeyValueStore = .default) -> Bool {
         save(to: targets, updatedAt: updatedAt)
         return Self.pushToICloudKVS(self, updatedAt: updatedAt, keyValueStore: keyValueStore)
     }
 
     public static func encodeSyncedPayload(_ policy: ICloudCleanupPolicy, updatedAt: Date) -> Data? {
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .secondsSince1970
-        return try? encoder.encode(SyncedPayload(policy: policy, updatedAt: updatedAt))
+        ICloudKVSLWW.encode(SyncedPayload(policy: policy, updatedAt: updatedAt))
     }
 
     public static func decodeSyncedPayload(from data: Data) -> SyncedPayload? {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        return try? decoder.decode(SyncedPayload.self, from: data)
+        ICloudKVSLWW.decode(SyncedPayload.self, from: data)
     }
 
     @discardableResult
-    public static func pushToICloudKVS(
-        _ policy: ICloudCleanupPolicy,
-        updatedAt: Date = Date(),
-        keyValueStore: NSUbiquitousKeyValueStore = .default
-    ) -> Bool {
-        guard let encoded = encodeSyncedPayload(policy, updatedAt: updatedAt) else {
-            return false
-        }
+    public static func pushToICloudKVS(_ policy: ICloudCleanupPolicy, updatedAt: Date = Date(), keyValueStore: NSUbiquitousKeyValueStore = .default) -> Bool {
+        guard let encoded = encodeSyncedPayload(policy, updatedAt: updatedAt) else { return false }
         keyValueStore.set(encoded, forKey: iCloudKVSKey)
         return keyValueStore.synchronize()
     }
 
-    public static func readFromICloudKVS(
-        keyValueStore: NSUbiquitousKeyValueStore = .default
-    ) -> SyncedPayload? {
-        guard let data = keyValueStore.data(forKey: iCloudKVSKey) else {
-            return nil
-        }
-        return decodeSyncedPayload(from: data)
+    public static func readFromICloudKVS(keyValueStore: NSUbiquitousKeyValueStore = .default) -> SyncedPayload? {
+        keyValueStore.data(forKey: iCloudKVSKey).flatMap(decodeSyncedPayload(from:))
     }
 
-    /// Resolves conflicts between local and remote cleanup configurations using Last-Write-Wins timestamps.
-    public static func resolveSync(
-        localPolicy: ICloudCleanupPolicy,
-        localUpdatedAt: Date?,
-        remotePayload: SyncedPayload?
-    ) -> SyncResolution {
-        guard let remote = remotePayload else {
-            if let localUpdatedAt {
-                return .pushLocal(policy: localPolicy, updatedAt: localUpdatedAt)
-            }
-            return .unchanged
+    public static func resolveSync(localPolicy: ICloudCleanupPolicy, localUpdatedAt: Date?, remotePayload: SyncedPayload?) -> SyncResolution {
+        switch ICloudKVSLWW.compare(localUpdatedAt: localUpdatedAt, remoteUpdatedAt: remotePayload?.updatedAt) {
+        case .unchanged: return .unchanged
+        case .remote: return .applyRemote(policy: remotePayload!.policy, updatedAt: remotePayload!.updatedAt)
+        case .local: return .pushLocal(policy: localPolicy, updatedAt: localUpdatedAt!)
         }
-        guard let localUpdatedAt else {
-            return .applyRemote(policy: remote.policy, updatedAt: remote.updatedAt)
-        }
-        let delta = remote.updatedAt.timeIntervalSince1970 - localUpdatedAt.timeIntervalSince1970
-        if delta > 0.001 {
-            return .applyRemote(policy: remote.policy, updatedAt: remote.updatedAt)
-        }
-        if delta < -0.001 {
-            return .pushLocal(policy: localPolicy, updatedAt: localUpdatedAt)
-        }
-        return .unchanged
     }
 
-    /// Reconciles local UserDefaults with iCloud KVS. Returns the newly applied remote policy if local state changed.
     @discardableResult
     public static func reconcileWithICloudKVS(
-        primary: UserDefaults = .standard,
-        fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID),
+        primary: UserDefaults = .standard, fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID),
         keyValueStore: NSUbiquitousKeyValueStore = .default
     ) -> ICloudCleanupPolicy? {
         _ = keyValueStore.synchronize()
-        let localPolicy = load(from: primary, fallback: fallback)
-        let localUpdatedAt = loadUpdatedAt(from: primary, fallback: fallback)
-        let remotePayload = readFromICloudKVS(keyValueStore: keyValueStore)
-        let targets = [primary, fallback].compactMap { $0 }
-
-        switch resolveSync(
-            localPolicy: localPolicy,
-            localUpdatedAt: localUpdatedAt,
-            remotePayload: remotePayload
-        ) {
-        case .unchanged:
-            return nil
-        case .applyRemote(let remotePolicy, let remoteUpdatedAt):
-            remotePolicy.save(to: targets, updatedAt: remoteUpdatedAt)
-            return remotePolicy
-        case .pushLocal(let policy, let updatedAt):
-            _ = pushToICloudKVS(policy, updatedAt: updatedAt, keyValueStore: keyValueStore)
-            return nil
+        switch resolveSync(localPolicy: load(from: primary, fallback: fallback),
+                           localUpdatedAt: loadUpdatedAt(from: primary, fallback: fallback),
+                           remotePayload: readFromICloudKVS(keyValueStore: keyValueStore)) {
+        case .unchanged: return nil
+        case .applyRemote(let policy, let at): policy.save(to: [primary, fallback].compactMap { $0 }, updatedAt: at); return policy
+        case .pushLocal(let policy, let at): _ = pushToICloudKVS(policy, updatedAt: at, keyValueStore: keyValueStore); return nil
         }
     }
 }
 
-/// Synchronizes the configured Relay server URL across Apple devices via iCloud KVS (`NSUbiquitousKeyValueStore`)
-/// using Last-Write-Wins timestamps and strict endpoint validation.
 public enum ICloudRelayURLSync {
     public enum UserDefaultsKeys {
         public static let url = "clipnest.sync.relay.url"
         public static let updatedAt = "clipnest.sync.relay.url.updated_at"
     }
 
-    /// Dedicated iCloud KVS key separate from clipboard envelopes (`clipnest.env.v1.`).
     public static let iCloudKVSKey = "clipnest.settings.relay_url.v1"
 
     public struct SyncedPayload: Codable, Equatable, Sendable {
-        public let version: Int
-        public let relayURL: String
-        public let updatedAt: Date
-
+        public let version: Int, relayURL: String, updatedAt: Date
         public init(version: Int = 1, relayURL: String, updatedAt: Date) {
-            self.version = version
-            self.relayURL = relayURL
-            self.updatedAt = updatedAt
+            self.version = version; self.relayURL = relayURL; self.updatedAt = updatedAt
         }
     }
 
@@ -295,272 +189,222 @@ public enum ICloudRelayURLSync {
 
     public static func normalizedValidURLString(_ raw: String?) -> String? {
         guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty,
-              RelayEndpoint.baseURL(from: trimmed) != nil else {
-            return nil
-        }
+              !trimmed.isEmpty, RelayEndpoint.baseURL(from: trimmed) != nil else { return nil }
         return trimmed
     }
 
-    public static func loadLocalURL(
-        from primary: UserDefaults = .standard,
-        fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)
-    ) -> String? {
-        primary.string(forKey: UserDefaultsKeys.url)
-            ?? fallback?.string(forKey: UserDefaultsKeys.url)
+    public static func loadLocalURL(from primary: UserDefaults = .standard, fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)) -> String? {
+        primary.string(forKey: UserDefaultsKeys.url) ?? fallback?.string(forKey: UserDefaultsKeys.url)
     }
 
-    public static func loadUpdatedAt(
-        from primary: UserDefaults = .standard,
-        fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)
-    ) -> Date? {
-        let raw = (primary.object(forKey: UserDefaultsKeys.updatedAt) as? Double)
-            ?? (fallback?.object(forKey: UserDefaultsKeys.updatedAt) as? Double)
-        guard let raw, raw > 0 else { return nil }
-        return Date(timeIntervalSince1970: raw)
+    public static func loadUpdatedAt(from primary: UserDefaults = .standard, fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)) -> Date? {
+        ICloudKVSLWW.loadDate(key: UserDefaultsKeys.updatedAt, primary: primary, fallback: fallback)
     }
 
-    public static func saveLocal(
-        _ urlString: String,
-        to targets: [UserDefaults],
-        updatedAt: Date? = nil
-    ) {
+    public static func saveLocal(_ urlString: String, to targets: [UserDefaults], updatedAt: Date? = nil) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
-        for target in targets {
-            target.set(trimmed, forKey: UserDefaultsKeys.url)
-            if let updatedAt {
-                target.set(updatedAt.timeIntervalSince1970, forKey: UserDefaultsKeys.updatedAt)
-            }
+        for t in targets {
+            t.set(trimmed, forKey: UserDefaultsKeys.url)
+            if let updatedAt { t.set(updatedAt.timeIntervalSince1970, forKey: UserDefaultsKeys.updatedAt) }
         }
     }
 
-    /// Saves a user-initiated Relay URL change locally and, if the URL is valid, syncs it to iCloud KVS.
-    /// Invalid URLs are never pushed to iCloud and do not overwrite the sync timestamp.
     @discardableResult
-    public static func saveAndSyncToICloud(
-        _ urlString: String,
-        targets: [UserDefaults],
-        updatedAt: Date = Date(),
-        keyValueStore: NSUbiquitousKeyValueStore = .default
-    ) -> Bool {
-        guard let validURL = normalizedValidURLString(urlString) else {
-            saveLocal(urlString, to: targets, updatedAt: nil)
-            return false
-        }
+    public static func saveAndSyncToICloud(_ urlString: String, targets: [UserDefaults], updatedAt: Date = Date(), keyValueStore: NSUbiquitousKeyValueStore = .default) -> Bool {
+        guard let validURL = normalizedValidURLString(urlString) else { saveLocal(urlString, to: targets, updatedAt: nil); return false }
         saveLocal(validURL, to: targets, updatedAt: updatedAt)
         return pushToICloudKVS(validURL, updatedAt: updatedAt, keyValueStore: keyValueStore)
     }
 
     public static func encodeSyncedPayload(_ relayURL: String, updatedAt: Date) -> Data? {
-        guard let validURL = normalizedValidURLString(relayURL) else { return nil }
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .secondsSince1970
-        return try? encoder.encode(SyncedPayload(relayURL: validURL, updatedAt: updatedAt))
+        normalizedValidURLString(relayURL).flatMap { ICloudKVSLWW.encode(SyncedPayload(relayURL: $0, updatedAt: updatedAt)) }
     }
 
     public static func decodeSyncedPayload(from data: Data) -> SyncedPayload? {
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        guard let decoded = try? decoder.decode(SyncedPayload.self, from: data),
-              let validURL = normalizedValidURLString(decoded.relayURL) else {
-            return nil
-        }
-        return SyncedPayload(version: decoded.version, relayURL: validURL, updatedAt: decoded.updatedAt)
+        guard let d = ICloudKVSLWW.decode(SyncedPayload.self, from: data), let valid = normalizedValidURLString(d.relayURL) else { return nil }
+        return SyncedPayload(version: d.version, relayURL: valid, updatedAt: d.updatedAt)
     }
 
     @discardableResult
-    public static func pushToICloudKVS(
-        _ relayURL: String,
-        updatedAt: Date = Date(),
-        keyValueStore: NSUbiquitousKeyValueStore = .default
-    ) -> Bool {
-        guard let encoded = encodeSyncedPayload(relayURL, updatedAt: updatedAt) else {
-            return false
-        }
+    public static func pushToICloudKVS(_ relayURL: String, updatedAt: Date = Date(), keyValueStore: NSUbiquitousKeyValueStore = .default) -> Bool {
+        guard let encoded = encodeSyncedPayload(relayURL, updatedAt: updatedAt) else { return false }
         keyValueStore.set(encoded, forKey: iCloudKVSKey)
         return keyValueStore.synchronize()
     }
 
-    public static func readFromICloudKVS(
-        keyValueStore: NSUbiquitousKeyValueStore = .default
-    ) -> SyncedPayload? {
-        guard let data = keyValueStore.data(forKey: iCloudKVSKey) else {
-            return nil
-        }
-        return decodeSyncedPayload(from: data)
+    public static func readFromICloudKVS(keyValueStore: NSUbiquitousKeyValueStore = .default) -> SyncedPayload? {
+        keyValueStore.data(forKey: iCloudKVSKey).flatMap(decodeSyncedPayload(from:))
     }
 
-    public static func resolveSync(
-        localURL: String?,
-        localUpdatedAt: Date?,
-        remotePayload: SyncedPayload?
-    ) -> SyncResolution {
-        let validLocalURL = normalizedValidURLString(localURL)
-        let validRemote: SyncedPayload? = remotePayload.flatMap { payload in
-            normalizedValidURLString(payload.relayURL).map {
-                SyncedPayload(version: payload.version, relayURL: $0, updatedAt: payload.updatedAt)
-            }
+    public static func resolveSync(localURL: String?, localUpdatedAt: Date?, remotePayload: SyncedPayload?) -> SyncResolution {
+        let validLocal = normalizedValidURLString(localURL)
+        let validRemote = remotePayload.flatMap { p in normalizedValidURLString(p.relayURL).map { SyncedPayload(version: p.version, relayURL: $0, updatedAt: p.updatedAt) } }
+        switch ICloudKVSLWW.compare(localUpdatedAt: validLocal != nil ? localUpdatedAt : nil, remoteUpdatedAt: validRemote?.updatedAt) {
+        case .unchanged: return .unchanged
+        case .remote: return .applyRemote(relayURL: validRemote!.relayURL, updatedAt: validRemote!.updatedAt)
+        case .local: return .pushLocal(relayURL: validLocal!, updatedAt: localUpdatedAt!)
         }
-
-        guard let remote = validRemote else {
-            if let validLocalURL, let localUpdatedAt {
-                return .pushLocal(relayURL: validLocalURL, updatedAt: localUpdatedAt)
-            }
-            return .unchanged
-        }
-        guard let localUpdatedAt, let validLocalURL else {
-            return .applyRemote(relayURL: remote.relayURL, updatedAt: remote.updatedAt)
-        }
-        let delta = remote.updatedAt.timeIntervalSince1970 - localUpdatedAt.timeIntervalSince1970
-        if delta > 0.001 {
-            return .applyRemote(relayURL: remote.relayURL, updatedAt: remote.updatedAt)
-        }
-        if delta < -0.001 {
-            return .pushLocal(relayURL: validLocalURL, updatedAt: localUpdatedAt)
-        }
-        return .unchanged
     }
 
-    /// Reconciles local Relay URL with iCloud KVS. Returns the newly applied remote URL if local state changed.
     @discardableResult
     public static func reconcileWithICloudKVS(
-        primary: UserDefaults = .standard,
-        fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID),
+        primary: UserDefaults = .standard, fallback: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID),
         keyValueStore: NSUbiquitousKeyValueStore = .default
     ) -> String? {
         _ = keyValueStore.synchronize()
-        let localURL = loadLocalURL(from: primary, fallback: fallback)
-        let localUpdatedAt = loadUpdatedAt(from: primary, fallback: fallback)
-        let remotePayload = readFromICloudKVS(keyValueStore: keyValueStore)
-        let targets = [primary, fallback].compactMap { $0 }
-
-        switch resolveSync(
-            localURL: localURL,
-            localUpdatedAt: localUpdatedAt,
-            remotePayload: remotePayload
-        ) {
-        case .unchanged:
-            return nil
-        case .applyRemote(let remoteURL, let remoteUpdatedAt):
-            saveLocal(remoteURL, to: targets, updatedAt: remoteUpdatedAt)
-            return remoteURL
-        case .pushLocal(let validLocalURL, let updatedAt):
-            _ = pushToICloudKVS(validLocalURL, updatedAt: updatedAt, keyValueStore: keyValueStore)
-            return nil
+        switch resolveSync(localURL: loadLocalURL(from: primary, fallback: fallback),
+                           localUpdatedAt: loadUpdatedAt(from: primary, fallback: fallback),
+                           remotePayload: readFromICloudKVS(keyValueStore: keyValueStore)) {
+        case .unchanged: return nil
+        case .applyRemote(let url, let at): saveLocal(url, to: [primary, fallback].compactMap { $0 }, updatedAt: at); return url
+        case .pushLocal(let url, let at): _ = pushToICloudKVS(url, updatedAt: at, keyValueStore: keyValueStore); return nil
         }
     }
 }
 
-/// User-configurable sync and history preferences shared across host apps and extensions via App Group `UserDefaults`.
 public struct SyncSettings: Codable, Equatable, Hashable, Sendable {
     public static let storageKey = "com.clipnest.sync-settings.v1"
     public static let defaultMaxHistoryCount = 500
     public static let `default` = SyncSettings()
 
-    public var isLANEnabled: Bool
-    public var preferLANPeerToPeer: Bool
-    public var isRelayEnabled: Bool
-    public var isCloudKitEnabled: Bool
-    public var iCloudCleanupPolicy: ICloudCleanupPolicy
-    public var relayBaseURLString: String?
-    public var autoCleanTrackingURLs: Bool
-    public var maxHistoryCount: Int
+    public var isLANEnabled: Bool, preferLANPeerToPeer: Bool, isRelayEnabled: Bool, isCloudKitEnabled: Bool
+    public var iCloudCleanupPolicy: ICloudCleanupPolicy, relayBaseURLString: String?, autoCleanTrackingURLs: Bool, maxHistoryCount: Int
 
     public init(
-        isLANEnabled: Bool = true,
-        preferLANPeerToPeer: Bool = false,
-        isRelayEnabled: Bool = false,
-        isCloudKitEnabled: Bool = true,
-        iCloudCleanupPolicy: ICloudCleanupPolicy = .disabled,
-        relayBaseURLString: String? = nil,
-        autoCleanTrackingURLs: Bool = true,
-        maxHistoryCount: Int = SyncSettings.defaultMaxHistoryCount
+        isLANEnabled: Bool = true, preferLANPeerToPeer: Bool = false, isRelayEnabled: Bool = false, isCloudKitEnabled: Bool = true,
+        iCloudCleanupPolicy: ICloudCleanupPolicy = .disabled, relayBaseURLString: String? = nil,
+        autoCleanTrackingURLs: Bool = true, maxHistoryCount: Int = SyncSettings.defaultMaxHistoryCount
     ) {
-        self.isLANEnabled = isLANEnabled
-        self.preferLANPeerToPeer = preferLANPeerToPeer
-        self.isRelayEnabled = isRelayEnabled
-        self.isCloudKitEnabled = isCloudKitEnabled
+        self.isLANEnabled = isLANEnabled; self.preferLANPeerToPeer = preferLANPeerToPeer
+        self.isRelayEnabled = isRelayEnabled; self.isCloudKitEnabled = isCloudKitEnabled
         self.iCloudCleanupPolicy = iCloudCleanupPolicy
-        self.relayBaseURLString = Self.normalizedURLString(relayBaseURLString)
-        self.autoCleanTrackingURLs = autoCleanTrackingURLs
-        self.maxHistoryCount = max(1, maxHistoryCount)
+        let trimmed = relayBaseURLString?.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.relayBaseURLString = trimmed?.isEmpty == false ? trimmed : nil
+        self.autoCleanTrackingURLs = autoCleanTrackingURLs; self.maxHistoryCount = max(1, maxHistoryCount)
     }
 
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        let lan = try container.decodeIfPresent(Bool.self, forKey: .isLANEnabled) ?? true
-        let preferP2P = try container.decodeIfPresent(Bool.self, forKey: .preferLANPeerToPeer) ?? false
-        let relay = try container.decodeIfPresent(Bool.self, forKey: .isRelayEnabled) ?? false
-        let cloudKit = try container.decodeIfPresent(Bool.self, forKey: .isCloudKitEnabled) ?? true
-        let cleanupPolicy = try container.decodeIfPresent(ICloudCleanupPolicy.self, forKey: .iCloudCleanupPolicy) ?? .disabled
-        let relayURL = try container.decodeIfPresent(String.self, forKey: .relayBaseURLString)
-        let cleanURLs = try container.decodeIfPresent(Bool.self, forKey: .autoCleanTrackingURLs) ?? true
-        let historyCount = try container.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? Self.defaultMaxHistoryCount
-
+        let c = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
-            isLANEnabled: lan,
-            preferLANPeerToPeer: preferP2P,
-            isRelayEnabled: relay,
-            isCloudKitEnabled: cloudKit,
-            iCloudCleanupPolicy: cleanupPolicy,
-            relayBaseURLString: relayURL,
-            autoCleanTrackingURLs: cleanURLs,
-            maxHistoryCount: historyCount
+            isLANEnabled: try c.decodeIfPresent(Bool.self, forKey: .isLANEnabled) ?? true,
+            preferLANPeerToPeer: try c.decodeIfPresent(Bool.self, forKey: .preferLANPeerToPeer) ?? false,
+            isRelayEnabled: try c.decodeIfPresent(Bool.self, forKey: .isRelayEnabled) ?? false,
+            isCloudKitEnabled: try c.decodeIfPresent(Bool.self, forKey: .isCloudKitEnabled) ?? true,
+            iCloudCleanupPolicy: try c.decodeIfPresent(ICloudCleanupPolicy.self, forKey: .iCloudCleanupPolicy) ?? .disabled,
+            relayBaseURLString: try c.decodeIfPresent(String.self, forKey: .relayBaseURLString),
+            autoCleanTrackingURLs: try c.decodeIfPresent(Bool.self, forKey: .autoCleanTrackingURLs) ?? true,
+            maxHistoryCount: try c.decodeIfPresent(Int.self, forKey: .maxHistoryCount) ?? Self.defaultMaxHistoryCount
         )
     }
 
-    /// Validated Relay base URL parsed from `relayBaseURLString`, if present and syntactically valid.
-    public var relayBaseURL: URL? {
-        relayBaseURLString.flatMap { RelayEndpoint.baseURL(from: $0) }
-    }
+    public var relayBaseURL: URL? { relayBaseURLString.flatMap(RelayEndpoint.baseURL(from:)) }
 
     public func isChannelEnabled(_ channel: SyncChannelKind) -> Bool {
-        switch channel {
-        case .lan:
-            return isLANEnabled
-        case .relay:
-            return isRelayEnabled
-        case .cloudKit:
-            return isCloudKitEnabled
-        }
+        switch channel { case .lan: return isLANEnabled; case .relay: return isRelayEnabled; case .cloudKit: return isCloudKitEnabled }
     }
 
-    /// Returns the App Group shared `UserDefaults` suite, falling back to `.standard` if unavailable.
-    public static func sharedUserDefaults() -> UserDefaults {
-        UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard
+    public static func sharedUserDefaults() -> UserDefaults { UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard }
+
+    public static func load(from userDefaults: UserDefaults = SyncSettings.sharedUserDefaults(), key: String = SyncSettings.storageKey) -> SyncSettings {
+        userDefaults.data(forKey: key).flatMap { try? JSONDecoder().decode(SyncSettings.self, from: $0) } ?? .default
     }
 
-    public static func load(
-        from userDefaults: UserDefaults = SyncSettings.sharedUserDefaults(),
-        key: String = SyncSettings.storageKey
-    ) -> SyncSettings {
-        guard let data = userDefaults.data(forKey: key),
-              let decoded = try? JSONDecoder().decode(SyncSettings.self, from: data) else {
-            return .default
-        }
-        return decoded
+    public func save(to userDefaults: UserDefaults = SyncSettings.sharedUserDefaults(), key: String = SyncSettings.storageKey) throws {
+        userDefaults.set(try JSONEncoder().encode(self), forKey: key)
     }
 
-    public func save(
-        to userDefaults: UserDefaults = SyncSettings.sharedUserDefaults(),
-        key: String = SyncSettings.storageKey
-    ) throws {
-        let data = try JSONEncoder().encode(self)
-        userDefaults.set(data, forKey: key)
-    }
-
-    public static func reset(
-        in userDefaults: UserDefaults = SyncSettings.sharedUserDefaults(),
-        key: String = SyncSettings.storageKey
-    ) {
+    public static func reset(in userDefaults: UserDefaults = SyncSettings.sharedUserDefaults(), key: String = SyncSettings.storageKey) {
         userDefaults.removeObject(forKey: key)
     }
+}
 
-    private static func normalizedURLString(_ raw: String?) -> String? {
-        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !trimmed.isEmpty else {
-            return nil
+public struct AppleSyncPreferences: Equatable, Sendable {
+    private enum Key {
+        static let lan = "clipnest.sync.lan.enabled", p2p = "clipnest.sync.lan.p2p_only"
+        static let relay = "clipnest.sync.relay.enabled", url = "clipnest.sync.relay.url", cloud = "clipnest.sync.cloudkit.enabled"
+        #if os(macOS)
+        static let capture = "clipnest.sync.auto_sync_local_copies", write = "clipnest.sync.auto_write_remote_pasteboard"
+        #else
+        static let capture = "clipnest.sync.autocapture.foreground", write = "clipnest.sync.autowrite.remote"
+        #endif
+    }
+
+    public var lanEnabled: Bool, lanPreferPeerToPeer: Bool, relayEnabled: Bool, relayURL: String
+    public var cloudKitEnabled: Bool, autoCapture: Bool, autoWriteRemoteToPasteboard: Bool, iCloudCleanupPolicy: ICloudCleanupPolicy
+
+    public init(lanEnabled: Bool, lanPreferPeerToPeer: Bool, relayEnabled: Bool, relayURL: String,
+                cloudKitEnabled: Bool, autoCapture: Bool, autoWriteRemoteToPasteboard: Bool, iCloudCleanupPolicy: ICloudCleanupPolicy) {
+        self.lanEnabled = lanEnabled; self.lanPreferPeerToPeer = lanPreferPeerToPeer; self.relayEnabled = relayEnabled; self.relayURL = relayURL
+        self.cloudKitEnabled = cloudKitEnabled; self.autoCapture = autoCapture
+        self.autoWriteRemoteToPasteboard = autoWriteRemoteToPasteboard; self.iCloudCleanupPolicy = iCloudCleanupPolicy
+    }
+
+    public static func load(from defaults: UserDefaults = .standard,
+                            shared: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID), preferShared: Bool = false) -> Self {
+        #if os(macOS)
+        let primary = defaults, fallback: UserDefaults? = nil
+        #else
+        let primary = preferShared ? shared ?? defaults : defaults, fallback = preferShared ? defaults : shared
+        #endif
+        func flag(_ k: String, default d: Bool) -> Bool {
+            if primary.object(forKey: k) != nil { return primary.bool(forKey: k) }
+            if let fallback, fallback.object(forKey: k) != nil { return fallback.bool(forKey: k) }
+            return d
         }
-        return trimmed
+        let stored = (primary.string(forKey: Key.url) ?? fallback?.string(forKey: Key.url) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return Self(
+            lanEnabled: flag(Key.lan, default: true), lanPreferPeerToPeer: flag(Key.p2p, default: false),
+            relayEnabled: flag(Key.relay, default: AppGroupConfig.hasDefaultRelayURL),
+            relayURL: stored.isEmpty ? AppGroupConfig.defaultRelayURLString : stored,
+            cloudKitEnabled: flag(Key.cloud, default: false), autoCapture: flag(Key.capture, default: true),
+            autoWriteRemoteToPasteboard: flag(Key.write, default: true),
+            iCloudCleanupPolicy: ICloudCleanupPolicy.load(from: primary, fallback: preferShared ? defaults : shared)
+        )
+    }
+
+    public func save(to defaults: UserDefaults = .standard, shared: UserDefaults? = UserDefaults(suiteName: AppGroupConfig.appGroupID)) {
+        let targets = [defaults, shared].compactMap { $0 }
+        #if os(macOS)
+        let hosts = [defaults]
+        #else
+        let hosts = targets
+        #endif
+        for host in hosts {
+            host.set(lanEnabled, forKey: Key.lan); host.set(lanPreferPeerToPeer, forKey: Key.p2p)
+            host.set(relayEnabled, forKey: Key.relay); host.set(relayURL.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Key.url)
+            host.set(cloudKitEnabled, forKey: Key.cloud); host.set(autoCapture, forKey: Key.capture); host.set(autoWriteRemoteToPasteboard, forKey: Key.write)
+        }
+        iCloudCleanupPolicy.save(to: targets)
+    }
+
+    public var normalizedRelayURL: URL? { RelayEndpoint.baseURL(from: relayURL) }
+
+    public var activeChannelsSummary: String {
+        var names: [String] = []
+        if lanEnabled { names.append(lanPreferPeerToPeer ? "局域网(仅P2P)" : "局域网") }
+        if relayEnabled, normalizedRelayURL != nil { names.append("云中继") }
+        if cloudKitEnabled { names.append("iCloud") }
+        return names.isEmpty ? "仅本地模式" : names.joined(separator: " · ")
+    }
+
+    public func relayClient(roomAuthToken: String?) -> RelayBlobClient? {
+        guard relayEnabled, let url = normalizedRelayURL else { return nil }
+        return RelayBlobClient(relayBaseURL: url, roomAuthToken: roomAuthToken)
+    }
+
+    public func makeCoordinator(deviceID: String, deviceName: String, store: any ClipStore, mediaStore: MediaFileStore, crypto: E2EECrypto) -> (SyncCoordinator, CloudKitTransport?) {
+        let creds = try? crypto.transportCredentials()
+        let lan = lanEnabled ? creds.map { LANTransport(deviceID: deviceID, credentials: $0.lan, preferPeerToPeer: lanPreferPeerToPeer) } : nil
+        let relay: RelayTransport? = creds.flatMap { s in
+            guard relayEnabled, let url = normalizedRelayURL else { return nil }
+            return RelayTransport(baseURL: url, roomID: s.roomID, deviceID: deviceID, roomAuthToken: s.roomAuthToken)
+        }
+        let cloud = cloudKitEnabled && creds != nil ? CloudKitTransport(cleanupPolicy: iCloudCleanupPolicy) : nil
+        let coordinator = SyncCoordinator(
+            deviceID: deviceID, deviceName: deviceName, store: store, mediaStore: mediaStore, crypto: crypto,
+            lanTransport: lan, relayTransport: relay, cloudKitTransport: cloud,
+            blobClient: creds.flatMap { relayClient(roomAuthToken: $0.roomAuthToken) }
+        )
+        return (coordinator, cloud)
     }
 }

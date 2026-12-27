@@ -5,33 +5,22 @@ import UIKit
 /// Compact, memory-conscious clipboard picker rendered inside the iOS Custom Keyboard Extension.
 struct KeyboardClipListView: View {
     enum CategoryFilter: String, CaseIterable, Identifiable {
-        case all = "全部"
-        case pinned = "置顶"
-        case text = "文本"
-        case url = "链接"
-        case image = "图片"
-        case color = "颜色"
-
+        case all = "全部", pinned = "置顶", text = "文本", url = "链接", image = "图片", color = "颜色"
         var id: String { rawValue }
-
         var symbolName: String {
             switch self {
-            case .all: return "square.grid.2x2"
-            case .pinned: return "pin.fill"
-            case .text: return "text.alignleft"
-            case .url: return "link"
-            case .image: return "photo"
-            case .color: return "paintpalette"
+            case .all: "square.grid.2x2"
+            case .pinned: "pin.fill"
+            case .text: "text.alignleft"
+            case .url: "link"
+            case .image: "photo"
+            case .color: "paintpalette"
             }
         }
     }
 
     enum QuickSearchTag: String, CaseIterable, Identifiable {
-        case code = "验证码"
-        case email = "邮箱"
-        case ocr = "识图"
-        case recent = "今天"
-
+        case code = "验证码", email = "邮箱", ocr = "识图", recent = "今天"
         var id: String { rawValue }
     }
 
@@ -45,95 +34,48 @@ struct KeyboardClipListView: View {
     @State private var selectedDeviceID: String?
     @State private var backspaceRepeatTask: Task<Void, Never>?
 
-    private let columns = [
-        GridItem(.flexible(), spacing: 8),
-        GridItem(.flexible(), spacing: 8),
-    ]
-
-    private var remoteDevices: [ClipDeviceSummary] {
-        session.knownDevices.filter { $0.deviceID != session.localDeviceID }
-    }
-
-    private var hasMultipleDevices: Bool {
-        session.knownDevices.count > 1
-    }
-
-    private var hasActiveQuickFilter: Bool {
-        activeSearchTag != nil || selectedDeviceID != nil
-    }
+    private let columns = [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+    private var remoteDevices: [ClipDeviceSummary] { session.knownDevices.filter { $0.deviceID != session.localDeviceID } }
+    private var hasActiveQuickFilter: Bool { activeSearchTag != nil || selectedDeviceID != nil }
 
     private var filteredItems: [ClipItem] {
         session.items.filter { item in
-            if let selectedDeviceID, item.originDeviceID != selectedDeviceID {
-                return false
+            if let selectedDeviceID, item.originDeviceID != selectedDeviceID { return false }
+            let categoryOK = switch selectedCategory {
+            case .all: true
+            case .pinned: item.isPinned
+            case .text: item.kind == .text
+            case .url: item.kind == .url
+            case .image: item.kind == .image
+            case .color: item.kind == .color
             }
-
-            switch selectedCategory {
-            case .all:
-                break
-            case .pinned:
-                guard item.isPinned else { return false }
-            case .text:
-                guard item.kind == .text else { return false }
-            case .url:
-                guard item.kind == .url else { return false }
-            case .image:
-                guard item.kind == .image else { return false }
-            case .color:
-                guard item.kind == .color else { return false }
+            guard categoryOK else { return false }
+            guard let tag = activeSearchTag else { return true }
+            return switch tag {
+            case .code: item.tags.contains("code")
+            case .email: item.tags.contains("email")
+            case .ocr: item.tags.contains("ocr") || (item.kind == .image && !(item.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true))
+            case .recent: Calendar.current.isDateInToday(item.createdAt)
             }
-
-            if let activeSearchTag {
-                switch activeSearchTag {
-                case .code:
-                    guard item.tags.contains("code") else { return false }
-                case .email:
-                    guard item.tags.contains("email") else { return false }
-                case .ocr:
-                    let hasOCRText = item.kind == .image
-                        && !(item.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-                    guard hasOCRText || item.tags.contains("ocr") else { return false }
-                case .recent:
-                    guard Calendar.current.isDateInToday(item.createdAt) else { return false }
-                }
-            }
-            return true
         }
     }
 
     var body: some View {
         VStack(spacing: 6) {
             topFilterBar
-
-            if showQuickSearchBar {
-                quickSearchStrip
-                    .transition(.opacity.combined(with: .move(edge: .top)))
-            }
-
-            if !session.hasFullAccess {
-                openAccessHintStrip
-            }
-
-            clipGridArea
-                .overlay(alignment: .top) {
-                    if let banner = session.banner {
-                        bannerView(banner)
-                            .padding(.top, 4)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
+            if showQuickSearchBar { quickSearchStrip.transition(.opacity.combined(with: .move(edge: .top))) }
+            if !session.hasFullAccess { openAccessHintStrip }
+            clipGridArea.overlay(alignment: .top) {
+                if let banner = session.banner {
+                    bannerView(banner).padding(.top, 4).transition(.move(edge: .top).combined(with: .opacity))
                 }
-
+            }
             bottomQuickActionBar
         }
-        .padding(.horizontal, 8)
-        .padding(.top, 6)
-        .padding(.bottom, 6)
+        .padding(.horizontal, 8).padding(.vertical, 6)
         .animation(reduceMotion ? .easeInOut(duration: 0.16) : .snappy(duration: 0.22), value: showQuickSearchBar)
         .animation(reduceMotion ? .easeInOut(duration: 0.16) : .snappy(duration: 0.22), value: session.banner?.id)
-        .onDisappear {
-            backspaceRepeatTask?.cancel()
-            backspaceRepeatTask = nil
-        }
+        .onDisappear { backspaceRepeatTask?.cancel(); backspaceRepeatTask = nil }
     }
 
     // MARK: - Top Filter & Sync Bar
@@ -143,22 +85,14 @@ struct KeyboardClipListView: View {
             Button {
                 withAnimation(reduceMotion ? .easeInOut(duration: 0.15) : .snappy(duration: 0.2)) {
                     showQuickSearchBar.toggle()
-                    if !showQuickSearchBar {
-                        activeSearchTag = nil
-                        selectedDeviceID = nil
-                    }
+                    if !showQuickSearchBar { activeSearchTag = nil; selectedDeviceID = nil }
                 }
             } label: {
                 Image(systemName: hasActiveQuickFilter ? "line.3.horizontal.decrease.circle.fill" : "magnifyingglass")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(showQuickSearchBar || hasActiveQuickFilter ? Color.white : .primary)
                     .frame(width: 28, height: 28)
-                    .background(
-                        showQuickSearchBar || hasActiveQuickFilter
-                            ? Color.accentColor
-                            : pillFillColor,
-                        in: Circle()
-                    )
+                    .background(showQuickSearchBar || hasActiveQuickFilter ? Color.accentColor : pillFillColor, in: Circle())
             }
             .buttonStyle(.plain)
             .accessibilityLabel("快捷筛选")
@@ -166,20 +100,15 @@ struct KeyboardClipListView: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(CategoryFilter.allCases) { category in
-                        let isSelected = selectedCategory == category
-                        Button {
-                            selectedCategory = category
-                        } label: {
+                        let selected = selectedCategory == category
+                        Button { selectedCategory = category } label: {
                             HStack(spacing: 4) {
-                                Image(systemName: category.symbolName)
-                                    .font(.caption2.weight(.semibold))
-                                Text(category.rawValue)
-                                    .font(.caption.weight(.semibold))
+                                Image(systemName: category.symbolName).font(.caption2.weight(.semibold))
+                                Text(category.rawValue).font(.caption.weight(.semibold))
                             }
-                            .foregroundStyle(isSelected ? Color.white : .primary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 28)
-                            .background(isSelected ? Color.accentColor : pillFillColor, in: Capsule())
+                            .foregroundStyle(selected ? Color.white : .primary)
+                            .padding(.horizontal, 10).frame(height: 28)
+                            .background(selected ? Color.accentColor : pillFillColor, in: Capsule())
                         }
                         .buttonStyle(.plain)
                     }
@@ -187,24 +116,14 @@ struct KeyboardClipListView: View {
             }
 
             if session.hasFullAccess {
-                Button {
-                    session.syncCurrentPasteboard()
-                } label: {
+                Button { session.syncCurrentPasteboard() } label: {
                     HStack(spacing: 4) {
-                        if session.isSyncingPasteboard {
-                            ProgressView()
-                                .controlSize(.mini)
-                        } else {
-                            Image(systemName: "tray.and.arrow.down")
-                                .font(.caption2.weight(.semibold))
-                        }
-                        Text("收录当前剪贴板")
-                            .font(.caption2.weight(.semibold))
-                            .lineLimit(1)
+                        if session.isSyncingPasteboard { ProgressView().controlSize(.mini) }
+                        else { Image(systemName: "tray.and.arrow.down").font(.caption2.weight(.semibold)) }
+                        Text("收录当前剪贴板").font(.caption2.weight(.semibold)).lineLimit(1)
                     }
                     .foregroundStyle(Color.accentColor)
-                    .padding(.horizontal, 9)
-                    .frame(height: 28)
+                    .padding(.horizontal, 9).frame(height: 28)
                     .background(Color.accentColor.opacity(colorScheme == .dark ? 0.20 : 0.12), in: Capsule())
                 }
                 .buttonStyle(.plain)
@@ -215,106 +134,57 @@ struct KeyboardClipListView: View {
 
     private var quickSearchStrip: some View {
         HStack(spacing: 6) {
-            Text("快筛")
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.secondary)
-
+            Text("快筛").font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
-                    if hasMultipleDevices {
+                    if session.knownDevices.count > 1 {
                         ForEach(remoteDevices) { device in
-                            let isSelected = selectedDeviceID == device.deviceID
                             let label = device.deviceName.isEmpty ? "其他设备" : device.deviceName
-                            Button {
-                                selectedDeviceID = isSelected ? nil : device.deviceID
-                            } label: {
-                                HStack(spacing: 3.5) {
-                                    Image(systemName: ClipDeviceSymbol.systemName(for: label))
-                                        .font(.system(size: 9, weight: .semibold))
-                                    Text(label)
-                                        .font(.caption2.weight(.medium))
-                                        .lineLimit(1)
-                                }
-                                .foregroundStyle(isSelected ? Color.white : Color.accentColor)
-                                .padding(.horizontal, 9)
-                                .frame(height: 24)
-                                .background(
-                                    isSelected
-                                        ? Color.accentColor
-                                        : Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.11),
-                                    in: Capsule()
-                                )
+                            quickFilterPill(title: label, symbol: ClipDeviceSymbol.systemName(for: label), selected: selectedDeviceID == device.deviceID, accentTint: true) {
+                                selectedDeviceID = selectedDeviceID == device.deviceID ? nil : device.deviceID
                             }
-                            .buttonStyle(.plain)
                         }
-
-                        let localSelected = selectedDeviceID == session.localDeviceID
-                        Button {
-                            selectedDeviceID = localSelected ? nil : session.localDeviceID
-                        } label: {
-                            HStack(spacing: 3.5) {
-                                Image(systemName: ClipDeviceSymbol.systemName(for: UIDevice.current.name))
-                                    .font(.system(size: 9, weight: .semibold))
-                                Text("本机")
-                                    .font(.caption2.weight(.medium))
-                            }
-                            .foregroundStyle(localSelected ? Color.white : .primary)
-                            .padding(.horizontal, 9)
-                            .frame(height: 24)
-                            .background(
-                                localSelected ? Color.accentColor : pillFillColor,
-                                in: Capsule()
-                            )
+                        quickFilterPill(title: "本机", symbol: ClipDeviceSymbol.systemName(for: UIDevice.current.name), selected: selectedDeviceID == session.localDeviceID, accentTint: false) {
+                            selectedDeviceID = selectedDeviceID == session.localDeviceID ? nil : session.localDeviceID
                         }
-                        .buttonStyle(.plain)
                     }
-
                     ForEach(QuickSearchTag.allCases) { tag in
-                        let isSelected = activeSearchTag == tag
-                        Button {
-                            activeSearchTag = isSelected ? nil : tag
-                        } label: {
-                            Text(tag.rawValue)
-                                .font(.caption2.weight(.medium))
-                                .foregroundStyle(isSelected ? Color.white : .primary)
-                                .padding(.horizontal, 9)
-                                .frame(height: 24)
-                                .background(
-                                    isSelected ? Color.accentColor : pillFillColor,
-                                    in: Capsule()
-                                )
+                        quickFilterPill(title: tag.rawValue, symbol: nil, selected: activeSearchTag == tag, accentTint: false) {
+                            activeSearchTag = activeSearchTag == tag ? nil : tag
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
-
             if hasActiveQuickFilter {
-                Button("清除") {
-                    activeSearchTag = nil
-                    selectedDeviceID = nil
-                }
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(Color.accentColor)
-                .buttonStyle(.plain)
+                Button("清除") { activeSearchTag = nil; selectedDeviceID = nil }
+                    .font(.caption2.weight(.semibold)).foregroundStyle(Color.accentColor).buttonStyle(.plain)
             }
         }
         .padding(.horizontal, 2)
     }
 
+    private func quickFilterPill(title: String, symbol: String?, selected: Bool, accentTint: Bool, action: @escaping () -> Void) -> some View {
+        let fg: Color = selected ? .white : (accentTint ? .accentColor : .primary)
+        let bg: Color = selected ? .accentColor : (accentTint ? Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.11) : pillFillColor)
+        return Button(action: action) {
+            HStack(spacing: 3.5) {
+                if let symbol { Image(systemName: symbol).font(.system(size: 9, weight: .semibold)) }
+                Text(title).font(.caption2.weight(.medium)).lineLimit(1)
+            }
+            .foregroundStyle(fg)
+            .padding(.horizontal, 9).frame(height: 24)
+            .background(bg, in: Capsule())
+        }
+        .buttonStyle(.plain)
+    }
+
     private var openAccessHintStrip: some View {
         HStack(spacing: 6) {
-            Image(systemName: "info.circle.fill")
-                .font(.caption2)
-                .foregroundStyle(.orange)
-            Text("开启「允许完全访问」即可收录当前剪贴板并复制图片")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            Image(systemName: "info.circle.fill").font(.caption2).foregroundStyle(.orange)
+            Text("开启「允许完全访问」即可收录当前剪贴板并复制图片").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             Spacer(minLength: 0)
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 10).padding(.vertical, 5)
         .background(Color.orange.opacity(colorScheme == .dark ? 0.16 : 0.10), in: RoundedRectangle(cornerRadius: 8))
     }
 
@@ -323,17 +193,12 @@ struct KeyboardClipListView: View {
     private var clipGridArea: some View {
         Group {
             if session.isLoading && session.items.isEmpty {
-                ProgressView("正在读取剪存…")
-                    .font(.caption)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                ProgressView("正在读取剪存…").font(.caption).frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if filteredItems.isEmpty {
                 VStack(spacing: 4) {
-                    Image(systemName: "doc.on.clipboard")
-                        .font(.subheadline)
-                        .foregroundStyle(.tertiary)
+                    Image(systemName: "doc.on.clipboard").font(.subheadline).foregroundStyle(.tertiary)
                     Text(selectedCategory == .all && !hasActiveQuickFilter ? "暂无剪贴板记录" : "当前筛选下暂无记录")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .font(.caption).foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
@@ -362,174 +227,79 @@ struct KeyboardClipListView: View {
     private var bottomQuickActionBar: some View {
         HStack(spacing: 6) {
             if session.needsInputModeSwitchKey {
-                keyActionButton(
-                    systemImage: "globe",
-                    accessibilityLabel: "切换输入法",
-                    width: 42
-                ) {
-                    session.switchKeyboard()
-                }
+                keyActionButton(systemImage: "globe", accessibilityLabel: "切换输入法", width: 42) { session.switchKeyboard() }
             }
+            Button { session.insertSpace() } label: {
+                keyCap(fill: keyFillColor) { Text("空格").font(.footnote.weight(.medium)).frame(maxWidth: .infinity) }
+            }
+            .buttonStyle(.plain)
 
-            Button {
-                session.insertSpace()
-            } label: {
-                Text("空格")
-                    .font(.footnote.weight(.medium))
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity)
-                    .frame(height: 36)
-                    .background(keyFillColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                    .overlay {
-                        RoundedRectangle(cornerRadius: 8, style: .continuous)
-                            .strokeBorder(cardBorderColor, lineWidth: 0.5)
+            Button { session.insertReturn() } label: {
+                keyCap(fill: keySecondaryFillColor, width: 68) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "return").font(.caption.weight(.semibold))
+                        Text("换行").font(.footnote.weight(.medium))
                     }
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                session.insertReturn()
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "return")
-                        .font(.caption.weight(.semibold))
-                    Text("换行")
-                        .font(.footnote.weight(.medium))
-                }
-                .foregroundStyle(.primary)
-                .frame(width: 68, height: 36)
-                .background(keySecondaryFillColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(cardBorderColor, lineWidth: 0.5)
                 }
             }
             .buttonStyle(.plain)
 
-            backspaceButton
-
-            keyActionButton(
-                systemImage: "keyboard.chevron.compact.down",
-                accessibilityLabel: "收起键盘",
-                width: 40
-            ) {
-                session.dismissKeyboard()
-            }
-        }
-    }
-
-    private var backspaceButton: some View {
-        Image(systemName: "delete.left")
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.primary)
-            .frame(width: 46, height: 36)
-            .background(keySecondaryFillColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(cardBorderColor, lineWidth: 0.5)
+            keyCap(fill: keySecondaryFillColor, width: 46) {
+                Image(systemName: "delete.left").font(.subheadline.weight(.medium))
             }
             .contentShape(Rectangle())
-            .onTapGesture {
-                session.deleteBackward()
-            }
-            .onLongPressGesture(minimumDuration: 0.35, pressing: { isPressing in
-                if isPressing {
-                    startBackspaceRepeat()
-                } else {
-                    stopBackspaceRepeat()
-                }
+            .onTapGesture { session.deleteBackward() }
+            .onLongPressGesture(minimumDuration: 0.35, pressing: { pressing in
+                backspaceRepeatTask?.cancel()
+                backspaceRepeatTask = pressing ? Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(360))
+                    while !Task.isCancelled { session.deleteBackward(); try? await Task.sleep(for: .milliseconds(75)) }
+                } : nil
             }, perform: {})
             .accessibilityLabel("退格")
             .accessibilityAddTraits(.isButton)
-    }
 
-    private func startBackspaceRepeat() {
-        backspaceRepeatTask?.cancel()
-        backspaceRepeatTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(360))
-            while !Task.isCancelled {
-                session.deleteBackward()
-                try? await Task.sleep(for: .milliseconds(75))
-            }
+            keyActionButton(systemImage: "keyboard.chevron.compact.down", accessibilityLabel: "收起键盘", width: 40) { session.dismissKeyboard() }
         }
     }
 
-    private func stopBackspaceRepeat() {
-        backspaceRepeatTask?.cancel()
-        backspaceRepeatTask = nil
-    }
-
-    private func keyActionButton(
-        systemImage: String,
-        accessibilityLabel: String,
-        width: CGFloat,
-        action: @escaping () -> Void
-    ) -> some View {
+    private func keyActionButton(systemImage: String, accessibilityLabel: String, width: CGFloat, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: systemImage)
-                .font(.subheadline.weight(.medium))
-                .foregroundStyle(.primary)
-                .frame(width: width, height: 36)
-                .background(keySecondaryFillColor, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(cardBorderColor, lineWidth: 0.5)
-                }
+            keyCap(fill: keySecondaryFillColor, width: width) {
+                Image(systemName: systemImage).font(.subheadline.weight(.medium))
+            }
         }
         .buttonStyle(.plain)
         .accessibilityLabel(accessibilityLabel)
     }
 
+    private func keyCap<Content: View>(fill: Color, width: CGFloat? = nil, @ViewBuilder content: () -> Content) -> some View {
+        content()
+            .foregroundStyle(.primary)
+            .frame(width: width, height: 36)
+            .background(fill, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(cardBorderColor, lineWidth: 0.5) }
+    }
+
     private func bannerView(_ banner: KeyboardSessionModel.BannerState) -> some View {
-        let tint: Color = switch banner.tone {
-        case .success: .green
-        case .info: .accentColor
-        case .warning: .orange
-        }
+        let tint: Color = switch banner.tone { case .success: .green; case .info: .accentColor; case .warning: .orange }
         return HStack(spacing: 6) {
-            Image(systemName: banner.symbolName)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(tint)
-            Text(banner.message)
-                .font(.caption.weight(.medium))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
+            Image(systemName: banner.symbolName).font(.caption.weight(.semibold)).foregroundStyle(tint)
+            Text(banner.message).font(.caption.weight(.medium)).foregroundStyle(.primary).lineLimit(1)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.horizontal, 12).padding(.vertical, 6)
         .background(.ultraThinMaterial, in: Capsule())
-        .overlay {
-            Capsule()
-                .strokeBorder(tint.opacity(0.35), lineWidth: 0.75)
-        }
+        .overlay { Capsule().strokeBorder(tint.opacity(0.35), lineWidth: 0.75) }
         .shadow(color: .black.opacity(0.12), radius: 8, y: 3)
         .allowsHitTesting(false)
     }
 
-    // MARK: - Adaptive Surface Colors
-
-    private var pillFillColor: Color {
-        colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.06)
-    }
-
-    private var cardFillColor: Color {
-        colorScheme == .dark ? Color(white: 0.22, opacity: 0.92) : Color.white.opacity(0.95)
-    }
-
-    private var cardBorderColor: Color {
-        colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08)
-    }
-
-    private var keyFillColor: Color {
-        colorScheme == .dark ? Color(white: 0.34, opacity: 0.95) : Color.white.opacity(0.96)
-    }
-
-    private var keySecondaryFillColor: Color {
-        colorScheme == .dark ? Color(white: 0.24, opacity: 0.92) : Color(white: 0.82, opacity: 0.85)
-    }
+    private var pillFillColor: Color { colorScheme == .dark ? Color.white.opacity(0.12) : Color.black.opacity(0.06) }
+    private var cardFillColor: Color { colorScheme == .dark ? Color(white: 0.22, opacity: 0.92) : Color.white.opacity(0.95) }
+    private var cardBorderColor: Color { colorScheme == .dark ? Color.white.opacity(0.10) : Color.black.opacity(0.08) }
+    private var keyFillColor: Color { colorScheme == .dark ? Color(white: 0.34, opacity: 0.95) : Color.white.opacity(0.96) }
+    private var keySecondaryFillColor: Color { colorScheme == .dark ? Color(white: 0.24, opacity: 0.92) : Color(white: 0.82, opacity: 0.85) }
 }
-
-// MARK: - Compact Clip Card
 
 private struct KeyboardClipCard: View {
     let item: ClipItem
@@ -539,26 +309,11 @@ private struct KeyboardClipCard: View {
     let onTap: () -> Void
     let onCopyPasteboard: () -> Void
 
-    private var hasUsableText: Bool {
-        !(item.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
-    }
-
-    private var originLabel: String {
-        if isLocalOrigin { return "本机" }
-        return item.originDeviceName.isEmpty ? "其他设备" : item.originDeviceName
-    }
-
-    private var originSymbol: String {
-        ClipDeviceSymbol.systemName(for: item.originDeviceName)
-    }
-
+    private var hasUsableText: Bool { !(item.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) }
+    private var originLabel: String { isLocalOrigin ? "本机" : (item.originDeviceName.isEmpty ? "其他设备" : item.originDeviceName) }
     private var urlHost: String? {
-        guard item.kind == .url,
-              let raw = item.text?.trimmingCharacters(in: .whitespacesAndNewlines),
-              let host = URL(string: raw)?.host,
-              !host.isEmpty else {
-            return nil
-        }
+        guard item.kind == .url, let raw = item.text?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let host = URL(string: raw)?.host, !host.isEmpty else { return nil }
         return host.replacingOccurrences(of: "^www\\.", with: "", options: .regularExpression)
     }
 
@@ -567,138 +322,72 @@ private struct KeyboardClipCard: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(spacing: 5) {
                     leadingBadge
-
                     Spacer(minLength: 2)
-
-                    if item.isPinned {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(.orange)
-                    }
-
+                    if item.isPinned { Image(systemName: "pin.fill").font(.system(size: 9, weight: .semibold)).foregroundStyle(.orange) }
                     if item.kind == .image && hasUsableText {
-                        Text("OCR")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.teal)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Color.teal.opacity(0.14), in: Capsule())
+                        Text("OCR").font(.system(size: 9, weight: .bold)).foregroundStyle(.teal)
+                            .padding(.horizontal, 4).padding(.vertical, 1).background(Color.teal.opacity(0.14), in: Capsule())
                     }
-
                     Button(action: onCopyPasteboard) {
-                        Image(systemName: "doc.on.doc")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20, height: 20)
-                            .contentShape(Rectangle().inset(by: -8))
+                        Image(systemName: "doc.on.doc").font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
+                            .frame(width: 20, height: 20).contentShape(Rectangle().inset(by: -8))
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel("复制到系统剪贴板")
                 }
-
-                contentPreview
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                contentPreview.frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
-            .padding(.horizontal, 9)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 9).padding(.vertical, 7)
             .frame(maxWidth: .infinity, minHeight: 68, maxHeight: 74, alignment: .topLeading)
             .background(cardFill, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
-            .overlay {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(borderColor, lineWidth: 0.6)
-            }
+            .overlay { RoundedRectangle(cornerRadius: 11, style: .continuous).strokeBorder(borderColor, lineWidth: 0.6) }
         }
         .buttonStyle(.plain)
     }
 
-    @ViewBuilder
     private var leadingBadge: some View {
         HStack(spacing: 4) {
-            if item.kind == .color, let hex = item.text, let color = parseHexColor(hex) {
-                Circle()
-                    .fill(color)
-                    .overlay {
-                        Circle().strokeBorder(.primary.opacity(0.2), lineWidth: 0.5)
-                    }
-                    .frame(width: 11, height: 11)
+            if item.kind == .color, let hex = item.text, let c = HexColor(hexString: hex) {
+                Circle().fill(Color(.sRGB, red: c.red, green: c.green, blue: c.blue, opacity: c.alpha))
+                    .overlay { Circle().strokeBorder(.primary.opacity(0.2), lineWidth: 0.5) }.frame(width: 11, height: 11)
             } else {
-                Image(systemName: kindSymbol)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(kindTint)
+                Image(systemName: kindMeta.0).font(.system(size: 10, weight: .semibold)).foregroundStyle(kindMeta.1)
             }
-
-            Image(systemName: originSymbol)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(isLocalOrigin ? Color.secondary : Color.accentColor)
-
-            Text(originLabel)
-                .font(.caption2.weight(.medium))
-                .foregroundStyle(isLocalOrigin ? Color.secondary : Color.accentColor.opacity(0.9))
-                .lineLimit(1)
+            Image(systemName: ClipDeviceSymbol.systemName(for: item.originDeviceName))
+                .font(.system(size: 9, weight: .semibold)).foregroundStyle(isLocalOrigin ? Color.secondary : Color.accentColor)
+            Text(originLabel).font(.caption2.weight(.medium))
+                .foregroundStyle(isLocalOrigin ? Color.secondary : Color.accentColor.opacity(0.9)).lineLimit(1)
         }
     }
 
     @ViewBuilder
     private var contentPreview: some View {
-        if item.kind == .image, let thumbData = item.thumbnailData, let uiImage = UIImage(data: thumbData) {
+        if item.kind == .image, let data = item.thumbnailData, let uiImage = UIImage(data: data) {
             HStack(spacing: 6) {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 34, height: 34)
+                Image(uiImage: uiImage).resizable().scaledToFill().frame(width: 34, height: 34)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-
                 Text(hasUsableText ? item.previewSnippet(maxLength: 70) : (item.formattedMediaSize ?? "轻点复制图片"))
-                    .font(.caption)
-                    .foregroundStyle(hasUsableText ? .primary : .secondary)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.leading)
+                    .font(.caption).foregroundStyle(hasUsableText ? .primary : .secondary).lineLimit(2).multilineTextAlignment(.leading)
             }
         } else if item.kind == .url, let host = urlHost {
             VStack(alignment: .leading, spacing: 1) {
-                Text(host)
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
-                Text(item.previewSnippet(maxLength: 70))
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Text(host).font(.caption.weight(.semibold)).foregroundStyle(.primary).lineLimit(1)
+                Text(item.previewSnippet(maxLength: 70)).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
             }
         } else {
-            Text(item.previewSnippet(maxLength: 90))
-                .font(item.kind == .color ? .caption.monospaced() : .caption)
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
+            Text(item.previewSnippet(maxLength: 90)).font(item.kind == .color ? .caption.monospaced() : .caption)
+                .foregroundStyle(.primary).lineLimit(2).multilineTextAlignment(.leading)
         }
     }
 
-    private var kindSymbol: String {
+    private var kindMeta: (String, Color) {
         switch item.kind {
-        case .text: return "text.alignleft"
-        case .url: return "link"
-        case .image: return "photo"
-        case .video: return "video"
-        case .color: return "paintpalette"
-        case .file: return "doc"
-        }
-    }
-
-    private var kindTint: Color {
-        switch item.kind {
-        case .text: return .indigo
-        case .url: return .blue
-        case .image: return .teal
-        case .video: return .purple
-        case .color: return .pink
-        case .file: return .orange
-        }
-    }
-
-    private func parseHexColor(_ raw: String) -> Color? {
-        HexColor(hexString: raw).map {
-            Color(.sRGB, red: $0.red, green: $0.green, blue: $0.blue, opacity: $0.alpha)
+        case .text: ("text.alignleft", .indigo)
+        case .url: ("link", .blue)
+        case .image: ("photo", .teal)
+        case .video: ("video", .purple)
+        case .color: ("paintpalette", .pink)
+        case .file: ("doc", .orange)
         }
     }
 }

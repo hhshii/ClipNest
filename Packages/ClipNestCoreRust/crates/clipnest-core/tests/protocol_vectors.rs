@@ -215,6 +215,12 @@ fn verify_content_classifier() {
     assert_eq!(url.kind, ClipContentKind::Url);
     assert_eq!(url.tags, vec!["url"]);
     assert_eq!(url.cleaned_text, "https://example.com/p?id=1#sec");
+    let fragment_only = "https://example.com/#/view?utm_source=keep";
+    assert_eq!(clean_tracking_parameters(fragment_only), fragment_only);
+    assert_eq!(
+        clean_tracking_parameters("https://example.com/?q=a%2Bb&%75tm_term=ad#x?utm_id=1"),
+        "https://example.com/?q=a%2Bb#x?utm_id=1"
+    );
 
     assert_eq!(
         clean_tracking_parameters("https://example.com/?utm_medium=social&spm=123"),

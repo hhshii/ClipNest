@@ -1,7 +1,6 @@
 use clipnest_core::{classifier, crypto, CORE_VERSION};
-use std::panic::catch_unwind;
-use std::ptr;
-use std::slice;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::{ptr, slice};
 
 const CN_OK: i32 = 0;
 const CN_ERR_INVALID_ARG: i32 = -1;
@@ -11,293 +10,133 @@ const CN_ERR_PANIC: i32 = -99;
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
-pub struct CnByteBuf {
-    pub ptr: *mut u8,
-    pub len: usize,
-}
+pub struct CnByteBuf { pub ptr: *mut u8, pub len: usize }
 
 impl CnByteBuf {
-    #[inline]
-    fn empty() -> Self {
-        Self {
-            ptr: ptr::null_mut(),
-            len: 0,
-        }
-    }
-
+    #[inline] fn empty() -> Self { Self { ptr: ptr::null_mut(), len: 0 } }
     #[inline]
     fn from_vec(v: Vec<u8>) -> Self {
-        if v.is_empty() {
-            return Self::empty();
-        }
+        if v.is_empty() { return Self::empty(); }
         let boxed = v.into_boxed_slice();
         let len = boxed.len();
-        let ptr = Box::into_raw(boxed) as *mut u8;
-        Self { ptr, len }
+        Self { ptr: Box::into_raw(boxed) as *mut u8, len }
+    }
+}
+
+#[inline]
+fn ffi_try(f: impl FnOnce() -> Result<(), i32>) -> i32 {
+    match catch_unwind(AssertUnwindSafe(f)) { Ok(Ok(())) => CN_OK, Ok(Err(code)) => code, Err(_) => CN_ERR_PANIC }
+}
+
+#[inline]
+unsafe fn slice_from_ptr<'a>(p: *const u8, len: usize) -> Result<&'a [u8], i32> {
+    if len == 0 { Ok(&[]) } else if p.is_null() { Err(CN_ERR_INVALID_ARG) } else { Ok(slice::from_raw_parts(p, len)) }
+}
+
+#[inline]
+unsafe fn array_ref<'a, const N: usize>(p: *const u8) -> Result<&'a [u8; N], i32> {
+    if p.is_null() { Err(CN_ERR_INVALID_ARG) } else { Ok(&*(p as *const [u8; N])) }
+}
+
+#[inline]
+unsafe fn store_buf(out_buf: *mut CnByteBuf, res: Result<Vec<u8>, crypto::CryptoError>) -> Result<(), i32> {
+    match res {
+        Ok(v) => { *out_buf = CnByteBuf::from_vec(v); Ok(()) }
+        Err(_) => { *out_buf = CnByteBuf::empty(); Err(CN_ERR_CRYPTO) }
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cn_free_buf(buf: CnByteBuf) {
-    if !buf.ptr.is_null() && buf.len > 0 {
-        let slice_ptr = ptr::slice_from_raw_parts_mut(buf.ptr, buf.len);
-        drop(Box::from_raw(slice_ptr));
-    }
+    if !buf.ptr.is_null() && buf.len > 0 { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(buf.ptr, buf.len))); }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn cn_core_version() -> i32 {
-    CORE_VERSION
-}
+pub unsafe extern "C" fn cn_core_version() -> i32 { CORE_VERSION }
 
 #[no_mangle]
-pub unsafe extern "C" fn cn_pbkdf2_v1(
-    pass_ptr: *const u8,
-    pass_len: usize,
-    out32: *mut u8,
-) -> i32 {
-    catch_unwind(|| {
-        if pass_ptr.is_null() || pass_len == 0 || out32.is_null() {
-            return CN_ERR_INVALID_ARG;
-        }
-        let pass = slice::from_raw_parts(pass_ptr, pass_len);
-        match crypto::pbkdf2_v1_bytes(pass, crypto::PBKDF2_V1_ITERATIONS) {
-            Ok(key) => {
-                ptr::copy_nonoverlapping(key.as_ptr(), out32, 32);
-                CN_OK
-            }
-            Err(_) => CN_ERR_CRYPTO,
-        }
+pub unsafe extern "C" fn cn_pbkdf2_v1(pass_ptr: *const u8, pass_len: usize, out32: *mut u8) -> i32 {
+    ffi_try(|| {
+        if pass_ptr.is_null() || pass_len == 0 || out32.is_null() { return Err(CN_ERR_INVALID_ARG); }
+        let key = crypto::pbkdf2_v1_bytes(slice::from_raw_parts(pass_ptr, pass_len), crypto::PBKDF2_V1_ITERATIONS).map_err(|_| CN_ERR_CRYPTO)?;
+        ptr::copy_nonoverlapping(key.as_ptr(), out32, 32);
+        Ok(())
     })
-    .unwrap_or(CN_ERR_PANIC)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cn_argon2id_v2(
-    pass_ptr: *const u8,
-    pass_len: usize,
-    salt_ptr: *const u8,
-    salt_len: usize,
-    m_kib: u32,
-    t_cost: u32,
-    p_lanes: u32,
-    out32: *mut u8,
+    pass_ptr: *const u8, pass_len: usize, salt_ptr: *const u8, salt_len: usize,
+    m_kib: u32, t_cost: u32, p_lanes: u32, out32: *mut u8,
 ) -> i32 {
-    catch_unwind(|| {
-        if salt_ptr.is_null() || salt_len < 8 || out32.is_null() {
-            return CN_ERR_INVALID_ARG;
-        }
-        if pass_len > 0 && pass_ptr.is_null() {
-            return CN_ERR_INVALID_ARG;
-        }
-        let pass = if pass_len == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(pass_ptr, pass_len)
-        };
-        let salt = slice::from_raw_parts(salt_ptr, salt_len);
-        match crypto::argon2id_v2_bytes(pass, salt, m_kib, t_cost, p_lanes) {
-            Ok(key) => {
-                ptr::copy_nonoverlapping(key.as_ptr(), out32, 32);
-                CN_OK
-            }
-            Err(_) => CN_ERR_CRYPTO,
-        }
+    ffi_try(|| {
+        if salt_ptr.is_null() || salt_len < 8 || out32.is_null() { return Err(CN_ERR_INVALID_ARG); }
+        let key = crypto::argon2id_v2_bytes(slice_from_ptr(pass_ptr, pass_len)?, slice::from_raw_parts(salt_ptr, salt_len), m_kib, t_cost, p_lanes).map_err(|_| CN_ERR_CRYPTO)?;
+        ptr::copy_nonoverlapping(key.as_ptr(), out32, 32);
+        Ok(())
     })
-    .unwrap_or(CN_ERR_PANIC)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cn_derive_subkeys(
-    master32: *const u8,
-    enc32: *mut u8,
-    blob32: *mut u8,
-    lan_psk32: *mut u8,
-    room_auth_hex64: *mut u8,
-    room_id_hex48: *mut u8,
-    lan_tag_hex12: *mut u8,
-    fingerprint8: *mut u8,
+    master32: *const u8, enc32: *mut u8, blob32: *mut u8, lan_psk32: *mut u8,
+    room_auth_hex64: *mut u8, room_id_hex48: *mut u8, lan_tag_hex12: *mut u8, fingerprint8: *mut u8,
 ) -> i32 {
-    catch_unwind(|| {
-        if master32.is_null() {
-            return CN_ERR_INVALID_ARG;
+    ffi_try(|| {
+        let d = crypto::derive_subkeys_raw(array_ref::<32>(master32)?);
+        for (dst, src) in [
+            (enc32, &d.enc_key[..]), (blob32, &d.blob_key[..]), (lan_psk32, &d.lan_psk[..]),
+            (room_auth_hex64, &d.room_auth_hex[..]), (room_id_hex48, &d.room_id_hex[..]),
+            (lan_tag_hex12, &d.lan_tag_hex[..]), (fingerprint8, &d.fingerprint[..]),
+        ] {
+            if !dst.is_null() { ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len()); }
         }
-        let mut master = [0u8; 32];
-        ptr::copy_nonoverlapping(master32, master.as_mut_ptr(), 32);
-        let derived = crypto::derive_subkeys_raw(&master);
-
-        if !enc32.is_null() {
-            ptr::copy_nonoverlapping(derived.enc_key.as_ptr(), enc32, 32);
-        }
-        if !blob32.is_null() {
-            ptr::copy_nonoverlapping(derived.blob_key.as_ptr(), blob32, 32);
-        }
-        if !lan_psk32.is_null() {
-            ptr::copy_nonoverlapping(derived.lan_psk.as_ptr(), lan_psk32, 32);
-        }
-        if !room_auth_hex64.is_null() {
-            ptr::copy_nonoverlapping(derived.room_auth_hex.as_ptr(), room_auth_hex64, 64);
-        }
-        if !room_id_hex48.is_null() {
-            ptr::copy_nonoverlapping(derived.room_id_hex.as_ptr(), room_id_hex48, 48);
-        }
-        if !lan_tag_hex12.is_null() {
-            ptr::copy_nonoverlapping(derived.lan_tag_hex.as_ptr(), lan_tag_hex12, 12);
-        }
-        if !fingerprint8.is_null() {
-            ptr::copy_nonoverlapping(derived.fingerprint.as_ptr(), fingerprint8, 8);
-        }
-        CN_OK
+        Ok(())
     })
-    .unwrap_or(CN_ERR_PANIC)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cn_aes_gcm_seal(
-    key32: *const u8,
-    nonce12_or_null: *const u8,
-    pt: *const u8,
-    pt_len: usize,
-    aad: *const u8,
-    aad_len: usize,
-    out_buf: *mut CnByteBuf,
+    key32: *const u8, nonce12_or_null: *const u8, pt: *const u8, pt_len: usize,
+    aad: *const u8, aad_len: usize, out_buf: *mut CnByteBuf,
 ) -> i32 {
-    catch_unwind(|| {
-        if key32.is_null() || out_buf.is_null() {
-            return CN_ERR_INVALID_ARG;
-        }
-        if (pt_len > 0 && pt.is_null()) || (aad_len > 0 && aad.is_null()) {
-            return CN_ERR_INVALID_ARG;
-        }
-        let mut key = [0u8; 32];
-        ptr::copy_nonoverlapping(key32, key.as_mut_ptr(), 32);
-
-        let nonce_opt = if nonce12_or_null.is_null() {
-            None
-        } else {
-            let mut n = [0u8; 12];
-            ptr::copy_nonoverlapping(nonce12_or_null, n.as_mut_ptr(), 12);
-            Some(n)
-        };
-
-        let pt_slice = if pt_len == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(pt, pt_len)
-        };
-        let aad_slice = if aad_len == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(aad, aad_len)
-        };
-
-        match crypto::aes_gcm_seal(&key, nonce_opt.as_ref(), pt_slice, aad_slice) {
-            Ok(combined) => {
-                *out_buf = CnByteBuf::from_vec(combined);
-                CN_OK
-            }
-            Err(_) => {
-                *out_buf = CnByteBuf::empty();
-                CN_ERR_CRYPTO
-            }
-        }
+    ffi_try(|| {
+        if out_buf.is_null() { return Err(CN_ERR_INVALID_ARG); }
+        let nonce = (!nonce12_or_null.is_null()).then(|| &*(nonce12_or_null as *const [u8; 12]));
+        store_buf(out_buf, crypto::aes_gcm_seal(array_ref::<32>(key32)?, nonce, slice_from_ptr(pt, pt_len)?, slice_from_ptr(aad, aad_len)?))
     })
-    .unwrap_or(CN_ERR_PANIC)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cn_aes_gcm_open(
-    key32: *const u8,
-    combined: *const u8,
-    combined_len: usize,
-    aad: *const u8,
-    aad_len: usize,
-    out_buf: *mut CnByteBuf,
+    key32: *const u8, combined: *const u8, combined_len: usize,
+    aad: *const u8, aad_len: usize, out_buf: *mut CnByteBuf,
 ) -> i32 {
-    catch_unwind(|| {
-        if key32.is_null() || combined.is_null() || out_buf.is_null() {
-            return CN_ERR_INVALID_ARG;
-        }
-        if aad_len > 0 && aad.is_null() {
-            return CN_ERR_INVALID_ARG;
-        }
-        let mut key = [0u8; 32];
-        ptr::copy_nonoverlapping(key32, key.as_mut_ptr(), 32);
-
-        let combined_slice = slice::from_raw_parts(combined, combined_len);
-        let aad_slice = if aad_len == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(aad, aad_len)
-        };
-
-        match crypto::aes_gcm_open(&key, combined_slice, aad_slice) {
-            Ok(pt) => {
-                *out_buf = CnByteBuf::from_vec(pt);
-                CN_OK
-            }
-            Err(_) => {
-                *out_buf = CnByteBuf::empty();
-                CN_ERR_CRYPTO
-            }
-        }
+    ffi_try(|| {
+        if combined.is_null() || out_buf.is_null() { return Err(CN_ERR_INVALID_ARG); }
+        store_buf(out_buf, crypto::aes_gcm_open(array_ref::<32>(key32)?, slice::from_raw_parts(combined, combined_len), slice_from_ptr(aad, aad_len)?))
     })
-    .unwrap_or(CN_ERR_PANIC)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cn_compute_content_hash(
-    kind: *const u8,
-    kind_len: usize,
-    text_or_null: *const u8,
-    text_len: usize,
-    payload_or_null: *const u8,
-    payload_len: usize,
-    out_hex64: *mut u8,
+    kind: *const u8, kind_len: usize, text_or_null: *const u8, text_len: usize,
+    payload_or_null: *const u8, payload_len: usize, out_hex64: *mut u8,
 ) -> i32 {
-    catch_unwind(|| {
-        if kind.is_null() || out_hex64.is_null() {
-            return CN_ERR_INVALID_ARG;
-        }
-        let kind_slice = slice::from_raw_parts(kind, kind_len);
-        let text_opt = if text_or_null.is_null() {
-            None
-        } else {
-            Some(slice::from_raw_parts(text_or_null, text_len))
-        };
-        let payload_opt = if payload_or_null.is_null() {
-            None
-        } else {
-            Some(slice::from_raw_parts(payload_or_null, payload_len))
-        };
-
-        let hex = crypto::compute_content_hash_raw(kind_slice, text_opt, payload_opt);
+    ffi_try(|| {
+        if kind.is_null() || out_hex64.is_null() { return Err(CN_ERR_INVALID_ARG); }
+        let opt = |p: *const u8, n: usize| (!p.is_null()).then(|| slice::from_raw_parts(p, n));
+        let hex = crypto::compute_content_hash_raw(slice::from_raw_parts(kind, kind_len), opt(text_or_null, text_len), opt(payload_or_null, payload_len));
         ptr::copy_nonoverlapping(hex.as_ptr(), out_hex64, 64);
-        CN_OK
+        Ok(())
     })
-    .unwrap_or(CN_ERR_PANIC)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn cn_classify_text(
-    text: *const u8,
-    text_len: usize,
-    out_json: *mut CnByteBuf,
-) -> i32 {
-    catch_unwind(|| {
-        if out_json.is_null() || (text_len > 0 && text.is_null()) {
-            return CN_ERR_INVALID_ARG;
-        }
-        let bytes = if text_len == 0 {
-            &[]
-        } else {
-            slice::from_raw_parts(text, text_len)
-        };
-        let Ok(s) = std::str::from_utf8(bytes) else {
-            *out_json = CnByteBuf::empty();
-            return CN_ERR_UTF8;
-        };
-
+pub unsafe extern "C" fn cn_classify_text(text: *const u8, text_len: usize, out_json: *mut CnByteBuf) -> i32 {
+    ffi_try(|| {
+        if out_json.is_null() { return Err(CN_ERR_INVALID_ARG); }
+        let Ok(s) = std::str::from_utf8(slice_from_ptr(text, text_len)?) else { *out_json = CnByteBuf::empty(); return Err(CN_ERR_UTF8); };
         let res = classifier::classify_text(s);
         let mut json = Vec::with_capacity(64 + res.cleaned_text.len());
         json.extend_from_slice(b"{\"kind\":\"");
@@ -306,73 +145,35 @@ pub unsafe extern "C" fn cn_classify_text(
         push_json_escaped(&mut json, &res.cleaned_text);
         json.extend_from_slice(b"\",\"tags\":[");
         for (i, tag) in res.tags.iter().enumerate() {
-            if i > 0 {
-                json.push(b',');
-            }
-            json.push(b'"');
-            json.extend_from_slice(tag.as_bytes());
-            json.push(b'"');
+            if i > 0 { json.push(b','); }
+            json.push(b'"'); json.extend_from_slice(tag.as_bytes()); json.push(b'"');
         }
         json.extend_from_slice(b"]}");
-
         *out_json = CnByteBuf::from_vec(json);
-        CN_OK
+        Ok(())
     })
-    .unwrap_or(CN_ERR_PANIC)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cn_classify_fast(text: *const u8, text_len: usize) -> u32 {
-    if text_len == 0 {
-        return 0;
-    }
-    if text.is_null() {
-        return 0;
-    }
-    let bytes = std::slice::from_raw_parts(text, text_len);
-    let Ok(s) = std::str::from_utf8(bytes) else {
-        return 0;
-    };
-    classifier::classify_text_bitmask(s)
+    if text_len == 0 || text.is_null() { return 0; }
+    std::str::from_utf8(slice::from_raw_parts(text, text_len)).map_or(0, classifier::classify_text_bitmask)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn cn_is_excluded_secret(text: *const u8, text_len: usize) -> i32 {
-    catch_unwind(|| {
-        if text.is_null() || text_len == 0 {
-            return 0;
-        }
-        let bytes = slice::from_raw_parts(text, text_len);
-        if crypto::is_excluded_secret_bytes(bytes) {
-            1
-        } else {
-            0
-        }
-    })
-    .unwrap_or(0)
+    catch_unwind(|| if text.is_null() || text_len == 0 { 0 } else { i32::from(crypto::is_excluded_secret_bytes(slice::from_raw_parts(text, text_len))) }).unwrap_or(0)
 }
 
 fn push_json_escaped(out: &mut Vec<u8>, s: &str) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     for &b in s.as_bytes() {
         match b {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            0x08 => out.extend_from_slice(b"\\b"),
-            0x0c => out.extend_from_slice(b"\\f"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
+            b'"' => out.extend_from_slice(b"\\\""), b'\\' => out.extend_from_slice(b"\\\\"),
+            0x08 => out.extend_from_slice(b"\\b"), 0x0c => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"), b'\r' => out.extend_from_slice(b"\\r"),
             b'\t' => out.extend_from_slice(b"\\t"),
-            0x00..=0x1f => {
-                out.extend_from_slice(&[
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[(b >> 4) as usize],
-                    HEX[(b & 0x0f) as usize],
-                ]);
-            }
+            0x00..=0x1f => out.extend_from_slice(&[b'\\', b'u', b'0', b'0', HEX[(b >> 4) as usize], HEX[(b & 0x0f) as usize]]),
             _ => out.push(b),
         }
     }

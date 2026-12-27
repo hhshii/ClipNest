@@ -4,6 +4,14 @@ public enum SyncChannelKind: String, Codable, Hashable, Sendable, CaseIterable {
     case lan
     case relay
     case cloudKit
+
+    public var displayName: String {
+        switch self {
+        case .lan: return "局域网"
+        case .relay: return "云中继"
+        case .cloudKit: return "iCloud"
+        }
+    }
 }
 
 public enum SyncReceiveSource: String, Equatable, Hashable, Sendable {

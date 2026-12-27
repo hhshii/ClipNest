@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import ClipNestCore
 
@@ -491,8 +492,12 @@ struct SQLiteClipStoreTests {
         let afterExternal = try await storeA.list(limit: 10)
         #expect(afterExternal.map(\.id) == [item1.id, item3.id, expiring.id, item2.id])
 
+        #expect(try await storeA.newestItems(limit: 1).map(\.id) == [item3.id])
+        #expect(try await storeA.newestItems(limit: 2).map(\.id) == [item3.id, expiring.id])
+        #expect(try await storeA.list(query: "ephemeral").map(\.id) == [expiring.id])
         // Waiting past expiring.expiresAt must invalidate warm snapshot without any DB write.
         try await Task.sleep(nanoseconds: 450_000_000)
+        #expect(try await storeA.list(query: "ephemeral").isEmpty)
         let afterExpiry = try await storeA.list(limit: 10)
         #expect(!afterExpiry.contains(where: { $0.id == expiring.id }))
 
@@ -538,10 +543,150 @@ struct SQLiteClipStoreTests {
         #expect(migrated.first?.text == "migrated-after-retry")
     }
 
+    @Test("A warm history only shows the final state of a batch, including evictions and repeated IDs")
+    func batchReconcilesWarmHistory() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SQLiteClipStore(databaseURL: dir.appendingPathComponent("clips.sqlite"), maxUnpinnedItems: 1)
+        try await store.prepareForSync()
+        let first = ClipItem(kind: .text, text: "first", originDeviceID: "a", originDeviceName: "Mac")
+        let second = ClipItem(kind: .text, text: "second", originDeviceID: "a", originDeviceName: "Mac",
+                              createdAt: first.createdAt.addingTimeInterval(1))
+        var edited = second
+        edited.isPinned = true
+        edited.updatedAt.addTimeInterval(1)
+        let third = ClipItem(kind: .text, text: "third", originDeviceID: "a", originDeviceName: "Mac",
+                             createdAt: first.createdAt.addingTimeInterval(2))
+        _ = try await store.upsertBatch([first, second, edited, third])
+        #expect(try await store.list().map(\.id) == [second.id, third.id])
+        #expect(try await store.list(query: "first").isEmpty)
+        _ = try await store.togglePin(id: second.id)
+        #expect(try await store.list().map(\.id) == [third.id])
+        _ = try await store.upsert(first)
+        #expect(try await store.list().map(\.id) == [third.id])
+        await store.close()
+        #expect(try await store.list().map(\.id) == [third.id])
+    }
+
+    @Test("Inline media uses the same encrypted message on all channels and is stored once")
+    func identicalMediaOnAllChannels() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let lan = RecordingMockTransport(channel: .lan)
+        let relay = RecordingMockTransport(channel: .relay)
+        let cloud = RecordingMockTransport(channel: .cloudKit)
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let sender = SyncCoordinator(deviceID: "sender", deviceName: "Phone", store: InMemoryClipStore(),
+                                     mediaStore: MediaFileStore(baseDirectory: dir.appendingPathComponent("sender")),
+                                     crypto: crypto, lanTransport: lan, relayTransport: relay, cloudKitTransport: cloud)
+        await sender.setOCRRecognizer { _ in nil }
+        let data = Data(repeating: 0xff, count: 1024)
+        let report = try await sender.captureLocalImage(data)
+        #expect(report.realtimeChannelsUsed == [.lan, .relay])
+        #expect(report.archivedToCloudKit)
+        let messages = await lan.allSent()
+        #expect(messages.count == 1)
+        #expect(await relay.allSent() == messages)
+        #expect(await cloud.allSent() == messages)
+        let message = try #require(messages.first)
+        #expect(try crypto.open(envelope: message).payloadData == data)
+        let store = SQLiteClipStore(databaseURL: dir.appendingPathComponent("receiver.sqlite"))
+        let receiver = SyncCoordinator(deviceID: "receiver", deviceName: "Mac", store: store,
+                                       mediaStore: MediaFileStore(baseDirectory: dir.appendingPathComponent("receiver")), crypto: crypto)
+        let received = await receiver.handleIncoming(envelope: message, via: .lan)
+        let file = try #require(received?.localMediaFileName)
+        #expect(await receiver.handleIncoming(envelope: message, via: .relay) == nil)
+        #expect(try await store.referencedMediaFiles() == [file])
+        try await store.delete(id: report.item.id)
+        #expect(try await store.referencedMediaFiles().isEmpty)
+    }
+
+    @Test("A separate SQLite reader sees committed data after repeated short-lived writers close")
+    func independentReaderAfterClose() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("shared.sqlite")
+        for index in 0..<8 {
+            let writer = SQLiteClipStore(databaseURL: url)
+            let item = ClipItem(kind: .text, text: "saved \(index)", originDeviceID: "share", originDeviceName: "Phone")
+            _ = try await writer.upsert(item)
+            await writer.close()
+        }
+        var raw: OpaquePointer?
+        try #require(sqlite3_open_v2(url.path, &raw, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+        let db = try #require(raw)
+        defer { sqlite3_close(db) }
+        var statement: OpaquePointer?
+        let sql = "SELECT count(*) FROM clips WHERE id IN (SELECT clip_id FROM clips_fts WHERE clips_fts MATCH 'saved')"
+        try #require(sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(statement) }
+        try #require(sqlite3_step(statement) == SQLITE_ROW)
+        #expect(sqlite3_column_int(statement, 0) == 8)
+    }
+
+    @Test("Shared preferences round-trip the platform's existing keys and explicit false values")
+    func sharedClientPreferences() throws {
+        let suite = "clipnest.preferences.\(UUID())"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(false, forKey: "clipnest.sync.lan.enabled")
+        defaults.set(true, forKey: "clipnest.sync.relay.enabled")
+        defaults.set("  wss://relay.example.test  ", forKey: "clipnest.sync.relay.url")
+        var settings = AppleSyncPreferences.load(from: defaults, shared: nil)
+        #expect(!settings.lanEnabled && settings.relayEnabled)
+        #expect(settings.relayURL == "wss://relay.example.test")
+        settings.autoCapture = false
+        settings.autoWriteRemoteToPasteboard = false
+        settings.save(to: defaults, shared: nil)
+        #expect(AppleSyncPreferences.load(from: defaults, shared: nil) == settings)
+        #if os(macOS)
+        #expect(defaults.object(forKey: "clipnest.sync.auto_sync_local_copies") as? Bool == false)
+        #else
+        #expect(defaults.object(forKey: "clipnest.sync.autocapture.foreground") as? Bool == false)
+        #endif
+    }
+
     private func makeTempDirectory() throws -> URL {
         let url = FileManager.default.temporaryDirectory
             .appendingPathComponent("clipnest-sqlite-test-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         return url
+    }
+
+    @Test("Search includes substring and prefix hits, respects filters, and sees writes on other connections")
+    func searchAcrossRefreshes() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("clips.sqlite")
+        let store = SQLiteClipStore(databaseURL: url)
+        let writer = SQLiteClipStore(databaseURL: url)
+        let prefix = ClipItem(kind: .text, text: "Nest guide", originDeviceID: "a", originDeviceName: "Mac")
+        let inside = ClipItem(kind: .text, text: "ClipNest", originDeviceID: "b", originDeviceName: "Phone", isPinned: true)
+        _ = try await store.upsertBatch([prefix, inside])
+        #expect(try await store.list(query: "nest").map(\.id) == [inside.id, prefix.id])
+        #expect(try await store.list(limit: 1, query: "nest").map(\.id) == [inside.id])
+        #expect(try await store.list(query: "nest", pinnedOnly: true, originDeviceID: "a").isEmpty)
+        #expect(try await store.list(query: "nest", originDeviceID: "a").map(\.id) == [prefix.id])
+        try await writer.delete(id: prefix.id)
+        #expect(try await store.list(query: "nest", originDeviceID: "a").isEmpty)
+        #expect(try await store.list(query: "nest").map(\.id) == [inside.id])
+        try await store.delete(id: inside.id)
+        #expect(try await store.list(query: "nest").isEmpty)
+    }
+
+    @Test("SQLite preserves embedded NUL, empty blobs and enforces the unpinned cap immediately")
+    func sqliteRoundTripAndUnpin() async throws {
+        let dir = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = SQLiteClipStore(databaseURL: dir.appendingPathComponent("clips.sqlite"), maxUnpinnedItems: 1)
+        let first = ClipItem(kind: .text, text: "left\0right", thumbnailData: Data(), originDeviceID: "a",
+                             originDeviceName: "Mac", isPinned: true, createdAt: Date(timeIntervalSince1970: 1_740_000_000))
+        let second = ClipItem(kind: .text, text: "new", originDeviceID: "b", originDeviceName: "Phone")
+        _ = try await store.upsertBatch([first, second])
+        await store.close()
+        #expect(try await store.item(id: first.id) == first)
+        _ = try await store.togglePin(id: first.id)
+        #expect(try await store.list().map(\.id) == [second.id])
+        #expect(try await store.list(query: "left").isEmpty)
     }
 }

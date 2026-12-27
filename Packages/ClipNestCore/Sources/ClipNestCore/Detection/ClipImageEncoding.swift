@@ -1,127 +1,129 @@
 #if canImport(CoreGraphics) && canImport(ImageIO) && canImport(UniformTypeIdentifiers)
+import AVFoundation
 import CoreGraphics
 import Foundation
 import ImageIO
+import Observation
 import UniformTypeIdentifiers
 #if canImport(UIKit)
 import UIKit
 #endif
 
-/// Shared JPEG encoding helpers for the apps and their extensions.
-///
-/// JPEG has no alpha channel, so translucent sources are composited onto white first; otherwise
-/// transparent areas of PNG/TIFF clips turn black on the receiving device.
 public enum ClipImageEncoding {
-    /// Returns `image` unchanged when it is already opaque, otherwise a copy composited onto white.
+    public static func thumbnail(from source: CGImageSource, maxPixelSize: Int) -> CGImage? {
+        let opts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true, kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+        ]
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary)
+    }
+
+    public static func thumbnail(from url: URL, maxPixelSize: Int) -> CGImage? {
+        CGImageSourceCreateWithURL(url as CFURL, [kCGImageSourceShouldCache: false] as CFDictionary)
+            .flatMap { thumbnail(from: $0, maxPixelSize: maxPixelSize) }
+    }
+
+    static func thumbnail(from data: Data, maxPixelSize: Int) -> CGImage? {
+        CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary)
+            .flatMap { thumbnail(from: $0, maxPixelSize: maxPixelSize) }
+    }
+
+    public static func videoThumbnail(for url: URL) async -> Data? {
+        let gen = AVAssetImageGenerator(asset: AVURLAsset(url: url))
+        gen.appliesPreferredTrackTransform = true; gen.maximumSize = CGSize(width: 320, height: 320)
+        guard let frame = try? await gen.image(at: CMTime(seconds: 0.2, preferredTimescale: 600)).image else { return nil }
+        return jpegData(from: frame, quality: 0.65)
+    }
+
     public static func flattenedOntoWhite(_ image: CGImage) -> CGImage {
-        switch image.alphaInfo {
-        case .none, .noneSkipFirst, .noneSkipLast:
-            return image
-        default:
-            break
+        switch image.alphaInfo { case .none, .noneSkipFirst, .noneSkipLast: return image; default: break }
+        let info = CGImageAlphaInfo.noneSkipLast.rawValue
+        func ctx(_ space: CGColorSpace) -> CGContext? {
+            CGContext(data: nil, width: image.width, height: image.height, bitsPerComponent: 8, bytesPerRow: 0, space: space, bitmapInfo: info)
         }
-        let bitmapInfo = CGImageAlphaInfo.noneSkipLast.rawValue
-        func makeContext(_ colorSpace: CGColorSpace) -> CGContext? {
-            CGContext(
-                data: nil,
-                width: image.width,
-                height: image.height,
-                bitsPerComponent: 8,
-                bytesPerRow: 0,
-                space: colorSpace,
-                bitmapInfo: bitmapInfo
-            )
-        }
-        var context: CGContext?
-        // Keep wide-gamut RGB sources in their own space; anything else falls back to sRGB.
-        if let sourceSpace = image.colorSpace, sourceSpace.model == .rgb, sourceSpace.supportsOutput {
-            context = makeContext(sourceSpace)
-        }
-        if context == nil {
-            context = CGColorSpace(name: CGColorSpace.sRGB).flatMap(makeContext)
-        }
-        guard let context else { return image }
+        let preferred = image.colorSpace.flatMap { $0.model == .rgb && $0.supportsOutput ? ctx($0) : nil }
+        guard let context = preferred ?? CGColorSpace(name: CGColorSpace.sRGB).flatMap(ctx) else { return image }
         let bounds = CGRect(x: 0, y: 0, width: image.width, height: image.height)
-        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
-        context.fill(bounds)
-        context.draw(image, in: bounds)
+        context.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1)); context.fill(bounds); context.draw(image, in: bounds)
         return context.makeImage() ?? image
     }
 
-    /// Encodes one JPEG frame, flattening transparency first.
     public static func jpegData(from image: CGImage, quality: Double, orientation: UInt32? = nil) -> Data? {
         let output = NSMutableData()
-        guard let destination = CGImageDestinationCreateWithData(
-            output,
-            UTType.jpeg.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
-        }
-        var properties: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
-        if let orientation {
-            properties[kCGImagePropertyOrientation] = orientation
-        }
-        CGImageDestinationAddImage(destination, flattenedOntoWhite(image), properties as CFDictionary)
-        guard CGImageDestinationFinalize(destination) else { return nil }
-        return output as Data
+        guard let dest = CGImageDestinationCreateWithData(output, UTType.jpeg.identifier as CFString, 1, nil) else { return nil }
+        var props: [CFString: Any] = [kCGImageDestinationLossyCompressionQuality: quality]
+        if let orientation { props[kCGImagePropertyOrientation] = orientation }
+        CGImageDestinationAddImage(dest, flattenedOntoWhite(image), props as CFDictionary)
+        return CGImageDestinationFinalize(dest) ? (output as Data) : nil
     }
 
     #if canImport(UIKit)
-    /// Redraws `image` as an opaque bitmap whose longest side is at most `maxPixelSize` **pixels**.
-    ///
-    /// The renderer scale is pinned to 1: the default follows the screen (3x on most iPhones), which
-    /// silently triples every requested dimension and can exceed an extension's memory limit.
     public static func resized(_ image: UIImage, maxPixelSize: CGFloat) -> UIImage {
-        let pixelSize = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
-        let longest = max(pixelSize.width, pixelSize.height)
+        let px = CGSize(width: image.size.width * image.scale, height: image.size.height * image.scale)
+        let longest = max(px.width, px.height)
         guard longest > 0 else { return image }
         let ratio = min(1.0, maxPixelSize / longest)
-        let target = CGSize(
-            width: max(1, (pixelSize.width * ratio).rounded(.down)),
-            height: max(1, (pixelSize.height * ratio).rounded(.down))
-        )
-        let format = UIGraphicsImageRendererFormat()
-        format.scale = 1
-        format.opaque = true
-        return UIGraphicsImageRenderer(size: target, format: format).image { context in
-            UIColor.white.setFill()
-            context.fill(CGRect(origin: .zero, size: target))
-            image.draw(in: CGRect(origin: .zero, size: target))
+        let target = CGSize(width: max(1, (px.width * ratio).rounded(.down)), height: max(1, (px.height * ratio).rounded(.down)))
+        let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1; fmt.opaque = true
+        return UIGraphicsImageRenderer(size: target, format: fmt).image { ctx in
+            UIColor.white.setFill(); ctx.fill(CGRect(origin: .zero, size: target)); image.draw(in: CGRect(origin: .zero, size: target))
         }
     }
 
-    /// Encodes `image` at full size, stepping quality and then dimensions down until it fits `maxBytes`.
     public static func jpegData(from image: UIImage, maxBytes: Int) -> Data? {
-        let opaque = flattenedIfNeeded(image)
-        for quality in [0.85, 0.72, 0.55, 0.35] {
-            if let data = opaque.jpegData(compressionQuality: quality), data.count <= maxBytes {
-                return data
-            }
-        }
-        for maxPixelSize in [1440.0, 1080.0, 800.0, 640.0, 480.0] {
-            let candidate = resized(opaque, maxPixelSize: maxPixelSize)
-            for quality in [0.72, 0.55, 0.4, 0.28] {
-                if let data = candidate.jpegData(compressionQuality: quality), data.count <= maxBytes {
-                    return data
-                }
-            }
+        let opaque: UIImage = {
+            guard let cg = image.cgImage else { return image }
+            let flat = flattenedOntoWhite(cg)
+            return flat === cg ? image : UIImage(cgImage: flat, scale: image.scale, orientation: image.imageOrientation)
+        }()
+        for q in [0.85, 0.72, 0.55, 0.35] { if let d = opaque.jpegData(compressionQuality: q), d.count <= maxBytes { return d } }
+        for maxPx in [1440.0, 1080.0, 800.0, 640.0, 480.0] {
+            let c = resized(opaque, maxPixelSize: maxPx)
+            for q in [0.72, 0.55, 0.4, 0.28] { if let d = c.jpegData(compressionQuality: q), d.count <= maxBytes { return d } }
         }
         return nil
     }
 
     public static func thumbnailJPEGData(from image: UIImage, maxPixelSize: CGFloat = 240) -> Data? {
-        guard image.size.width > 0, image.size.height > 0 else { return nil }
-        return resized(image, maxPixelSize: maxPixelSize).jpegData(compressionQuality: 0.65)
-    }
-
-    private static func flattenedIfNeeded(_ image: UIImage) -> UIImage {
-        guard let cgImage = image.cgImage else { return image }
-        let flattened = flattenedOntoWhite(cgImage)
-        guard flattened !== cgImage else { return image }
-        return UIImage(cgImage: flattened, scale: image.scale, orientation: image.imageOrientation)
+        image.size.width > 0 && image.size.height > 0 ? resized(image, maxPixelSize: maxPixelSize).jpegData(compressionQuality: 0.65) : nil
     }
     #endif
+}
+
+@MainActor
+public final class ClipThumbnailCache<Image: AnyObject> {
+    @Observable public final class Slot { public var image: Image? }
+    private let slots = NSCache<NSString, Slot>(), maxPixelSize: Int, display: (Slot, CGImage) -> Void
+
+    public init(maxPixelSize: Int, count: Int, display: @escaping (Slot, CGImage) -> Void) {
+        self.maxPixelSize = maxPixelSize; self.display = display; slots.countLimit = count
+    }
+
+    private func key(for item: ClipItem) -> NSString {
+        "\(item.id)|\(item.contentHash)|\(item.localMediaFileName ?? "")|\(item.thumbnailData?.count ?? 0)" as NSString
+    }
+
+    public func cachedImage(for item: ClipItem) -> Image? { slots.object(forKey: key(for: item))?.image }
+    public func remove(_ item: ClipItem) { slots.removeObject(forKey: key(for: item)) }
+
+    public func slot(for item: ClipItem, store: MediaFileStore) -> Slot {
+        let k = key(for: item)
+        if let existing = slots.object(forKey: k) { return existing }
+        let slot = Slot()
+        let thumb = item.thumbnailData, localName = item.kind == .image ? item.localMediaFileName : nil, payload = item.kind == .image ? item.payloadData : nil
+        guard thumb != nil || localName != nil || payload != nil else { return slot }
+        slots.setObject(slot, forKey: k)
+        let size = maxPixelSize
+        Task { [weak self] in
+            let image = await Task.detached(priority: .userInitiated) { () -> CGImage? in
+                if let thumb, let img = ClipImageEncoding.thumbnail(from: thumb, maxPixelSize: size) { return img }
+                if let localName, let url = store.validatedURL(for: localName), let img = ClipImageEncoding.thumbnail(from: url, maxPixelSize: size) { return img }
+                return payload.flatMap { ClipImageEncoding.thumbnail(from: $0, maxPixelSize: size) }
+            }.value
+            guard let self else { return }
+            if let image { display(slot, image) } else if slots.object(forKey: k) === slot { slots.removeObject(forKey: k) }
+        }
+        return slot
+    }
 }
 #endif

@@ -1,0 +1,5 @@
+module ClipNestSQLite {
+    header "ClipNestSQLite.h"
+    link "sqlite3"
+    export *
+}

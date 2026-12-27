@@ -630,6 +630,9 @@ struct MultiDeviceChannelMatrixTests {
         let v2PortB = try #require(await lanB.listeningV2Port)
         try await lanA.connectV2(host: "127.0.0.1", port: v2PortB)
 
+        // The client may return from connectV2 before the server processes its send completion.
+        let receiverReady = try await waitUntil { await lanB.isAvailable() }
+        try #require(receiverReady)
         let textReport = try await coordA.captureLocalText("Hello over CNL2!")
         #expect(textReport.realtimeChannelsUsed.contains(.lan))
         let imgData = Data(repeating: 0x5A, count: 64 * 1024)

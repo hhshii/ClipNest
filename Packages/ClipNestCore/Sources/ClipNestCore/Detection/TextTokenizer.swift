@@ -4,475 +4,284 @@ import NaturalLanguage
 #endif
 
 public enum TextTokenizationMode: String, CaseIterable, Sendable, Identifiable {
-    case smart
-    case character
-    case line
-
+    case smart, character, line
     public var id: String { rawValue }
-
     public var displayName: String {
-        switch self {
-        case .smart: return "智能分词"
-        case .character: return "按字"
-        case .line: return "按行"
-        }
+        switch self { case .smart: "智能分词"; case .character: "按字"; case .line: "按行" }
     }
 }
 
 public enum TextTokenKind: String, Sendable, Equatable {
-    case word
-    case entity
-    case urlScheme
-    case urlHost
-    case urlPath
-    case urlQueryKey
-    case urlQueryValue
-    case urlFragment
-    case punctuation
-    case character
-    case line
+    case word, entity, urlScheme, urlHost, urlPath, urlQueryKey, urlQueryValue, urlFragment, punctuation, character, line
 }
 
 public struct TextToken: Identifiable, Hashable, Sendable {
-    public let id: Int
-    public let text: String
-    public let kind: TextTokenKind
-    public let range: Range<String.Index>
-    public let hasLineBreakAfter: Bool
-
-    public init(
-        id: Int,
-        text: String,
-        kind: TextTokenKind,
-        range: Range<String.Index>,
-        hasLineBreakAfter: Bool = false
-    ) {
-        self.id = id
-        self.text = text
-        self.kind = kind
-        self.range = range
-        self.hasLineBreakAfter = hasLineBreakAfter
+    public let id: Int, text: String, kind: TextTokenKind, range: Range<String.Index>, hasLineBreakAfter: Bool
+    public init(id: Int, text: String, kind: TextTokenKind, range: Range<String.Index>, hasLineBreakAfter: Bool = false) {
+        self.id = id; self.text = text; self.kind = kind; self.range = range; self.hasLineBreakAfter = hasLineBreakAfter
     }
 }
 
-/// On-device Big Bang (大爆炸) tokenizer tailored for clipboard text, URLs, codes, and mixed CJK/Latin text.
-/// Preserves exact `Range<String.Index>` slices into the original string so contiguous swipe selections
-/// copy the exact original substring (whitespace, punctuation, URL delimiters, and newlines intact).
+/// On-device Big Bang (大爆炸) tokenizer preserving exact `Range<String.Index>` slices into the source string.
 public enum TextTokenizer {
-    private nonisolated(unsafe) static let urlRegex = try! Regex(#"https?://[^\s<>"'，。！？、；：（）【】《》]+"#)
-    private nonisolated(unsafe) static let emailRegex = try! Regex(#"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"#)
-    private nonisolated(unsafe) static let hexColorRegex = try! Regex(#"#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})(?![0-9A-Fa-f])"#)
-    private nonisolated(unsafe) static let pathRegex = try! Regex(#"(?:~|/)[A-Za-z0-9._\-]+(?:/[A-Za-z0-9._\-]+)+"#)
-    private nonisolated(unsafe) static let structuredCodeRegex = try! Regex(#"[A-Za-z0-9]+(?:[._\-:][A-Za-z0-9]+)+|[A-Za-z]+\d{3,}[A-Za-z0-9]*|\d{4,}"#)
-
     public static func supportsLineMode(for text: String) -> Bool {
-        let nonEmptyLines = text.split(whereSeparator: \.isNewline).filter {
-            !$0.trimmingCharacters(in: .whitespaces).isEmpty
+        if !text.utf8.contains(where: { $0 < 32 || $0 >= 128 }) { return false }
+        var seenLine = false, inLine = false
+        for c in text {
+            if c.isNewline { inLine = false }
+            else if !inLine && !c.isWhitespace { if seenLine { return true }; seenLine = true; inLine = true }
         }
-        return nonEmptyLines.count >= 2
+        return false
     }
 
     public static func isSingleURL(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(where: \.isWhitespace) else { return false }
-        guard let components = URLComponents(string: trimmed),
-              let scheme = components.scheme?.lowercased(),
-              ["http", "https", "ftp", "ws", "wss"].contains(scheme),
-              let host = components.host,
-              !host.isEmpty else {
-            return false
-        }
-        return true
+        let trimmed = trim(text)
+        guard let marker = trimmed.prefix(8).range(of: "://"),
+              ["http", "https", "ftp", "ws", "wss"].contains(trimmed[..<marker.lowerBound].lowercased()),
+              !trimmed.contains(where: \.isWhitespace) else { return false }
+        return URLComponents(string: String(trimmed))?.host?.isEmpty == false
     }
 
-    public static func tokenize(
-        _ text: String,
-        mode: TextTokenizationMode = .smart,
-        preferURLBreakdown: Bool = true
-    ) -> [TextToken] {
-        guard !text.isEmpty else { return [] }
+    public static func tokenize(_ text: String, mode: TextTokenizationMode = .smart, preferURLBreakdown: Bool = true) -> [TextToken] {
+        tokenize(text, mode: mode, preferURLBreakdown: preferURLBreakdown, limit: .max)
+    }
+
+    public static func tokenize(_ text: String, mode: TextTokenizationMode = .smart, preferURLBreakdown: Bool = true, limit: Int) -> [TextToken] {
+        guard !text.isEmpty, limit > 0 else { return [] }
+        var builder = TokenBuilder(text: text, limit: limit)
         switch mode {
-        case .character:
-            return tokenizeCharacters(in: text)
+        case .character: builder.appendCharacters(text[...], kind: .character)
         case .line:
-            return tokenizeLines(in: text)
-        case .smart:
-            if preferURLBreakdown, isSingleURL(text) {
-                let urlTokens = tokenizeURL(in: text)
-                if !urlTokens.isEmpty {
-                    return urlTokens
-                }
+            var start = text.startIndex
+            while start < text.endIndex && !builder.full {
+                let end = text[start...].firstIndex(where: \.isNewline) ?? text.endIndex
+                builder.appendTrimmedLine(text[start..<end])
+                guard end < text.endIndex else { break }
+                start = text.index(after: end)
             }
-            return tokenizeSmartText(in: text)
+        case .smart:
+            if preferURLBreakdown && isSingleURL(text) { builder.appendURL() } else { builder.appendSmartText() }
         }
+        return builder.tokens()
     }
 
-    /// Reconstructs the selected text:
-    /// - Contiguous index runs slice directly from `originalText` (preserving original spaces,
-    ///   slashes, `=`, `&`, punctuation, and formatting with 100% fidelity).
-    /// - Non-contiguous runs join smartly (newline in `.line` mode, space between ASCII alphanumerics,
-    ///   seamless concatenation for CJK).
-    public static func assemble(
-        tokens: [TextToken],
-        selectedIndices: Set<Int>,
-        originalText: String,
-        mode: TextTokenizationMode = .smart
-    ) -> String {
-        let sorted = selectedIndices
-            .filter { $0 >= 0 && $0 < tokens.count }
-            .sorted()
-        guard !sorted.isEmpty else { return "" }
-
-        var runs: [ClosedRange<Int>] = []
-        var runStart = sorted[0]
-        var runEnd = sorted[0]
-        for idx in sorted.dropFirst() {
-            if idx == runEnd + 1 {
-                runEnd = idx
-            } else {
-                runs.append(runStart...runEnd)
-                runStart = idx
-                runEnd = idx
-            }
-        }
-        runs.append(runStart...runEnd)
-
+    /// Slice contiguous selections from the source so all original separators survive.
+    public static func assemble(tokens: [TextToken], selectedIndices: Set<Int>, originalText: String, mode: TextTokenizationMode = .smart) -> String {
         var output = ""
-        for run in runs {
-            let lower = tokens[run.lowerBound].range.lowerBound
-            let upper = tokens[run.upperBound].range.upperBound
-            let slice: Substring
-            if lower <= upper {
-                slice = originalText[lower..<upper]
-            } else {
-                slice = Substring(tokens[run].map(\.text).joined())
-            }
-            if !output.isEmpty {
-                if mode == .line {
-                    output.append("\n")
-                } else if shouldInsertSpace(between: output, and: slice) {
-                    output.append(" ")
-                }
-            }
+        for run in IndexSet(selectedIndices.filter { tokens.indices.contains($0) }).rangeView {
+            let lower = tokens[run.lowerBound].range.lowerBound, upper = tokens[run.upperBound - 1].range.upperBound
+            guard lower <= upper, upper <= originalText.endIndex else { continue }
+            let slice = originalText[lower..<upper]
+            if !output.isEmpty && mode == .line { output.append("\n") }
+            else if let last = output.last, let first = slice.first,
+                    last.isASCII && (last.isLetter || last.isNumber), first.isASCII && (first.isLetter || first.isNumber) { output.append(" ") }
             output.append(contentsOf: slice)
         }
         return output
     }
 
-    // MARK: - Character & Line Modes
+    // MARK: - Fast Byte Predicates
 
-    private static func tokenizeCharacters(in text: String) -> [TextToken] {
-        var raw: [(Range<String.Index>, TextTokenKind)] = []
-        var idx = text.startIndex
-        while idx < text.endIndex {
-            let next = text.index(after: idx)
-            let ch = text[idx]
-            if !ch.isWhitespace {
-                raw.append((idx..<next, .character))
-            }
-            idx = next
+    @inline(__always) private static func isAlpha(_ b: UInt8) -> Bool { let l = b | 0x20; return l >= 0x61 && l <= 0x7A }
+    @inline(__always) private static func isDigit(_ b: UInt8) -> Bool { b >= 0x30 && b <= 0x39 }
+    @inline(__always) private static func isAlnum(_ b: UInt8) -> Bool { isDigit(b) || isAlpha(b) }
+    @inline(__always) private static func isCompoundSep(_ b: UInt8) -> Bool { b == 0x2E || b == 0x5F || b == 0x3A || b == 0x2D }
+
+    private static func trim(_ text: String) -> Substring {
+        guard let first = text.firstIndex(where: { !$0.isWhitespace }), let last = text.lastIndex(where: { !$0.isWhitespace }) else {
+            return text[text.startIndex..<text.startIndex]
         }
-        return finalizeTokens(raw, in: text)
+        return text[first...last]
     }
 
-    private static func tokenizeLines(in text: String) -> [TextToken] {
-        var raw: [(Range<String.Index>, TextTokenKind)] = []
-        var lineStart = text.startIndex
-        var idx = text.startIndex
+    // MARK: - TokenBuilder
 
-        func flushLine(end: String.Index) {
-            var start = lineStart
-            var finish = end
-            while start < finish && text[start].isWhitespace {
-                start = text.index(after: start)
-            }
-            while finish > start && text[text.index(before: finish)].isWhitespace {
-                finish = text.index(before: finish)
-            }
-            if start < finish {
-                raw.append((start..<finish, .line))
-            }
-        }
-
-        while idx < text.endIndex {
-            if text[idx].isNewline {
-                flushLine(end: idx)
-                idx = text.index(after: idx)
-                lineStart = idx
-            } else {
-                idx = text.index(after: idx)
-            }
-        }
-        flushLine(end: text.endIndex)
-        return finalizeTokens(raw, in: text)
-    }
-
-    // MARK: - Structured URL Breakdown
-
-    private static func tokenizeURL(in text: String) -> [TextToken] {
-        var start = text.startIndex
-        var end = text.endIndex
-        while start < end && text[start].isWhitespace { start = text.index(after: start) }
-        while end > start && text[text.index(before: end)].isWhitespace { end = text.index(before: end) }
-        guard start < end else { return [] }
-
-        var raw: [(Range<String.Index>, TextTokenKind)] = []
-        var cursor = start
-
-        // 1. Scheme (`https://`)
-        if let schemeSep = text[cursor..<end].range(of: "://") {
-            raw.append((cursor..<schemeSep.upperBound, .urlScheme))
-            cursor = schemeSep.upperBound
-        }
-
-        // 2. Authority / Host (up to first `/`, `?`, or `#`)
-        let authorityEnd = text[cursor..<end].firstIndex { $0 == "/" || $0 == "?" || $0 == "#" } ?? end
-        if cursor < authorityEnd {
-            raw.append((cursor..<authorityEnd, .urlHost))
-            cursor = authorityEnd
-        }
-
-        // 3. Path segments (between `/` delimiters, up to `?` or `#`)
-        let pathEnd = text[cursor..<end].firstIndex { $0 == "?" || $0 == "#" } ?? end
-        if cursor < pathEnd {
-            var segCursor = cursor
-            while segCursor < pathEnd {
-                if text[segCursor] == "/" {
-                    segCursor = text.index(after: segCursor)
-                    continue
-                }
-                let nextSlash = text[segCursor..<pathEnd].firstIndex(of: "/") ?? pathEnd
-                if segCursor < nextSlash {
-                    raw.append((segCursor..<nextSlash, .urlPath))
-                }
-                segCursor = nextSlash
-            }
-            cursor = pathEnd
-        }
-
-        // 4. Query parameters (`key=value` split cleanly into key + value chips)
-        if cursor < end && text[cursor] == "?" {
-            cursor = text.index(after: cursor)
-            let queryEnd = text[cursor..<end].firstIndex(of: "#") ?? end
-            var qCursor = cursor
-            while qCursor < queryEnd {
-                if text[qCursor] == "&" {
-                    qCursor = text.index(after: qCursor)
-                    continue
-                }
-                let pairEnd = text[qCursor..<queryEnd].firstIndex(of: "&") ?? queryEnd
-                if let eqIdx = text[qCursor..<pairEnd].firstIndex(of: "=") {
-                    if qCursor < eqIdx {
-                        raw.append((qCursor..<eqIdx, .urlQueryKey))
-                    }
-                    let valStart = text.index(after: eqIdx)
-                    if valStart < pairEnd {
-                        raw.append((valStart..<pairEnd, .urlQueryValue))
-                    }
-                } else if qCursor < pairEnd {
-                    raw.append((qCursor..<pairEnd, .urlQueryKey))
-                }
-                qCursor = pairEnd
-            }
-            cursor = queryEnd
-        }
-
-        // 5. Fragment (`#section`)
-        if cursor < end && text[cursor] == "#" {
-            let fragStart = text.index(after: cursor)
-            if fragStart < end {
-                raw.append((fragStart..<end, .urlFragment))
-            }
-        }
-
-        return finalizeTokens(raw, in: text)
-    }
-
-    // MARK: - Smart Mixed CJK / Latin / Entity Tokenization
-
-    private static func tokenizeSmartText(in text: String) -> [TextToken] {
-        let protectedSpans = findProtectedSpans(in: text)
-        var raw: [(Range<String.Index>, TextTokenKind)] = []
-        var cursor = text.startIndex
-
-        for span in protectedSpans {
-            if cursor < span.lowerBound {
-                appendNaturalTokens(in: text, subrange: cursor..<span.lowerBound, into: &raw)
-            }
-            raw.append((span, .entity))
-            cursor = span.upperBound
-        }
-
-        if cursor < text.endIndex {
-            appendNaturalTokens(in: text, subrange: cursor..<text.endIndex, into: &raw)
-        }
-
-        return finalizeTokens(raw, in: text)
-    }
-
-    private static func findProtectedSpans(in text: String) -> [Range<String.Index>] {
-        let patterns: [Regex<AnyRegexOutput>] = [
-            urlRegex,
-            emailRegex,
-            hexColorRegex,
-            pathRegex,
-            structuredCodeRegex,
-        ]
-
-        var accepted: [Range<String.Index>] = []
-        for pattern in patterns {
-            for match in text.matches(of: pattern) {
-                let candidate = match.range
-                let overlaps = accepted.contains { existing in
-                    candidate.lowerBound < existing.upperBound && existing.lowerBound < candidate.upperBound
-                }
-                if !overlaps {
-                    accepted.append(candidate)
-                }
-            }
-        }
-        accepted.sort { $0.lowerBound < $1.lowerBound }
-        return accepted
-    }
-
-    private static func appendNaturalTokens(
-        in text: String,
-        subrange: Range<String.Index>,
-        into output: inout [(Range<String.Index>, TextTokenKind)]
-    ) {
-        guard subrange.lowerBound < subrange.upperBound else { return }
-
+    private struct TokenBuilder {
+        let text: String, limit: Int
         #if canImport(NaturalLanguage)
-        // Tokenize an isolated copy of `subrange` so NLTokenizer can never expand a token
-        // past `subrange` into an adjacent protected span (which would create inverted gap ranges
-        // in `finalizeTokens`) and stays O(|subrange|) even when a long string has many spans.
-        let slice = String(text[subrange])
-        let tokenizer = NLTokenizer(unit: .word)
-        tokenizer.string = slice
-        var wordRanges: [Range<String.Index>] = []
-        var sliceUTF8Cursor = slice.utf8.startIndex
-        var textUTF8Cursor = subrange.lowerBound
-        tokenizer.enumerateTokens(in: slice.startIndex..<slice.endIndex) { range, _ in
-            let clampedSliceLower = max(range.lowerBound, sliceUTF8Cursor)
-            let clampedSliceUpper = min(range.upperBound, slice.utf8.endIndex)
-            guard clampedSliceLower < clampedSliceUpper else { return true }
-            let delta = slice.utf8.distance(from: sliceUTF8Cursor, to: clampedSliceLower)
-            let length = slice.utf8.distance(from: clampedSliceLower, to: clampedSliceUpper)
-            let mappedLower = text.utf8.index(textUTF8Cursor, offsetBy: delta)
-            let mappedUpper = text.utf8.index(mappedLower, offsetBy: length)
-            sliceUTF8Cursor = clampedSliceUpper
-            textUTF8Cursor = mappedUpper
-            let safeLower = max(mappedLower, subrange.lowerBound)
-            let safeUpper = min(mappedUpper, subrange.upperBound)
-            if safeLower < safeUpper {
-                wordRanges.append(safeLower..<safeUpper)
-            }
-            return true
-        }
-        #else
-        var wordRanges: [Range<String.Index>] = []
-        var idx = subrange.lowerBound
-        while idx < subrange.upperBound {
-            if text[idx].isLetter || text[idx].isNumber {
-                let start = idx
-                while idx < subrange.upperBound && (text[idx].isLetter || text[idx].isNumber) {
-                    idx = text.index(after: idx)
-                }
-                let end = min(idx, subrange.upperBound)
-                if start < end {
-                    wordRanges.append(start..<end)
-                }
-            } else {
-                idx = text.index(after: idx)
-            }
-        }
+        lazy var wordTokenizer = NLTokenizer(unit: .word)
         #endif
+        var spans: [(Range<String.Index>, TextTokenKind)] = []
+        var full: Bool { spans.count >= limit }
 
-        var cursor = subrange.lowerBound
-        for wordRange in wordRanges {
-            let safeLower = max(wordRange.lowerBound, cursor)
-            let safeUpper = min(wordRange.upperBound, subrange.upperBound)
-            guard safeLower < safeUpper else { continue }
-            if cursor < safeLower {
-                appendPunctuationTokens(in: text, subrange: cursor..<safeLower, into: &output)
+        mutating func append(_ slice: Substring, _ kind: TextTokenKind) {
+            guard !slice.isEmpty, !full else { return }; spans.append((slice.startIndex..<slice.endIndex, kind))
+        }
+
+        mutating func appendCharacters(_ slice: Substring, kind: TextTokenKind) {
+            for index in slice.indices {
+                if full { break }
+                if slice[index].isWhitespace { continue }
+                append(slice[index..<slice.index(after: index)], kind)
             }
-            output.append((safeLower..<safeUpper, .word))
-            cursor = safeUpper
         }
-        if cursor < subrange.upperBound {
-            appendPunctuationTokens(in: text, subrange: cursor..<subrange.upperBound, into: &output)
-        }
-    }
 
-    private static func appendPunctuationTokens(
-        in text: String,
-        subrange: Range<String.Index>,
-        into output: inout [(Range<String.Index>, TextTokenKind)]
-    ) {
-        var idx = subrange.lowerBound
-        while idx < subrange.upperBound {
-            let stepped = text.index(after: idx)
-            let next = stepped <= subrange.upperBound ? stepped : subrange.upperBound
-            guard next > idx else { break }
-            if !text[idx..<next].allSatisfy(\.isWhitespace) {
-                output.append((idx..<next, .punctuation))
+        mutating func appendTrimmedLine(_ line: Substring) {
+            guard let s = line.firstIndex(where: { !$0.isWhitespace }), let e = line.lastIndex(where: { !$0.isWhitespace }) else { return }
+            append(line[s...e], .line)
+        }
+
+        mutating func appendURL() {
+            guard let start = text.firstIndex(where: { !$0.isWhitespace }), let end = text.lastIndex(where: { !$0.isWhitespace }),
+                  let scheme = text[start...end].range(of: "://") else { return }
+            append(text[start..<scheme.upperBound], .urlScheme)
+            let url = text[scheme.upperBound...end]
+            let authEnd = url.firstIndex { "/?#".contains($0) } ?? url.endIndex
+            append(url[..<authEnd], .urlHost)
+            let rem = url[authEnd...], hash = rem.firstIndex(of: "#") ?? rem.endIndex
+            let res = rem[..<hash], q = res.firstIndex(of: "?") ?? hash
+            for seg in res[..<q].split(separator: "/") { if full { return }; append(seg, .urlPath) }
+            for pair in res[q...].dropFirst().split(separator: "&") {
+                if full { return }
+                let eq = pair.firstIndex(of: "=") ?? pair.endIndex
+                append(pair[..<eq], .urlQueryKey); append(pair[eq...].dropFirst(), .urlQueryValue)
             }
-            idx = next
+            append(rem[hash...].dropFirst(), .urlFragment)
         }
-    }
 
-    private static func finalizeTokens(
-        _ raw: [(Range<String.Index>, TextTokenKind)],
-        in text: String
-    ) -> [TextToken] {
-        guard !raw.isEmpty else { return [] }
-        // Enforce strictly monotonic, non-overlapping ranges as a final invariant so
-        // gap slicing and contiguous reassembly can never trap on malformed boundaries.
-        var sanitized: [(Range<String.Index>, TextTokenKind)] = []
-        sanitized.reserveCapacity(raw.count)
-        var lastUpper = text.startIndex
-        for (range, kind) in raw {
-            let clampedLower = max(range.lowerBound, lastUpper)
-            let clampedUpper = min(range.upperBound, text.endIndex)
-            guard clampedLower < clampedUpper else { continue }
-            sanitized.append((clampedLower..<clampedUpper, kind))
-            lastUpper = clampedUpper
+        mutating func appendSmartText() {
+            var occupied = IndexSet(), entities: [Range<String.Index>] = []
+            func protect(_ range: Range<String.Index>) {
+                let lo = text.utf8.distance(from: text.startIndex, to: range.lowerBound)
+                let hi = text.utf8.distance(from: text.startIndex, to: range.upperBound)
+                guard !occupied.intersects(integersIn: lo..<hi) else { return }
+                occupied.insert(integersIn: lo..<hi); entities.append(range)
+            }
+            if text.utf8.contains(0x3A), text.utf8.contains(0x2F), text.range(of: "://", options: .literal) != nil {
+                text.ranges(of: #/https?://[^\s<>"'，。！？、；：（）【】《》]+/#).forEach(protect)
+            }
+            if text.utf8.contains(0x40) {
+                for m in text.matches(of: #/([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})|[A-Za-z0-9._%+-]+/#) where m.1 != nil { protect(m.range) }
+            }
+            if text.utf8.contains(0x23) {
+                text.ranges(of: #/#(?:[0-9A-Fa-f]{8}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{3})(?![0-9A-Fa-f])/#).forEach(protect)
+            }
+            if let slash = text.firstIndex(of: "/"), text[..<slash].contains("~") || text[text.index(after: slash)...].contains("/") {
+                text.ranges(of: #/[~/][A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)+/#).forEach(protect)
+            }
+            // Byte offsets are character boundaries for ASCII identifiers. The Unicode path
+            // keeps combining marks and non-ASCII decimal digits together.
+            var copy = text
+            let ascii = copy.withUTF8 { bytes in
+                guard bytes.allSatisfy({ $0 < 128 }) else { return false }
+                findASCIICodes(bytes, protect: protect)
+                return true
+            }
+            if !ascii { findUnicodeCodes(protect: protect) }
+            var cursor = text.startIndex
+            for range in entities.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+                if full { return }
+                appendWords(text[cursor..<range.lowerBound], ascii: ascii)
+                append(text[range], .entity)
+                cursor = range.upperBound
+            }
+            if !full { appendWords(text[cursor...], ascii: ascii) }
         }
-        guard !sanitized.isEmpty else { return [] }
 
-        var result: [TextToken] = []
-        result.reserveCapacity(sanitized.count)
-        for index in sanitized.indices {
-            let (range, kind) = sanitized[index]
-            let hasBreak: Bool
-            if index + 1 < sanitized.count {
-                let nextLower = sanitized[index + 1].0.lowerBound
-                if range.upperBound <= nextLower {
-                    let gap = range.upperBound..<nextLower
-                    hasBreak = text[gap].contains(where: \.isNewline)
-                } else {
-                    hasBreak = false
+        private func findASCIICodes(_ bytes: UnsafeBufferPointer<UInt8>, protect: (Range<String.Index>) -> Void) {
+            let end = bytes.count
+            func skip(_ start: Int, while matches: (UInt8) -> Bool) -> Int {
+                var index = start
+                while index < end && matches(bytes[index]) { index += 1 }
+                return index
+            }
+            func mark(_ start: Int, _ stop: Int) {
+                let utf8 = text.utf8
+                let lower = utf8.index(utf8.startIndex, offsetBy: start)
+                protect(lower..<utf8.index(lower, offsetBy: stop - start))
+            }
+            var index = 0
+            var wordEnd = 0
+            while index < end {
+                if index >= wordEnd && isAlnum(bytes[index]) {
+                    wordEnd = skip(index, while: isAlnum)
+                    var stop = wordEnd
+                    while stop + 1 < end, isCompoundSep(bytes[stop]), isAlnum(bytes[stop + 1]) {
+                        stop = skip(stop + 1, while: isAlnum)
+                    }
+                    if stop > wordEnd {
+                        mark(index, stop)
+                        index = stop
+                        continue
+                    }
                 }
-            } else {
-                hasBreak = false
+                let digits = skip(index, while: isAlpha)
+                let stop = skip(digits, while: isDigit)
+                let hasPrefix = digits > index
+                if stop - digits >= (hasPrefix ? 3 : 4) {
+                    let upper = hasPrefix ? skip(stop, while: isAlnum) : stop
+                    mark(index, upper)
+                    index = upper
+                } else {
+                    index = digits + 1
+                }
             }
-            result.append(
-                TextToken(
-                    id: index,
-                    text: String(text[range]),
-                    kind: kind,
-                    range: range,
-                    hasLineBreakAfter: hasBreak
-                )
-            )
         }
-        return result
-    }
 
-    private static func shouldInsertSpace(between left: String, and right: Substring) -> Bool {
-        guard let last = left.last, let first = right.first else { return false }
-        let isLeftASCIIWord = last.isASCII && (last.isLetter || last.isNumber)
-        let isRightASCIIWord = first.isASCII && (first.isLetter || first.isNumber)
-        return isLeftASCIIWord && isRightASCIIWord
+        private func findUnicodeCodes(protect: (Range<String.Index>) -> Void) {
+            func isId(_ c: Character) -> Bool { c.isASCII && (c.isLetter || c.isNumber) }
+            var index = text.startIndex, wordEnd = index
+            while index < text.endIndex {
+                let c = text[index]
+                if index >= wordEnd && isId(c) {
+                    wordEnd = text[index...].prefix(while: isId).endIndex
+                    var end = wordEnd
+                    while end < text.endIndex && "._:-".contains(text[end]) {
+                        let part = text[text.index(after: end)...].prefix(while: isId)
+                        if part.isEmpty { break }; end = part.endIndex
+                    }
+                    if end > wordEnd { protect(index..<end); index = end; continue }
+                }
+                let start = index
+                if c.isLetter && c.isASCII { index = text[index...].prefix { $0.isASCII && $0.isLetter }.endIndex }
+                let digits = text[index...].prefix { $0.unicodeScalars.first?.properties.generalCategory == .decimalNumber }
+                if digits.isEmpty { if start == index { text.formIndex(after: &index) }; continue }
+                let hasPrefix = start < index
+                if digits.prefix(4).count >= (hasPrefix ? 3 : 4) {
+                    index = digits.endIndex
+                    if hasPrefix { index = text[index...].prefix(while: isId).endIndex }
+                    protect(start..<index)
+                } else { text.formIndex(after: &index) }
+            }
+        }
+
+        mutating func appendWords(_ slice: Substring, ascii: Bool) {
+            guard let start = slice.firstIndex(where: { !$0.isWhitespace }) else { return }
+            if slice.utf8.allSatisfy(isAlnum) {
+                append(slice, .word)
+                return
+            }
+            if ascii && !slice.utf8.contains(where: isAlnum) {
+                appendCharacters(slice, kind: .punctuation)
+                return
+            }
+            var cursor = start
+            #if canImport(NaturalLanguage)
+            let local = String(slice), tokenizer = wordTokenizer
+            tokenizer.string = local
+            tokenizer.enumerateTokens(in: local.startIndex..<local.endIndex) { range, _ in
+                let lo = slice.utf8.index(slice.startIndex, offsetBy: local.utf8.distance(from: local.startIndex, to: range.lowerBound))
+                let hi = slice.utf8.index(lo, offsetBy: local.utf8.distance(from: range.lowerBound, to: range.upperBound))
+                guard cursor <= lo, lo < hi, hi <= slice.endIndex else { return true }
+                appendCharacters(slice[cursor..<lo], kind: .punctuation); append(slice[lo..<hi], .word); cursor = hi
+                return !full
+            }
+            #else
+            while cursor < slice.endIndex && !full {
+                let rest = slice[cursor...], word = rest.prefix { $0.isLetter || $0.isNumber }
+                if word.isEmpty { appendCharacters(rest.prefix(1), kind: .punctuation); cursor = rest.index(after: cursor) }
+                else { append(word, .word); cursor = word.endIndex }
+            }
+            #endif
+            if !full { appendCharacters(slice[cursor...], kind: .punctuation) }
+        }
+
+        func tokens() -> [TextToken] {
+            spans.indices.map { i in
+                let (range, kind) = spans[i]
+                let brk = i + 1 < spans.count && text[range.upperBound..<spans[i + 1].0.lowerBound].contains(where: \.isNewline)
+                return TextToken(id: i, text: String(text[range]), kind: kind, range: range, hasLineBreakAfter: brk)
+            }
+        }
     }
 }

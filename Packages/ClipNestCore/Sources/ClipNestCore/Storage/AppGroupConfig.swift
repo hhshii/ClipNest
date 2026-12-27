@@ -37,6 +37,21 @@ public enum AppGroupConfig {
         !defaultRelayURLString.isEmpty
     }
 
+    public static func loadOrCreateDeviceID() -> String {
+        let key = "clipnest.device.id"
+        #if os(macOS)
+        let shared: UserDefaults? = nil
+        #else
+        let shared = UserDefaults(suiteName: appGroupID)
+        #endif
+        let local = UserDefaults.standard
+        let id = [shared?.string(forKey: key), local.string(forKey: key)]
+            .compactMap { $0 }.first { !$0.isEmpty } ?? UUID().uuidString
+        if local.string(forKey: key) != id { local.set(id, forKey: key) }
+        if shared?.string(forKey: key) != id { shared?.set(id, forKey: key) }
+        return id
+    }
+
     public static func sharedStoreURL() -> URL {
         if let containerURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: appGroupID) {
             do {

@@ -14,13 +14,14 @@ let package = Package(
         ),
     ],
     targets: [
+        .systemLibrary(name: "ClipNestSQLite"),
         .binaryTarget(
             name: "ClipNestCoreFFI",
             path: "Binaries/ClipNestCoreFFI.xcframework"
         ),
         .target(
             name: "ClipNestCore",
-            dependencies: ["ClipNestCoreFFI"],
+            dependencies: ["ClipNestCoreFFI", "ClipNestSQLite"],
             path: "Sources/ClipNestCore"
         ),
         .testTarget(
