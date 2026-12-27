@@ -9,89 +9,52 @@ export interface PickedMediaPayload {
   mimeType: string;
 }
 
-/**
- * HarmonyOS NEXT media picker using `@kit.MediaLibraryKit` (`photoAccessHelper.PhotoViewPicker`)
- * and `@kit.CoreFileKit` (`fileIo`) for zero-permission photo & video selection.
- */
+interface MediaTypeInfo { kind: ClipContentKind; mimeType: string; }
+
+const EXT_MEDIA: Record<string, MediaTypeInfo> = {
+  png: { kind: 'image', mimeType: 'image/png' }, webp: { kind: 'image', mimeType: 'image/webp' },
+  gif: { kind: 'image', mimeType: 'image/gif' }, heic: { kind: 'image', mimeType: 'image/heic' },
+  heif: { kind: 'image', mimeType: 'image/heic' }, jpg: { kind: 'image', mimeType: 'image/jpeg' },
+  jpeg: { kind: 'image', mimeType: 'image/jpeg' }, mp4: { kind: 'video', mimeType: 'video/mp4' },
+  m4v: { kind: 'video', mimeType: 'video/mp4' }, mov: { kind: 'video', mimeType: 'video/quicktime' },
+};
+
+/** Zero-permission photo & video picker backed by `@kit.MediaLibraryKit` and `@kit.CoreFileKit`. */
 export class MediaPickerBridge {
   async pickPhotosOrVideos(maxSelectNumber: number = 5): Promise<PickedMediaPayload[]> {
     const options = new photoAccessHelper.PhotoSelectOptions();
     options.MIMEType = photoAccessHelper.PhotoViewMIMETypes.IMAGE_VIDEO_TYPE;
     options.maxSelectNumber = maxSelectNumber;
-
-    const picker = new photoAccessHelper.PhotoViewPicker();
-    const selectResult = await picker.select(options);
-    const uris = selectResult.photoUris ?? [];
-    const results: PickedMediaPayload[] = [];
-
-    for (let i = 0; i < uris.length; i++) {
-      const payload = await this.readUriPayload(uris[i]);
-      if (payload) {
-        results.push(payload);
-      }
+    const res = await new photoAccessHelper.PhotoViewPicker().select(options);
+    const out: PickedMediaPayload[] = [];
+    for (const uri of res.photoUris ?? []) {
+      const payload = await this.readUriPayload(uri);
+      if (payload) out.push(payload);
     }
-    return results;
+    return out;
   }
 
   async readUriPayload(uri: string): Promise<PickedMediaPayload | undefined> {
-    if (!uri || uri.length === 0) {
-      return undefined;
-    }
+    if (!uri) return undefined;
     const file = fileIo.openSync(uri, fileIo.OpenMode.READ_ONLY);
     try {
       const stat = fileIo.statSync(file.fd);
-      if (stat.size <= 0) {
-        return undefined;
-      }
+      if (stat.size <= 0) return undefined;
       const buffer = new ArrayBuffer(stat.size);
       fileIo.readSync(file.fd, buffer);
-
-      const fileName = extractFileName(uri);
-      const inferred = inferKindAndMime(fileName);
+      const raw = uri.slice(uri.lastIndexOf('/') + 1);
+      let fileName = raw || 'media.bin';
+      try { fileName = decodeURIComponent(raw) || 'media.bin'; } catch { /* keep raw */ }
+      const dot = fileName.lastIndexOf('.');
+      const entry = dot >= 0 ? EXT_MEDIA[fileName.slice(dot + 1).toLowerCase()] : undefined;
       return {
-        kind: inferred.kind,
+        kind: entry ? entry.kind : 'file',
         data: new Uint8Array(buffer),
         fileName,
-        mimeType: inferred.mimeType,
+        mimeType: entry ? entry.mimeType : 'application/octet-stream',
       };
     } finally {
       fileIo.closeSync(file);
     }
   }
-}
-
-function extractFileName(uri: string): string {
-  const slashIdx = uri.lastIndexOf('/');
-  const raw = slashIdx >= 0 ? uri.slice(slashIdx + 1) : uri;
-  try {
-    return decodeURIComponent(raw) || 'media.bin';
-  } catch {
-    return raw || 'media.bin';
-  }
-}
-
-function inferKindAndMime(fileName: string): { kind: ClipContentKind; mimeType: string } {
-  const lower = fileName.toLowerCase();
-  if (lower.endsWith('.png')) {
-    return { kind: 'image', mimeType: 'image/png' };
-  }
-  if (lower.endsWith('.webp')) {
-    return { kind: 'image', mimeType: 'image/webp' };
-  }
-  if (lower.endsWith('.gif')) {
-    return { kind: 'image', mimeType: 'image/gif' };
-  }
-  if (lower.endsWith('.heic') || lower.endsWith('.heif')) {
-    return { kind: 'image', mimeType: 'image/heic' };
-  }
-  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
-    return { kind: 'image', mimeType: 'image/jpeg' };
-  }
-  if (lower.endsWith('.mp4') || lower.endsWith('.m4v')) {
-    return { kind: 'video', mimeType: 'video/mp4' };
-  }
-  if (lower.endsWith('.mov')) {
-    return { kind: 'video', mimeType: 'video/quicktime' };
-  }
-  return { kind: 'file', mimeType: 'application/octet-stream' };
 }

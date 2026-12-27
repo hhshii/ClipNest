@@ -3,12 +3,9 @@ import { window } from '@kit.ArkUI';
 import { IncomingSharePayload, parseShareWant } from '../platform/ShareIntentParser';
 import { ClipNestViewModel } from '../viewmodel/ClipNestViewModel';
 
-export const APP_STORAGE_VM_KEY: string = 'clipnest_view_model';
+export const APP_STORAGE_VM_KEY = 'clipnest_view_model';
 
-/**
- * HarmonyOS NEXT Stage-Model EntryAbility for ClipNest (剪存).
- * Handles app launch, lifecycle, and system share receiver (`onCreate` / `onNewWant`).
- */
+/** HarmonyOS NEXT Stage-Model EntryAbility for ClipNest (剪存). */
 export default class EntryAbility extends UIAbility {
   private viewModel?: ClipNestViewModel;
   private pendingShare?: IncomingSharePayload;
@@ -21,43 +18,22 @@ export default class EntryAbility extends UIAbility {
 
   onNewWant(want: Want, _launchParam: AbilityConstant.LaunchParam): void {
     const share = parseShareWant(want);
-    if (share && this.viewModel) {
-      void this.viewModel.handleIncomingShare(share);
-    }
+    if (share && this.viewModel) void this.viewModel.handleIncomingShare(share);
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
     windowStage.loadContent('pages/Index', (err) => {
-      if (err && err.code) {
-        return;
-      }
-      if (this.viewModel) {
-        void this.bootstrapViewModel();
+      if (!err?.code && this.viewModel) {
+        const vm = this.viewModel;
+        void vm.startIfNeeded().then(() => {
+          const share = this.pendingShare;
+          this.pendingShare = undefined;
+          if (share) void vm.handleIncomingShare(share);
+        });
       }
     });
   }
 
-  onForeground(): void {
-    if (this.viewModel) {
-      void this.viewModel.onAppForeground();
-    }
-  }
-
-  onDestroy(): void {
-    if (this.viewModel) {
-      void this.viewModel.shutdown();
-    }
-  }
-
-  private async bootstrapViewModel(): Promise<void> {
-    if (!this.viewModel) {
-      return;
-    }
-    await this.viewModel.startIfNeeded();
-    if (this.pendingShare) {
-      const payload = this.pendingShare;
-      this.pendingShare = undefined;
-      await this.viewModel.handleIncomingShare(payload);
-    }
-  }
+  onForeground(): void { void this.viewModel?.onAppForeground(); }
+  onDestroy(): void { void this.viewModel?.shutdown(); }
 }

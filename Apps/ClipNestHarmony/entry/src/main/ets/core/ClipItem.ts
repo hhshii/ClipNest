@@ -1,385 +1,178 @@
 import {
-  base64ToBytes,
-  bytesToBase64,
-  formatIso8601UTC,
-  generateUUID,
-  parseIso8601Date,
-  utf8Encode,
+  base64ToBytes, bytesToBase64, formatIso8601UTC, generateUUID, parseIso8601Date, utf8Encode,
 } from './Encoding';
 import { sha256HexParts } from './Sha256';
 
 export type ClipContentKind = 'text' | 'url' | 'image' | 'video' | 'color' | 'file';
 
-export const SYNC_KEY_PREFIX: string = 'clipnest-key:';
-export const PAIRING_URI_PREFIX: string = 'clipnest-pair://';
-export const KDF2_SALT_PREFIX: string = 'clipnest-kdf2:';
-export const SYNC_KEY_PASTEBOARD_LIFETIME_MS: number = 120_000;
+export const SYNC_KEY_PREFIX = 'clipnest-key:';
+export const PAIRING_URI_PREFIX = 'clipnest-pair://';
+export const KDF2_SALT_PREFIX = 'clipnest-kdf2:';
+export const SYNC_KEY_PASTEBOARD_LIFETIME_MS = 120_000;
 
-const EXCLUDED_SECRET_PREFIXES: string[] = [
-  SYNC_KEY_PREFIX,
-  PAIRING_URI_PREFIX,
-  KDF2_SALT_PREFIX,
-];
+const SECRET_PREFIXES = [SYNC_KEY_PREFIX, PAIRING_URI_PREFIX, KDF2_SALT_PREFIX];
+const VALID_KINDS = new Set<string>(['text', 'url', 'image', 'video', 'color', 'file']);
 
-export interface ClipItemInit {
-  id?: string;
-  kind: ClipContentKind;
-  text?: string;
-  payloadData?: Uint8Array;
-  thumbnailData?: Uint8Array;
-  mediaFileName?: string;
-  mediaMimeType?: string;
-  mediaByteSize?: number;
-  remoteBlobID?: string;
-  localMediaFileName?: string;
-  contentHash?: string;
-  originDeviceID: string;
-  originDeviceName: string;
-  isPinned?: boolean;
-  tags?: string[];
-  createdAt?: Date;
-  updatedAt?: Date;
-  expiresAt?: Date;
-  deletedAt?: Date;
-  hlcTimestamp?: string;
+export interface ClipItemMeta {
+  text?: string; payloadData?: Uint8Array; thumbnailData?: Uint8Array;
+  mediaFileName?: string; mediaMimeType?: string; mediaByteSize?: number;
+  remoteBlobID?: string; localMediaFileName?: string;
+  expiresAt?: Date; deletedAt?: Date; hlcTimestamp?: string;
 }
 
-export interface ClipItem {
-  id: string;
-  kind: ClipContentKind;
-  text?: string;
-  payloadData?: Uint8Array;
-  thumbnailData?: Uint8Array;
-  mediaFileName?: string;
-  mediaMimeType?: string;
-  mediaByteSize?: number;
-  remoteBlobID?: string;
-  localMediaFileName?: string;
-  contentHash: string;
-  originDeviceID: string;
-  originDeviceName: string;
-  isPinned: boolean;
-  tags: string[];
-  createdAt: Date;
-  updatedAt: Date;
-  expiresAt?: Date;
-  deletedAt?: Date;
-  hlcTimestamp?: string;
+export interface ClipItemInit extends ClipItemMeta {
+  id?: string; kind: ClipContentKind; contentHash?: string;
+  originDeviceID: string; originDeviceName: string;
+  isPinned?: boolean; tags?: string[]; createdAt?: Date; updatedAt?: Date;
 }
 
-interface RawClipItemJSON {
-  id?: string;
-  kind?: string;
-  text?: string;
-  payloadData?: string;
-  thumbnailData?: string;
-  mediaFileName?: string;
-  mediaMimeType?: string;
-  mediaByteSize?: number;
-  remoteBlobID?: string;
-  localMediaFileName?: string;
-  contentHash?: string;
-  originDeviceID?: string;
-  originDeviceName?: string;
-  isPinned?: boolean;
-  tags?: string[];
-  createdAt?: string;
-  updatedAt?: string;
-  expiresAt?: string;
-  deletedAt?: string;
-  hlcTimestamp?: string;
+export interface ClipItem extends ClipItemMeta {
+  id: string; kind: ClipContentKind; contentHash: string;
+  originDeviceID: string; originDeviceName: string;
+  isPinned: boolean; tags: string[]; createdAt: Date; updatedAt: Date;
 }
 
-const VALID_KINDS: string[] = ['text', 'url', 'image', 'video', 'color', 'file'];
+export interface RawClipItemJSON {
+  id?: string; kind?: string; text?: string; payloadData?: string; thumbnailData?: string;
+  mediaFileName?: string; mediaMimeType?: string; mediaByteSize?: number;
+  remoteBlobID?: string; localMediaFileName?: string; contentHash?: string;
+  originDeviceID?: string; originDeviceName?: string; isPinned?: boolean; tags?: string[];
+  createdAt?: string; updatedAt?: string; expiresAt?: string; deletedAt?: string; hlcTimestamp?: string;
+}
+
+const cloneDate = (d?: Date): Date | undefined => (d ? new Date(d.getTime()) : undefined);
 
 export function createClipItem(init: ClipItemInit): ClipItem {
   const createdAt = init.createdAt ? new Date(init.createdAt.getTime()) : new Date();
   const updatedAt = init.updatedAt ? new Date(init.updatedAt.getTime()) : new Date(createdAt.getTime());
-  const contentHash =
-    init.contentHash !== undefined
-      ? init.contentHash
-      : computeClipHash(init.kind, init.text, init.payloadData);
-
-  const item: ClipItem = {
-    id: init.id ?? generateUUID(),
-    kind: init.kind,
-    contentHash,
-    originDeviceID: init.originDeviceID,
-    originDeviceName: init.originDeviceName,
-    isPinned: init.isPinned ?? false,
-    tags: init.tags ? init.tags.slice() : [],
-    createdAt,
-    updatedAt,
+  return {
+    id: init.id ?? generateUUID(), kind: init.kind,
+    contentHash: init.contentHash ?? computeClipHash(init.kind, init.text, init.payloadData),
+    originDeviceID: init.originDeviceID, originDeviceName: init.originDeviceName,
+    isPinned: init.isPinned ?? false, tags: init.tags ? init.tags.slice() : [], createdAt, updatedAt,
+    text: init.text, payloadData: init.payloadData, thumbnailData: init.thumbnailData,
+    mediaFileName: init.mediaFileName, mediaMimeType: init.mediaMimeType,
+    mediaByteSize: init.mediaByteSize ?? init.payloadData?.length,
+    remoteBlobID: init.remoteBlobID, localMediaFileName: init.localMediaFileName,
+    expiresAt: cloneDate(init.expiresAt), deletedAt: cloneDate(init.deletedAt), hlcTimestamp: init.hlcTimestamp,
   };
-
-  if (init.text !== undefined) {
-    item.text = init.text;
-  }
-  if (init.payloadData !== undefined) {
-    item.payloadData = init.payloadData;
-  }
-  if (init.thumbnailData !== undefined) {
-    item.thumbnailData = init.thumbnailData;
-  }
-  if (init.mediaFileName !== undefined) {
-    item.mediaFileName = init.mediaFileName;
-  }
-  if (init.mediaMimeType !== undefined) {
-    item.mediaMimeType = init.mediaMimeType;
-  }
-  if (init.mediaByteSize !== undefined) {
-    item.mediaByteSize = init.mediaByteSize;
-  } else if (init.payloadData !== undefined) {
-    item.mediaByteSize = init.payloadData.length;
-  }
-  if (init.remoteBlobID !== undefined) {
-    item.remoteBlobID = init.remoteBlobID;
-  }
-  if (init.localMediaFileName !== undefined) {
-    item.localMediaFileName = init.localMediaFileName;
-  }
-  if (init.expiresAt !== undefined) {
-    item.expiresAt = new Date(init.expiresAt.getTime());
-  }
-  if (init.deletedAt !== undefined) {
-    item.deletedAt = new Date(init.deletedAt.getTime());
-  }
-  if (init.hlcTimestamp !== undefined) {
-    item.hlcTimestamp = init.hlcTimestamp;
-  }
-
-  return item;
 }
 
 export function cloneClipItem(item: ClipItem): ClipItem {
   return createClipItem({
-    id: item.id,
-    kind: item.kind,
-    text: item.text,
-    payloadData: item.payloadData ? item.payloadData.slice() : undefined,
-    thumbnailData: item.thumbnailData ? item.thumbnailData.slice() : undefined,
-    mediaFileName: item.mediaFileName,
-    mediaMimeType: item.mediaMimeType,
-    mediaByteSize: item.mediaByteSize,
-    remoteBlobID: item.remoteBlobID,
-    localMediaFileName: item.localMediaFileName,
-    contentHash: item.contentHash,
-    originDeviceID: item.originDeviceID,
-    originDeviceName: item.originDeviceName,
-    isPinned: item.isPinned,
-    tags: item.tags.slice(),
-    createdAt: item.createdAt,
-    updatedAt: item.updatedAt,
-    expiresAt: item.expiresAt,
-    deletedAt: item.deletedAt,
-    hlcTimestamp: item.hlcTimestamp,
+    id: item.id, kind: item.kind, text: item.text,
+    payloadData: item.payloadData?.slice(), thumbnailData: item.thumbnailData?.slice(),
+    mediaFileName: item.mediaFileName, mediaMimeType: item.mediaMimeType, mediaByteSize: item.mediaByteSize,
+    remoteBlobID: item.remoteBlobID, localMediaFileName: item.localMediaFileName,
+    contentHash: item.contentHash, originDeviceID: item.originDeviceID, originDeviceName: item.originDeviceName,
+    isPinned: item.isPinned, tags: item.tags, createdAt: item.createdAt, updatedAt: item.updatedAt,
+    expiresAt: item.expiresAt, deletedAt: item.deletedAt, hlcTimestamp: item.hlcTimestamp,
   });
 }
 
-export function isDeletedClipItem(item: ClipItem): boolean {
-  return item.deletedAt !== undefined;
+export function makeClipTombstone(base: ClipItem, now: Date, hlcTimestamp: string): ClipItem {
+  return createClipItem({
+    id: base.id, kind: base.kind, contentHash: base.contentHash,
+    mediaFileName: base.mediaFileName, mediaMimeType: base.mediaMimeType, mediaByteSize: base.mediaByteSize,
+    originDeviceID: base.originDeviceID, originDeviceName: base.originDeviceName,
+    isPinned: false, tags: [], createdAt: base.createdAt,
+    updatedAt: new Date(Math.max(now.getTime(), base.updatedAt.getTime() + 1)), deletedAt: now, hlcTimestamp,
+  });
 }
 
-/**
- * Matches Swift `ClipItem.computeHash(kind:text:payloadData:)`:
- * `SHA256(UTF8(kind) || optional UTF8(text) || optional payloadData)` as lowercase hex.
- */
-export function computeClipHash(
-  kind: ClipContentKind,
-  text?: string,
-  payloadData?: Uint8Array
-): string {
+export function makeToggledPinItem(existing: ClipItem, now: Date, hlcTimestamp: string): ClipItem {
+  const updated = cloneClipItem(existing);
+  updated.isPinned = !updated.isPinned;
+  updated.updatedAt = new Date(Math.max(now.getTime(), existing.updatedAt.getTime() + 1));
+  updated.hlcTimestamp = hlcTimestamp;
+  return updated;
+}
+
+export const isDeletedClipItem = (item: ClipItem): boolean => item.deletedAt !== undefined;
+export const hasBinaryMedia = (item: ClipItem): boolean =>
+  item.kind === 'image' || item.kind === 'video' || item.kind === 'file';
+
+export function computeClipHash(kind: ClipContentKind, text?: string, payloadData?: Uint8Array): string {
   const parts: Uint8Array[] = [utf8Encode(kind)];
-  if (text !== undefined) {
-    parts.push(utf8Encode(text));
-  }
-  if (payloadData !== undefined) {
-    parts.push(payloadData);
-  }
+  if (text !== undefined) parts.push(utf8Encode(text));
+  if (payloadData !== undefined) parts.push(payloadData);
   return sha256HexParts(parts);
 }
 
-/**
- * Matches Swift `ClipItem.isExcludedSecretText(_:)`:
- * Rejects any clipboard text whose trimmed prefix matches `clipnest-key:` case-insensitively.
- */
 export function isExcludedSecretText(text: string): boolean {
-  const trimmed = text.trim();
-  const lower = trimmed.toLowerCase();
-  for (let i = 0; i < EXCLUDED_SECRET_PREFIXES.length; i++) {
-    if (lower.startsWith(EXCLUDED_SECRET_PREFIXES[i])) {
-      return true;
-    }
-  }
-  return false;
+  const trimmed = text.trimStart();
+  return SECRET_PREFIXES.some((p) => trimmed.slice(0, p.length).toLowerCase() === p);
 }
 
-export function canUseContent(item: ClipItem, now: Date = new Date()): boolean {
-  if (item.expiresAt !== undefined && item.expiresAt.getTime() <= now.getTime()) {
-    return false;
-  }
-  if (item.text !== undefined) {
-    return !isExcludedSecretText(item.text);
-  }
-  return true;
-}
-
-export function hasBinaryMedia(item: ClipItem): boolean {
-  return item.kind === 'image' || item.kind === 'video' || item.kind === 'file';
-}
+export const canUseContent = (item: ClipItem, now = new Date()): boolean =>
+  (item.expiresAt === undefined || item.expiresAt.getTime() > now.getTime()) &&
+  (item.text === undefined || !isExcludedSecretText(item.text));
 
 export function matchesMediaHash(item: ClipItem, data: Uint8Array): boolean {
   const expected = item.contentHash.toLowerCase();
-  if (computeClipHash(item.kind, item.text, data).toLowerCase() === expected) {
-    return true;
-  }
-  return (
-    item.kind === 'image' &&
-    item.text !== undefined &&
-    computeClipHash(item.kind, undefined, data).toLowerCase() === expected
-  );
+  return computeClipHash(item.kind, item.text, data).toLowerCase() === expected ||
+    (item.kind === 'image' && item.text !== undefined && computeClipHash(item.kind, undefined, data).toLowerCase() === expected);
 }
 
-/**
- * Serializes a `ClipItem` into canonical sorted-key JSON with ISO-8601 UTC dates,
- * byte-for-byte compatible with Swift `JSONEncoder` (`.iso8601`, `.sortedKeys`).
- */
+/** Canonical sorted-key JSON with ISO-8601 UTC dates, byte-identical to Swift `JSONEncoder`. */
 export function serializeClipItemJSON(item: ClipItem): string {
-  const entries: string[] = [];
-
-  entries.push(`"contentHash":${JSON.stringify(item.contentHash)}`);
-  entries.push(`"createdAt":${JSON.stringify(formatIso8601UTC(item.createdAt))}`);
-  if (item.deletedAt !== undefined) {
-    entries.push(`"deletedAt":${JSON.stringify(formatIso8601UTC(item.deletedAt))}`);
-  }
-  if (item.expiresAt !== undefined) {
-    entries.push(`"expiresAt":${JSON.stringify(formatIso8601UTC(item.expiresAt))}`);
-  }
-  if (item.hlcTimestamp !== undefined) {
-    entries.push(`"hlcTimestamp":${JSON.stringify(item.hlcTimestamp)}`);
-  }
-  entries.push(`"id":${JSON.stringify(item.id)}`);
-  entries.push(`"isPinned":${item.isPinned ? 'true' : 'false'}`);
-  entries.push(`"kind":${JSON.stringify(item.kind)}`);
-  if (item.localMediaFileName !== undefined) {
-    entries.push(`"localMediaFileName":${JSON.stringify(item.localMediaFileName)}`);
-  }
-  if (item.mediaByteSize !== undefined) {
-    entries.push(`"mediaByteSize":${Math.trunc(item.mediaByteSize)}`);
-  }
-  if (item.mediaFileName !== undefined) {
-    entries.push(`"mediaFileName":${JSON.stringify(item.mediaFileName)}`);
-  }
-  if (item.mediaMimeType !== undefined) {
-    entries.push(`"mediaMimeType":${JSON.stringify(item.mediaMimeType)}`);
-  }
-  entries.push(`"originDeviceID":${JSON.stringify(item.originDeviceID)}`);
-  entries.push(`"originDeviceName":${JSON.stringify(item.originDeviceName)}`);
-  if (item.payloadData !== undefined) {
-    entries.push(`"payloadData":${JSON.stringify(bytesToBase64(item.payloadData))}`);
-  }
-  if (item.remoteBlobID !== undefined) {
-    entries.push(`"remoteBlobID":${JSON.stringify(item.remoteBlobID)}`);
-  }
-  entries.push(`"tags":${JSON.stringify(item.tags)}`);
-  if (item.text !== undefined) {
-    entries.push(`"text":${JSON.stringify(item.text)}`);
-  }
-  if (item.thumbnailData !== undefined) {
-    entries.push(`"thumbnailData":${JSON.stringify(bytesToBase64(item.thumbnailData))}`);
-  }
-  entries.push(`"updatedAt":${JSON.stringify(formatIso8601UTC(item.updatedAt))}`);
-
-  return `{${entries.join(',')}}`;
+  const out: string[] = [];
+  const s = (k: string, v?: string): void => { if (v !== undefined) out.push(`"${k}":${JSON.stringify(v)}`); };
+  const d = (k: string, v?: Date): void => { if (v !== undefined) out.push(`"${k}":${JSON.stringify(formatIso8601UTC(v))}`); };
+  const b = (k: string, v?: Uint8Array): void => { if (v !== undefined) out.push(`"${k}":${JSON.stringify(bytesToBase64(v))}`); };
+  s('contentHash', item.contentHash); d('createdAt', item.createdAt); d('deletedAt', item.deletedAt);
+  d('expiresAt', item.expiresAt); s('hlcTimestamp', item.hlcTimestamp); s('id', item.id);
+  out.push(`"isPinned":${item.isPinned ? 'true' : 'false'}`); s('kind', item.kind);
+  s('localMediaFileName', item.localMediaFileName);
+  if (item.mediaByteSize !== undefined) out.push(`"mediaByteSize":${Math.trunc(item.mediaByteSize)}`);
+  s('mediaFileName', item.mediaFileName); s('mediaMimeType', item.mediaMimeType);
+  s('originDeviceID', item.originDeviceID); s('originDeviceName', item.originDeviceName);
+  b('payloadData', item.payloadData); s('remoteBlobID', item.remoteBlobID);
+  out.push(`"tags":${JSON.stringify(item.tags)}`); s('text', item.text);
+  b('thumbnailData', item.thumbnailData); d('updatedAt', item.updatedAt);
+  return `{${out.join(',')}}`;
 }
 
-export function deserializeClipItemJSON(json: string): ClipItem {
-  const raw = JSON.parse(json) as RawClipItemJSON;
-  return parseRawClipItem(raw);
-}
+export const deserializeClipItemJSON = (json: string): ClipItem => parseRawClipItem(JSON.parse(json) as RawClipItemJSON);
 
 export function parseRawClipItem(raw: RawClipItemJSON): ClipItem {
   if (
-    typeof raw.id !== 'string' ||
-    typeof raw.kind !== 'string' ||
-    !VALID_KINDS.includes(raw.kind) ||
-    typeof raw.contentHash !== 'string' ||
-    typeof raw.originDeviceID !== 'string' ||
-    typeof raw.originDeviceName !== 'string' ||
-    typeof raw.isPinned !== 'boolean' ||
-    !Array.isArray(raw.tags) ||
-    typeof raw.createdAt !== 'string' ||
-    typeof raw.updatedAt !== 'string'
+    typeof raw.id !== 'string' || typeof raw.kind !== 'string' || !VALID_KINDS.has(raw.kind) ||
+    typeof raw.contentHash !== 'string' || typeof raw.originDeviceID !== 'string' ||
+    typeof raw.originDeviceName !== 'string' || typeof raw.isPinned !== 'boolean' ||
+    !Array.isArray(raw.tags) || typeof raw.createdAt !== 'string' || typeof raw.updatedAt !== 'string'
   ) {
     throw new Error('Invalid ClipItem JSON payload');
   }
-
+  const str = (v?: string): string | undefined => (typeof v === 'string' ? v : undefined);
+  const bin = (v?: string): Uint8Array | undefined => (typeof v === 'string' ? base64ToBytes(v) : undefined);
+  const dt = (v?: string): Date | undefined => (typeof v === 'string' ? parseIso8601Date(v) : undefined);
   const tags: string[] = [];
-  for (let i = 0; i < raw.tags.length; i++) {
-    const tag = raw.tags[i];
-    if (typeof tag === 'string') {
-      tags.push(tag);
-    }
-  }
-
+  for (const t of raw.tags) { if (typeof t === 'string') tags.push(t); }
   return createClipItem({
-    id: raw.id,
-    kind: raw.kind as ClipContentKind,
-    text: typeof raw.text === 'string' ? raw.text : undefined,
-    payloadData: typeof raw.payloadData === 'string' ? base64ToBytes(raw.payloadData) : undefined,
-    thumbnailData: typeof raw.thumbnailData === 'string' ? base64ToBytes(raw.thumbnailData) : undefined,
-    mediaFileName: typeof raw.mediaFileName === 'string' ? raw.mediaFileName : undefined,
-    mediaMimeType: typeof raw.mediaMimeType === 'string' ? raw.mediaMimeType : undefined,
+    id: raw.id, kind: raw.kind as ClipContentKind, text: str(raw.text),
+    payloadData: bin(raw.payloadData), thumbnailData: bin(raw.thumbnailData),
+    mediaFileName: str(raw.mediaFileName), mediaMimeType: str(raw.mediaMimeType),
     mediaByteSize: typeof raw.mediaByteSize === 'number' ? raw.mediaByteSize : undefined,
-    remoteBlobID: typeof raw.remoteBlobID === 'string' ? raw.remoteBlobID : undefined,
-    localMediaFileName: typeof raw.localMediaFileName === 'string' ? raw.localMediaFileName : undefined,
-    contentHash: raw.contentHash,
-    originDeviceID: raw.originDeviceID,
-    originDeviceName: raw.originDeviceName,
-    isPinned: raw.isPinned,
-    tags,
-    createdAt: parseIso8601Date(raw.createdAt),
-    updatedAt: parseIso8601Date(raw.updatedAt),
-    expiresAt: typeof raw.expiresAt === 'string' ? parseIso8601Date(raw.expiresAt) : undefined,
-    deletedAt: typeof raw.deletedAt === 'string' ? parseIso8601Date(raw.deletedAt) : undefined,
-    hlcTimestamp: typeof raw.hlcTimestamp === 'string' ? raw.hlcTimestamp : undefined,
+    remoteBlobID: str(raw.remoteBlobID), localMediaFileName: str(raw.localMediaFileName),
+    contentHash: raw.contentHash, originDeviceID: raw.originDeviceID, originDeviceName: raw.originDeviceName,
+    isPinned: raw.isPinned, tags,
+    createdAt: parseIso8601Date(raw.createdAt), updatedAt: parseIso8601Date(raw.updatedAt),
+    expiresAt: dt(raw.expiresAt), deletedAt: dt(raw.deletedAt), hlcTimestamp: str(raw.hlcTimestamp),
   });
 }
 
 export function formatMediaSize(byteSize?: number): string | undefined {
-  if (byteSize === undefined || byteSize <= 0) {
-    return undefined;
-  }
-  if (byteSize >= 1000 * 1000) {
-    const mb = byteSize / (1000 * 1000);
-    return `${mb.toFixed(1)} MB`;
-  }
-  const kb = Math.max(1, Math.round(byteSize / 1000));
-  return `${kb} KB`;
+  if (byteSize === undefined || byteSize <= 0) return undefined;
+  return byteSize >= 1_000_000 ? `${(byteSize / 1_000_000).toFixed(1)} MB` : `${Math.max(1, Math.round(byteSize / 1_000))} KB`;
 }
 
 export function displayPreview(item: ClipItem): string {
-  if (item.text !== undefined) {
-    const trimmed = item.text.trim();
-    if (trimmed.length > 0) {
-      return trimmed;
-    }
-  }
+  const trimmed = item.text?.trim();
+  if (trimmed) return trimmed;
   const size = formatMediaSize(item.mediaByteSize ?? item.payloadData?.length);
-  switch (item.kind) {
-    case 'image':
-      return size ? `[图片 · ${size}]` : '[图片]';
-    case 'video': {
-      const name = item.mediaFileName ?? '视频';
-      return size ? `[${name} · ${size}]` : `[${name}]`;
-    }
-    case 'file':
-      return item.mediaFileName ?? '[文件]';
-    case 'color':
-      return '[颜色]';
-    case 'url':
-      return '[链接]';
-    case 'text':
-      return '[空文本]';
-  }
+  if (item.kind === 'image') return size ? `[图片 · ${size}]` : '[图片]';
+  if (item.kind === 'video') { const n = item.mediaFileName ?? '视频'; return size ? `[${n} · ${size}]` : `[${n}]`; }
+  if (item.kind === 'file') return item.mediaFileName ?? '[文件]';
+  return item.kind === 'color' ? '[颜色]' : item.kind === 'url' ? '[链接]' : '[空文本]';
 }

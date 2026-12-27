@@ -196,6 +196,29 @@ describe('InMemoryClipStore deduplication, expiry, secret filter & sorting', () 
     ]);
   });
 
+  test('overlapping saves finish in order, preserve old pins and search media filenames', async () => {
+    const store = new InMemoryClipStore([], 1);
+    const saved: number[] = [];
+    store.setMutationHook(async (snapshot) => {
+      if (snapshot.length === 1) await Bun.sleep(10);
+      saved.push(snapshot.length);
+    });
+    const old = createClipItem({
+      kind: 'text', text: 'old', originDeviceID: 'a', originDeviceName: 'A',
+      isPinned: true, createdAt: new Date('2026-01-01T00:00:00Z'),
+    });
+    const recent = createClipItem({
+      kind: 'image', mediaFileName: 'Diagram.png', originDeviceID: 'b', originDeviceName: 'B',
+      createdAt: new Date('2026-01-02T00:00:00Z'),
+    });
+    await Promise.all([store.upsert(old), store.upsert(recent)]);
+    expect(saved).toEqual([1, 2]);
+    expect((await store.list(undefined, 'gram.png')).map((item) => item.id)).toEqual([recent.id]);
+    expect((await store.latestActiveItem())?.id).toBe(recent.id);
+    await store.togglePin(old.id);
+    expect((await store.list()).map((item) => item.id)).toEqual([recent.id]);
+  });
+
   test('dedups cross-device within 30s preserving earliest creator, preserves origin on UUID update, and lists/filters devices', async () => {
     const store = new InMemoryClipStore([], 50);
     const t0 = new Date('2026-04-01T12:00:00Z');
@@ -409,6 +432,12 @@ describe('SyncCoordinator E2EE routing, channel toggles & large media blobs', ()
     // Self-echo back into A must be ignored
     const echoResult = await coordA.handleIncoming(relayA.sent[0], 'relay');
     expect(echoResult).toBeUndefined();
+
+    const image = new Uint8Array([1, 2, 3, 4]);
+    const mediaReport = await coordA.captureLocalMedia('image', image, 'image/jpeg');
+    expect(mediaReport.realtimeChannelsUsed.sort()).toEqual(['lan', 'relay']);
+    expect(lanA.sent[1]).toEqual(relayA.sent[1]);
+    expect((await makeCrypto().open(lanA.sent[1])).payloadData).toEqual(image);
 
     await coordA.stop();
     await coordB.stop();

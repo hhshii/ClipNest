@@ -86,6 +86,14 @@ const VECTORS = {
 describe('Swift ClipNestCore Test Vector Compatibility (board #10)', () => {
   const engine = new WebCryptoEngine();
 
+  test('concurrent first loads share a key and callers get independent buffers', async () => {
+    const provider = new InMemoryKeyProvider(undefined, new WebCryptoEngine());
+    const [first, second] = await Promise.all([provider.loadOrCreateMasterKey(), provider.loadOrCreateMasterKey()]);
+    expect(first).toEqual(second);
+    first.fill(0);
+    expect(await provider.loadOrCreateMasterKey()).toEqual(second);
+  });
+
   test('PBKDF2-HMAC-SHA256 (600,000 iterations) derives exact masterKey', async () => {
     const masterKey = await E2EECrypto.deriveMasterKeyData(VECTORS.kdf.passphrase, engine);
     expect(bytesToHex(masterKey)).toBe(VECTORS.kdf.masterKeyHex);

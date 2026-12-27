@@ -177,6 +177,8 @@ describe('ContentClassifier & URL tracking parameter cleaner', () => {
       tags: ['url'],
     });
     expect(classifyText('#2563EB')).toEqual({ kind: 'color', tags: ['color'] });
+    expect(classifyText('x'.repeat(16384) + ' @someone').tags).toEqual([]);
+    expect(classifyText('x'.repeat(16384) + '@example.org').tags).toEqual(['email']);
     expect(classifyText('#0fa')).toEqual({ kind: 'color', tags: ['color'] });
     expect(classifyText('482910')).toEqual({ kind: 'text', tags: ['code'] });
     expect(classifyText('Reach out at hello@clipnest.app')).toEqual({
@@ -186,6 +188,9 @@ describe('ContentClassifier & URL tracking parameter cleaner', () => {
   });
 
   test('cleans analytics and share tracking query parameters while preserving real params', () => {
+    const signed = 'https://example.org/?sig=a%2Bb%3D&&tag=1&tag=2#frag?spm=1';
+    expect(cleanTrackingParameters(signed)).toBe(signed);
+    expect(cleanTrackingParameters(signed.replace('?sig', '?%75tm_source=x&sig'))).toBe(signed);
     const dirty =
       'https://www.bilibili.com/video/BV1xx?p=2&utm_source=share&vd_source=abc123&spm_id=ok&spm=1.2#t=10';
     expect(cleanTrackingParameters(dirty)).toBe(

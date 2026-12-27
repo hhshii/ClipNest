@@ -1,74 +1,28 @@
 import { ChannelState } from '../core/SyncCoordinator';
 
-/**
- * Clickable 3-state channel toggle pill for LAN and Relay:
- * - `connected`: Green dot + soft emerald pill
- * - `waiting`: Amber dot + soft amber pill
- * - `off`: Gray dot + muted neutral pill
- */
+interface PillStyle { dot: string; bg: string; fg: string; text: string; }
+
+const PILL_STYLES: Record<ChannelState, PillStyle> = {
+  connected: { dot: '#16A34A', bg: '#E8F7EE', fg: '#166534', text: '已连' },
+  waiting: { dot: '#D97706', bg: '#FEF3C7', fg: '#92400E', text: '等待' },
+  off: { dot: '#9CA3AF', bg: '#ECEEF2', fg: '#6B7280', text: '已关' },
+};
+
+/** Clickable 3-state channel toggle pill for LAN and Relay (`connected` / `waiting` / `off`). */
 @Component
 export struct ChannelPill {
   @Prop label: string = 'LAN';
   @Prop state: ChannelState = 'off';
   onToggle: () => void = () => {};
 
-  private dotColor(): string {
-    if (this.state === 'connected') {
-      return '#16A34A';
-    }
-    if (this.state === 'waiting') {
-      return '#D97706';
-    }
-    return '#9CA3AF';
-  }
-
-  private pillBgColor(): string {
-    if (this.state === 'connected') {
-      return '#E8F7EE';
-    }
-    if (this.state === 'waiting') {
-      return '#FEF3C7';
-    }
-    return '#ECEEF2';
-  }
-
-  private labelColor(): string {
-    if (this.state === 'connected') {
-      return '#166534';
-    }
-    if (this.state === 'waiting') {
-      return '#92400E';
-    }
-    return '#6B7280';
-  }
-
-  private stateText(): string {
-    if (this.state === 'connected') {
-      return '已连';
-    }
-    if (this.state === 'waiting') {
-      return '等待';
-    }
-    return '已关';
-  }
-
   build() {
     Row({ space: 6 }) {
-      Circle()
-        .width(8)
-        .height(8)
-        .fill(this.dotColor())
-
-      Text(`${this.label} · ${this.stateText()}`)
-        .fontSize(12)
-        .fontWeight(FontWeight.Medium)
-        .fontColor(this.labelColor())
+      Circle().width(8).height(8).fill(PILL_STYLES[this.state].dot)
+      Text(`${this.label} · ${PILL_STYLES[this.state].text}`)
+        .fontSize(12).fontWeight(FontWeight.Medium).fontColor(PILL_STYLES[this.state].fg)
     }
     .padding({ left: 10, right: 10, top: 6, bottom: 6 })
-    .backgroundColor(this.pillBgColor())
-    .borderRadius(999)
-    .onClick(() => {
-      this.onToggle();
-    })
+    .backgroundColor(PILL_STYLES[this.state].bg).borderRadius(999)
+    .onClick(() => this.onToggle())
   }
 }
