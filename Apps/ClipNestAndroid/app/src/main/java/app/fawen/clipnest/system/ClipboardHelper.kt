@@ -1,9 +1,6 @@
 package app.fawen.clipnest.system
 
-import android.content.ClipData
-import android.content.ClipDescription
-import android.content.ClipboardManager
-import android.content.Context
+import android.content.*
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
@@ -12,13 +9,13 @@ import android.os.Build
 import android.os.PersistableBundle
 import android.provider.OpenableColumns
 import androidx.core.content.FileProvider
-import app.fawen.clipnest.detection.ContentClassifier
+import androidx.core.graphics.scale
 import app.fawen.clipnest.model.ClipContentKind
-import app.fawen.clipnest.model.ClipItem
+import app.fawen.clipnest.sync.EchoSuppressionCache
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.security.MessageDigest
-import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 data class ReadMediaPayload(
     val kind: ClipContentKind,
@@ -34,157 +31,44 @@ sealed class ClipboardReadResult {
     data object Empty : ClipboardReadResult()
 }
 
-class ClipboardHelper(private val context: Context) {
-    private val clipboard: ClipboardManager? =
-        context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-
-    private val echoGuardLock = Any()
-    private val recentSelfWrites = LinkedHashMap<String, Long>(64, 0.75f, false)
+class ClipboardHelper(
+    private val context: Context,
+    private val echoCache: EchoSuppressionCache = EchoSuppressionCache(ECHO_GUARD_TTL_MS, ECHO_GUARD_MAX_ENTRIES)
+) {
+    private val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
 
     fun readPrimary(): ClipboardReadResult {
-        val manager = clipboard ?: return ClipboardReadResult.Empty
-        if (!manager.hasPrimaryClip()) return ClipboardReadResult.Empty
-        val clip = manager.primaryClip ?: return ClipboardReadResult.Empty
-        if (clip.itemCount == 0) return ClipboardReadResult.Empty
+        val clip = clipboard?.takeIf { it.hasPrimaryClip() }?.primaryClip?.takeIf { it.itemCount > 0 }
+            ?: return ClipboardReadResult.Empty
         val item = clip.getItemAt(0)
-
-        val uri = item.uri
-        if (uri != null) {
+        item.uri?.let { uri ->
             val mime = context.contentResolver.getType(uri).orEmpty()
-            if (mime.startsWith("image/") || mime.startsWith("video/")) {
-                return ClipboardReadResult.MediaUri(uri)
-            }
+            if (mime.startsWith("image/") || mime.startsWith("video/")) return ClipboardReadResult.MediaUri(uri)
         }
-
-        val text = item.coerceToText(context)?.toString()
-        if (!text.isNullOrBlank()) {
-            return ClipboardReadResult.Text(text)
-        }
-        return ClipboardReadResult.Empty
+        return item.coerceToText(context)?.toString()?.takeIf { it.isNotBlank() }
+            ?.let(ClipboardReadResult::Text) ?: ClipboardReadResult.Empty
     }
 
-    fun readTextForAutoCapture(): String? {
-        val result = readPrimary()
-        if (result !is ClipboardReadResult.Text) return null
-        if (isRecentSelfWriteText(result.text)) return null
-        return result.text
-    }
+    fun readTextForAutoCapture(): String? =
+        (readPrimary() as? ClipboardReadResult.Text)?.text?.takeUnless { echoCache.hasText(it) }
 
-    fun recordWrittenText(text: String, contentHash: String? = null, nowMs: Long = System.currentTimeMillis()) {
-        recordEchoKey(normalizedTextKey(text), nowMs)
-        recordEchoKey("hash:${ClipItem.computeHash(ClipContentKind.TEXT, text, null)}", nowMs)
-        val classified = ContentClassifier.classify(text)
-        if (classified.kind != ClipContentKind.TEXT) {
-            recordEchoKey("hash:${ClipItem.computeHash(classified.kind, text, null)}", nowMs)
-        }
-        if (!contentHash.isNullOrBlank()) {
-            recordEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
-        }
-    }
-
-    fun recordWrittenMedia(bytes: ByteArray, contentHash: String? = null, nowMs: Long = System.currentTimeMillis()) {
-        recordEchoKey(mediaBytesKey(bytes), nowMs)
-        recordEchoKey("hash:${ClipItem.computeHash(ClipContentKind.IMAGE, null, bytes)}", nowMs)
-        if (!contentHash.isNullOrBlank()) {
-            recordEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
-        }
-    }
-
-    fun recordWrittenHash(contentHash: String, nowMs: Long = System.currentTimeMillis()) {
-        if (contentHash.isNotBlank()) {
-            recordEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
-        }
-    }
-
-    fun isRecentSelfWriteText(text: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        return hasEchoKey(normalizedTextKey(text), nowMs)
-    }
-
-    fun isRecentSelfWriteMedia(
-        bytes: ByteArray,
-        contentHash: String? = null,
-        nowMs: Long = System.currentTimeMillis()
-    ): Boolean {
-        if (hasEchoKey(mediaBytesKey(bytes), nowMs)) return true
-        if (hasEchoKey("hash:${ClipItem.computeHash(ClipContentKind.IMAGE, null, bytes)}", nowMs)) return true
-        if (!contentHash.isNullOrBlank() && hasEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)) {
-            return true
-        }
-        return false
-    }
-
-    fun isRecentSelfWriteHash(contentHash: String, nowMs: Long = System.currentTimeMillis()): Boolean {
-        if (contentHash.isBlank()) return false
-        return hasEchoKey("hash:${contentHash.trim().lowercase(Locale.US)}", nowMs)
-    }
-
-    fun copyText(
-        text: String,
-        label: String = "ClipNest",
-        isSensitive: Boolean = false,
-        contentHash: String? = null
-    ) {
+    fun copyText(text: String, label: String = "ClipNest", isSensitive: Boolean = false, contentHash: String? = null) {
         val manager = clipboard ?: return
-        recordWrittenText(text, contentHash)
+        echoCache.recordText(text, contentHash)
         val clip = ClipData.newPlainText(label, text)
         if (isSensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            clip.description.extras = PersistableBundle().apply {
-                putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
-            }
+            clip.description.extras = PersistableBundle().apply { putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true) }
         }
         manager.setPrimaryClip(clip)
     }
 
-    fun copyMediaFile(file: File, label: String = "ClipNest Media", contentHash: String? = null) {
+    suspend fun copyMediaFile(file: File, label: String = "ClipNest Media", contentHash: String? = null) {
         val manager = clipboard ?: return
-        if (!contentHash.isNullOrBlank()) {
-            recordWrittenHash(contentHash)
+        val uri = withContext(Dispatchers.IO) {
+            echoCache.recordFile(file, contentHash)
+            FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
         }
-        if (file.exists() && file.length() in 1L..MAX_MEDIA_BYTES.toLong()) {
-            runCatching { file.readBytes() }.getOrNull()?.let { bytes ->
-                recordWrittenMedia(bytes, contentHash)
-            }
-        }
-        val authority = "${context.packageName}.fileprovider"
-        val uri = FileProvider.getUriForFile(context, authority, file)
-        val clip = ClipData.newUri(context.contentResolver, label, uri)
-        manager.setPrimaryClip(clip)
-    }
-
-    private fun recordEchoKey(key: String, nowMs: Long) {
-        val normalized = key.trim().lowercase(Locale.US)
-        if (normalized.isEmpty()) return
-        synchronized(echoGuardLock) {
-            pruneExpiredLocked(nowMs)
-            recentSelfWrites.remove(normalized)
-            recentSelfWrites[normalized] = nowMs + ECHO_GUARD_TTL_MS
-            while (recentSelfWrites.size > ECHO_GUARD_MAX_ENTRIES) {
-                val oldestKey = recentSelfWrites.keys.firstOrNull() ?: break
-                recentSelfWrites.remove(oldestKey)
-            }
-        }
-    }
-
-    private fun hasEchoKey(key: String, nowMs: Long): Boolean {
-        val normalized = key.trim().lowercase(Locale.US)
-        if (normalized.isEmpty()) return false
-        synchronized(echoGuardLock) {
-            val expiresAt = recentSelfWrites[normalized] ?: return false
-            if (expiresAt <= nowMs) {
-                recentSelfWrites.remove(normalized)
-                return false
-            }
-            return true
-        }
-    }
-
-    private fun pruneExpiredLocked(nowMs: Long) {
-        val it = recentSelfWrites.entries.iterator()
-        while (it.hasNext()) {
-            if (it.next().value <= nowMs) {
-                it.remove()
-            }
-        }
+        manager.setPrimaryClip(ClipData.newUri(context.contentResolver, label, uri))
     }
 
     fun readMediaFromUri(uri: Uri, maxBytes: Int = MAX_MEDIA_BYTES): ReadMediaPayload? {
@@ -195,61 +79,29 @@ class ClipboardHelper(private val context: Context) {
             mime.startsWith("video/") -> ClipContentKind.VIDEO
             else -> ClipContentKind.FILE
         }
-
-        val fileName = queryDisplayName(uri)
         val bytes = resolver.openInputStream(uri)?.use { input ->
             val out = ByteArrayOutputStream()
             val buf = ByteArray(16 * 1024)
             var total = 0
             while (true) {
-                val read = input.read(buf)
-                if (read <= 0) break
-                total += read
+                val n = input.read(buf)
+                if (n <= 0) break
+                total += n
                 if (total > maxBytes) return null
-                out.write(buf, 0, read)
+                out.write(buf, 0, n)
             }
             out.toByteArray()
-        } ?: return null
-
-        if (bytes.isEmpty()) return null
-
-        val thumbnail = when (kind) {
-            ClipContentKind.IMAGE -> buildImageThumbnail(bytes)
+        }?.takeIf { it.isNotEmpty() } ?: return null
+        val thumb = when (kind) {
+            ClipContentKind.IMAGE -> runCatching { decodeSampledBitmap(bytes, 320)?.compressJpeg(76) }.getOrNull()
             ClipContentKind.VIDEO -> buildVideoThumbnail(uri)
             else -> null
         }
-
-        return ReadMediaPayload(
-            kind = kind,
-            bytes = bytes,
-            thumbnailBytes = thumbnail,
-            fileName = fileName,
-            mimeType = mime
-        )
-    }
-
-    private fun queryDisplayName(uri: Uri): String? {
-        return runCatching {
-            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                ?.use { cursor ->
-                    if (cursor.moveToFirst()) cursor.getString(0) else null
-                }
+        val name = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
         }.getOrNull()
-    }
-
-    private fun buildImageThumbnail(bytes: ByteArray): ByteArray? {
-        return runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-            val maxDim = maxOf(bounds.outWidth, bounds.outHeight).coerceAtLeast(1)
-            val sampleSize = (maxDim / 320).coerceAtLeast(1)
-            val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
-            val out = ByteArrayOutputStream()
-            bitmap.compress(Bitmap.CompressFormat.JPEG, 76, out)
-            bitmap.recycle()
-            out.toByteArray()
-        }.getOrNull()
+        return ReadMediaPayload(kind, bytes, thumb, name, mime)
     }
 
     private fun buildVideoThumbnail(uri: Uri): ByteArray? {
@@ -257,17 +109,10 @@ class ClipboardHelper(private val context: Context) {
         return try {
             retriever.setDataSource(context, uri)
             val frame = retriever.getFrameAtTime(0) ?: return null
-            val scaled = Bitmap.createScaledBitmap(
-                frame,
-                320.coerceAtMost(frame.width.coerceAtLeast(1)),
-                (320 * frame.height / frame.width.coerceAtLeast(1)).coerceAtLeast(1),
-                true
-            )
-            val out = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, 72, out)
-            if (scaled !== frame) scaled.recycle()
-            frame.recycle()
-            out.toByteArray()
+            val w = frame.width.coerceAtLeast(1)
+            val scaled = frame.scale(320.coerceAtMost(w), (320 * frame.height / w).coerceAtLeast(1))
+            if (scaled !== frame) frame.recycle()
+            scaled.compressJpeg(72)
         } catch (_: Exception) {
             null
         } finally {
@@ -275,22 +120,20 @@ class ClipboardHelper(private val context: Context) {
         }
     }
 
+    private fun Bitmap.compressJpeg(quality: Int): ByteArray =
+        ByteArrayOutputStream().also { compress(Bitmap.CompressFormat.JPEG, quality, it); recycle() }.toByteArray()
+
     companion object {
-        const val MAX_MEDIA_BYTES = 16 * 1024 * 1024 // 16 MiB matching Relay SQLite cap
-        const val ECHO_GUARD_TTL_MS = 30_000L
-        const val ECHO_GUARD_MAX_ENTRIES = 64
+        const val MAX_MEDIA_BYTES = 16 * 1024 * 1024
+        const val ECHO_GUARD_TTL_MS = EchoSuppressionCache.DEFAULT_TTL_MS
+        const val ECHO_GUARD_MAX_ENTRIES = EchoSuppressionCache.DEFAULT_MAX_ENTRIES
 
-        fun normalizeClipboardText(text: String): String =
-            text.replace("\r\n", "\n").replace("\r", "\n")
-
-        fun normalizedTextKey(text: String): String =
-            "text:${sha256Hex(normalizeClipboardText(text).toByteArray(Charsets.UTF_8))}"
-
-        fun mediaBytesKey(bytes: ByteArray): String = "media:${sha256Hex(bytes)}"
-
-        private fun sha256Hex(bytes: ByteArray): String {
-            val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
-            return digest.joinToString("") { "%02x".format(it) }
+        internal fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+            var sample = 1
+            while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) sample *= 2
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
         }
     }
 }

@@ -12,6 +12,7 @@ import app.fawen.clipnest.model.SyncSettings
 import app.fawen.clipnest.storage.FileClipStore
 import app.fawen.clipnest.storage.MediaFileStore
 import app.fawen.clipnest.storage.UpsertOutcome
+import app.fawen.clipnest.sync.EchoSuppressionCache
 import app.fawen.clipnest.sync.IncomingRelayFrame
 import app.fawen.clipnest.sync.LanFrameCodec
 import app.fawen.clipnest.sync.LanFrameCodecException
@@ -49,6 +50,18 @@ class RelayAndCoordinatorTests {
 
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun copiedFileSuppressesTheSameBytesAcrossBufferBoundaries() {
+        val data = ByteArray(131_073) { it.toByte() }
+        val file = tempFolder.newFile("copied-media.bin").apply { writeBytes(data) }
+        val cache = EchoSuppressionCache()
+        cache.recordFile(file, "existing-id")
+        assertTrue(cache.hasHash("existing-id"))
+        assertTrue(cache.hasMedia(data))
+        data[data.lastIndex] = 1
+        assertFalse(cache.hasMedia(data))
+    }
 
     @Test
     fun relayEndpointValidationMatchesSwift() {
@@ -357,6 +370,26 @@ class RelayAndCoordinatorTests {
             coordA.stop()
             coordB.stop()
         }
+    }
+
+    @Test
+    fun historyRecoversValidItemsAndKeepsPinsOutsideTheQuota() = runTest {
+        val file = tempFolder.newFile("recovery.json")
+        val old = ClipItem(kind = ClipContentKind.TEXT, text = "old", originDeviceID = "a",
+            originDeviceName = "A", isPinned = true, createdAt = Instant.parse("2026-01-01T00:00:00Z"))
+        val encoded = app.fawen.clipnest.model.ClipNestJson.json.encodeToString(ClipItem.serializer(), old)
+        val damaged = "[$encoded,{}]"
+        file.writeText(damaged)
+        val store = FileClipStore(file) { 1 }
+        assertEquals(old.id, store.list().single().id)
+        val fresh = ClipItem(kind = ClipContentKind.TEXT, text = "new", originDeviceID = "b", originDeviceName = "B")
+        store.upsert(fresh)
+        assertEquals(listOf(old.id, fresh.id), store.list().map { it.id })
+        assertEquals(fresh.id, store.latestActiveItem()?.id)
+        val backup = file.parentFile!!.listFiles()!!.single { it.name.startsWith("clips-recovery-") }
+        assertEquals(damaged, backup.readText())
+        store.togglePin(old.id)
+        assertEquals(fresh.id, FileClipStore(file).list().single().id)
     }
 
     @Test

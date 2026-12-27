@@ -3,22 +3,19 @@ package app.fawen.clipnest.sync
 import android.content.Context
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
+import android.os.Build
+import androidx.annotation.RequiresApi
 import app.fawen.clipnest.model.SyncSettings
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
-import java.net.ServerSocket
+import kotlinx.coroutines.flow.*
+import java.net.Inet4Address
+import java.net.InetAddress
+import java.util.ArrayDeque
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
-data class DiscoveredLanPeer(
-    val serviceName: String,
-    val host: String?,
-    val port: Int,
-    val v2Port: Int?,
-    val roomTag: String
-)
+data class DiscoveredLanPeer(val serviceName: String, val host: String?, val port: Int, val v2Port: Int?, val roomTag: String)
 
 data class LanDiscoveryStatus(
     val isEnabled: Boolean = false,
@@ -26,6 +23,7 @@ data class LanDiscoveryStatus(
     val isDiscovering: Boolean = false,
     val localRoomTag: String = "",
     val peers: List<DiscoveredLanPeer> = emptyList(),
+    val otherRoomPeerCount: Int = 0,
     val connectedPeerCount: Int = 0,
     val statusNote: String = "局域网直连未开启"
 ) {
@@ -33,74 +31,55 @@ data class LanDiscoveryStatus(
     val isConnected: Boolean get() = connectedPeerCount > 0
 }
 
-/**
- * Android NSD (`NsdManager`) LAN discovery & advertisement for `_clipnest._tcp`.
- *
- * - Advertises the live `LanV2Transport` port with TXT records `r=<lanRoomTag>`, `roomTag=<lanRoomTag>`,
- *   and `v=2` so Apple (macOS/iOS), Windows (Go), HarmonyOS, and Android peers can dial directly
- *   using the cross-platform `CNL2` authenticated forward-secret transport protocol.
- * - Resolves discovered peers matching `lanRoomTag` and connects to either their primary port (`v=2`)
- *   or their advertised cross-platform port (`x=<v2Port>` from Apple peers).
- */
+/** Android NSD (`NsdManager`) LAN discovery & advertisement for `_clipnest._tcp` (CNL2). */
 class LanDiscoveryManager(context: Context) {
-    private val nsdManager: NsdManager? =
-        context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
-
+    private val nsdManager = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val running = AtomicBoolean(false)
     private val peersByName = ConcurrentHashMap<String, DiscoveredLanPeer>()
-
-    private var registrationListener: NsdManager.RegistrationListener? = null
-    private var discoveryListener: NsdManager.DiscoveryListener? = null
-    private var localServiceName: String = ""
-    private var currentRoomTag: String = ""
-    @Volatile
-    private var connectedCount: Int = 0
-    @Volatile
-    private var onPeerTargetResolved: ((host: String, port: Int, peerKey: String) -> Unit)? = null
+    private val otherRoomPeersByName = ConcurrentHashMap<String, String>()
+    private val serviceInfoCallbacks = ConcurrentHashMap<String, Any>()
+    private val callbackExecutor = Executors.newSingleThreadExecutor { Thread(it, "clipnest-nsd").apply { isDaemon = true } }
+    private val legacyLock = Any()
+    private val legacyQueue = ArrayDeque<NsdServiceInfo>()
+    private var legacyResolving = false
+    private var regListener: NsdManager.RegistrationListener? = null
+    private var discListener: NsdManager.DiscoveryListener? = null
+    private var localServiceName = ""
+    private var currentRoomTag = ""
+    @Volatile private var connectedCount = 0
+    @Volatile private var onPeerTargetResolved: ((String, Int, String) -> Unit)? = null
 
     private val _status = MutableStateFlow(LanDiscoveryStatus())
-    val status: StateFlow<LanDiscoveryStatus> = _status.asStateFlow()
+    val status: StateFlow<LanDiscoveryStatus> = _status
 
     fun updateConnectedPeerCount(count: Int) {
         connectedCount = count.coerceAtLeast(0)
-        if (running.get()) {
-            refreshStatus()
+        if (running.get()) refreshStatus()
+    }
+
+    fun redialKnownPeers() {
+        val cb = onPeerTargetResolved.takeIf { running.get() } ?: return
+        peersByName.values.forEach { p ->
+            val host = p.host ?: return@forEach
+            val port = p.v2Port ?: return@forEach
+            cb(host, port, "${p.serviceName}:$host:$port")
         }
     }
 
-    fun start(
-        deviceID: String,
-        lanRoomTag: String,
-        listenPort: Int,
-        onPeerTarget: ((host: String, port: Int, peerKey: String) -> Unit)? = null
-    ) {
+    fun start(deviceID: String, lanRoomTag: String, listenPort: Int, onPeerTarget: ((String, Int, String) -> Unit)? = null) {
         stop()
         onPeerTargetResolved = onPeerTarget
         val manager = nsdManager ?: run {
-            _status.value = LanDiscoveryStatus(
-                isEnabled = true,
-                localRoomTag = lanRoomTag,
-                connectedPeerCount = connectedCount,
-                statusNote = "此设备不支持 NSD 局域网发现"
-            )
+            _status.value = LanDiscoveryStatus(true, localRoomTag = lanRoomTag, connectedPeerCount = connectedCount, statusNote = "此设备不支持 NSD 局域网发现")
             return
         }
         if (!running.compareAndSet(false, true)) return
-
         currentRoomTag = lanRoomTag.lowercase(Locale.US)
-        localServiceName = "clipnest-${deviceID.take(8)}"
+        localServiceName = buildServiceName(deviceID)
         peersByName.clear()
-
-        _status.value = LanDiscoveryStatus(
-            isEnabled = true,
-            localRoomTag = currentRoomTag,
-            connectedPeerCount = connectedCount,
-            statusNote = "正在扫描局域网同房间设备…"
-        )
-
-        if (listenPort > 0) {
-            registerService(manager, localServiceName, currentRoomTag, listenPort)
-        }
+        otherRoomPeersByName.clear()
+        _status.value = LanDiscoveryStatus(true, localRoomTag = currentRoomTag, connectedPeerCount = connectedCount, statusNote = "正在局域网搜索同房间设备…")
+        if (listenPort > 0) registerService(manager, localServiceName, currentRoomTag, listenPort)
         startDiscovery(manager)
     }
 
@@ -108,166 +87,142 @@ class LanDiscoveryManager(context: Context) {
         running.set(false)
         onPeerTargetResolved = null
         val manager = nsdManager
-        registrationListener?.let { listener ->
-            runCatching { manager?.unregisterService(listener) }
-        }
-        registrationListener = null
-
-        discoveryListener?.let { listener ->
-            runCatching { manager?.stopServiceDiscovery(listener) }
-        }
-        discoveryListener = null
-
-        peersByName.clear()
-        connectedCount = 0
-        _status.value = LanDiscoveryStatus(
-            isEnabled = false,
-            statusNote = "局域网直连已关闭"
-        )
+        regListener?.let { runCatching { manager?.unregisterService(it) } }; regListener = null
+        discListener?.let { runCatching { manager?.stopServiceDiscovery(it) } }; discListener = null
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && manager != null) {
+            serviceInfoCallbacks.keys.toList().forEach { unregisterCallbackApi34(manager, it) }
+        } else serviceInfoCallbacks.clear()
+        synchronized(legacyLock) { legacyQueue.clear(); legacyResolving = false }
+        peersByName.clear(); otherRoomPeersByName.clear(); connectedCount = 0
+        _status.value = LanDiscoveryStatus(isEnabled = false, statusNote = "局域网直连已关闭")
     }
 
-    private fun registerService(manager: NsdManager, serviceName: String, roomTag: String, port: Int) {
-        if (port <= 0) return
-
+    private fun registerService(manager: NsdManager, name: String, tag: String, port: Int) {
         val info = NsdServiceInfo().apply {
-            this.serviceName = serviceName
-            this.serviceType = SyncSettings.BONJOUR_SERVICE_TYPE
-            this.port = port
-            setAttribute("r", roomTag)
-            setAttribute("roomTag", roomTag)
-            setAttribute("v", "2")
+            serviceName = name; serviceType = SyncSettings.BONJOUR_SERVICE_TYPE; this.port = port
+            setAttribute("r", tag); setAttribute("roomTag", tag); setAttribute("v", "2")
         }
-
-        val listener = object : NsdManager.RegistrationListener {
-            override fun onServiceRegistered(serviceInfo: NsdServiceInfo) {
-                localServiceName = serviceInfo.serviceName
-                refreshStatus(isAdvertising = true)
-            }
-
-            override fun onRegistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) {
-                refreshStatus(isAdvertising = false)
-            }
-
-            override fun onServiceUnregistered(serviceInfo: NsdServiceInfo) {
-                refreshStatus(isAdvertising = false)
-            }
-
-            override fun onUnregistrationFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
-        }
-        registrationListener = listener
-        runCatching {
-            manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, listener)
-        }
+        regListener = object : NsdManager.RegistrationListener {
+            override fun onServiceRegistered(s: NsdServiceInfo) { localServiceName = s.serviceName; refreshStatus(isAdvertising = true) }
+            override fun onRegistrationFailed(s: NsdServiceInfo, err: Int) = refreshStatus(isAdvertising = false)
+            override fun onServiceUnregistered(s: NsdServiceInfo) = refreshStatus(isAdvertising = false)
+            override fun onUnregistrationFailed(s: NsdServiceInfo, err: Int) = Unit
+        }.also { runCatching { manager.registerService(info, NsdManager.PROTOCOL_DNS_SD, it) } }
     }
 
     private fun startDiscovery(manager: NsdManager) {
-        val listener = object : NsdManager.DiscoveryListener {
-            override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) {
-                refreshStatus(isDiscovering = false)
+        discListener = object : NsdManager.DiscoveryListener {
+            override fun onStartDiscoveryFailed(t: String, err: Int) = refreshStatus(isDiscovering = false)
+            override fun onStopDiscoveryFailed(t: String, err: Int) = refreshStatus(isDiscovering = false)
+            override fun onDiscoveryStarted(t: String) = refreshStatus(isDiscovering = true)
+            override fun onDiscoveryStopped(t: String) = refreshStatus(isDiscovering = false)
+            override fun onServiceFound(s: NsdServiceInfo) {
+                if (!running.get() || s.serviceName == localServiceName) return
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) registerCallbackApi34(manager, s)
+                else enqueueLegacyResolve(manager, s)
             }
+            override fun onServiceLost(s: NsdServiceInfo) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) unregisterCallbackApi34(manager, s.serviceName)
+                removePeer(s.serviceName)
+            }
+        }.also { runCatching { manager.discoverServices(SyncSettings.BONJOUR_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, it) } }
+    }
 
-            override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) {
-                refreshStatus(isDiscovering = false)
-            }
-
-            override fun onDiscoveryStarted(serviceType: String) {
-                refreshStatus(isDiscovering = true)
-            }
-
-            override fun onDiscoveryStopped(serviceType: String) {
-                refreshStatus(isDiscovering = false)
-            }
-
-            override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                if (!running.get()) return
-                if (serviceInfo.serviceName == localServiceName) return
-                resolvePeer(manager, serviceInfo)
-            }
-
-            override fun onServiceLost(serviceInfo: NsdServiceInfo) {
-                if (peersByName.remove(serviceInfo.serviceName) != null) {
-                    refreshStatus()
-                }
-            }
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun registerCallbackApi34(manager: NsdManager, info: NsdServiceInfo) {
+        val name = info.serviceName
+        unregisterCallbackApi34(manager, name)
+        val cb = object : NsdManager.ServiceInfoCallback {
+            override fun onServiceInfoCallbackRegistrationFailed(err: Int) { serviceInfoCallbacks.remove(name, this) }
+            override fun onServiceUpdated(r: NsdServiceInfo) { if (running.get()) handleResolvedService(r, selectPreferredHostAddress(r.hostAddresses)) }
+            override fun onServiceLost() = removePeer(name)
+            override fun onServiceInfoCallbackUnregistered() { serviceInfoCallbacks.remove(name, this) }
         }
-        discoveryListener = listener
-        runCatching {
-            manager.discoverServices(
-                SyncSettings.BONJOUR_SERVICE_TYPE,
-                NsdManager.PROTOCOL_DNS_SD,
-                listener
-            )
-        }
+        serviceInfoCallbacks[name] = cb
+        runCatching { manager.registerServiceInfoCallback(info, callbackExecutor, cb) }.onFailure { serviceInfoCallbacks.remove(name, cb) }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun unregisterCallbackApi34(manager: NsdManager, name: String) {
+        (serviceInfoCallbacks.remove(name) as? NsdManager.ServiceInfoCallback)?.let { runCatching { manager.unregisterServiceInfoCallback(it) } }
     }
 
     @Suppress("DEPRECATION")
-    private fun resolvePeer(manager: NsdManager, serviceInfo: NsdServiceInfo) {
-        runCatching {
-            manager.resolveService(
-                serviceInfo,
-                object : NsdManager.ResolveListener {
-                    override fun onResolveFailed(serviceInfo: NsdServiceInfo, errorCode: Int) = Unit
-
-                    override fun onServiceResolved(resolved: NsdServiceInfo) {
-                        if (!running.get()) return
-                        if (resolved.serviceName == localServiceName) return
-                        val attrs = resolved.attributes
-                        val tagBytes = attrs["r"] ?: attrs["roomTag"] ?: return
-                        val peerTag = tagBytes.toString(Charsets.UTF_8).trim().lowercase(Locale.US)
-                        if (peerTag != currentRoomTag) return
-
-                        val protoVersion = attrs["v"]?.toString(Charsets.UTF_8)?.trim()
-                        val altPort = attrs["x"]?.toString(Charsets.UTF_8)?.trim()?.toIntOrNull()
-                        val targetV2Port: Int? = when {
-                            protoVersion == "2" && resolved.port > 0 -> resolved.port
-                            altPort != null && altPort in 1..65535 -> altPort
-                            else -> null
-                        }
-                        val hostAddress = resolved.host?.hostAddress
-                        val peer = DiscoveredLanPeer(
-                            serviceName = resolved.serviceName,
-                            host = hostAddress,
-                            port = resolved.port,
-                            v2Port = targetV2Port,
-                            roomTag = peerTag
-                        )
-                        peersByName[resolved.serviceName] = peer
-                        refreshStatus()
-
-                        if (hostAddress != null && targetV2Port != null) {
-                            onPeerTargetResolved?.invoke(hostAddress, targetV2Port, "${resolved.serviceName}:$hostAddress:$targetV2Port")
-                        }
-                    }
-                }
-            )
-        }
+    private fun enqueueLegacyResolve(manager: NsdManager, info: NsdServiceInfo) {
+        synchronized(legacyLock) { legacyQueue.addLast(info); if (legacyResolving) return; legacyResolving = true }
+        drainLegacyResolve(manager)
     }
 
-    private fun refreshStatus(
-        isAdvertising: Boolean = _status.value.isAdvertising,
-        isDiscovering: Boolean = _status.value.isDiscovering
-    ) {
+    @Suppress("DEPRECATION")
+    private fun drainLegacyResolve(manager: NsdManager) {
+        val next = synchronized(legacyLock) {
+            if (!running.get() || legacyQueue.isEmpty()) { legacyQueue.clear(); legacyResolving = false; return }
+            legacyQueue.removeFirst()
+        }
+        val started = runCatching {
+            manager.resolveService(next, object : NsdManager.ResolveListener {
+                override fun onResolveFailed(i: NsdServiceInfo, err: Int) = drainLegacyResolve(manager)
+                override fun onServiceResolved(r: NsdServiceInfo) {
+                    try { if (running.get()) handleResolvedService(r, r.host?.let { selectPreferredHostAddress(listOf(it)) }) }
+                    finally { drainLegacyResolve(manager) }
+                }
+            })
+        }.isSuccess
+        if (!started) drainLegacyResolve(manager)
+    }
+
+    private fun removePeer(name: String) {
+        if (peersByName.remove(name) != null || otherRoomPeersByName.remove(name) != null) refreshStatus()
+    }
+
+    private fun handleResolvedService(resolved: NsdServiceInfo, hostAddress: String?) {
+        if (!running.get() || resolved.serviceName == localServiceName) return
+        val attrs = resolved.attributes
+        val peerTag = (attrs["r"] ?: attrs["roomTag"])?.toString(Charsets.UTF_8)?.trim()?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() } ?: return
+        if (peerTag != currentRoomTag) {
+            peersByName.remove(resolved.serviceName); otherRoomPeersByName[resolved.serviceName] = peerTag
+            refreshStatus(); return
+        }
+        otherRoomPeersByName.remove(resolved.serviceName)
+        val protoVersion = attrs["v"]?.toString(Charsets.UTF_8)?.trim()
+        val altPort = attrs["x"]?.toString(Charsets.UTF_8)?.trim()?.toIntOrNull()
+        val v2Port = when { protoVersion == "2" && resolved.port > 0 -> resolved.port; altPort in 1..65535 -> altPort; else -> null }
+        peersByName[resolved.serviceName] = DiscoveredLanPeer(resolved.serviceName, hostAddress, resolved.port, v2Port, peerTag)
+        refreshStatus()
+        if (hostAddress != null && v2Port != null) onPeerTargetResolved?.invoke(hostAddress, v2Port, "${resolved.serviceName}:$hostAddress:$v2Port")
+    }
+
+    private fun refreshStatus(isAdvertising: Boolean = _status.value.isAdvertising, isDiscovering: Boolean = _status.value.isDiscovering) {
         if (!running.get()) return
         val peerList = peersByName.values.sortedBy { it.serviceName }
-        val connected = connectedCount
-        val note = when {
-            connected > 0 ->
-                "局域网加密直连已就绪（$connected 台设备，CNL2 端到端加密）"
-            peerList.isNotEmpty() ->
-                "发现 ${peerList.size} 台同房间设备，正在建立局域网加密直连…"
-            isDiscovering ->
-                "正在局域网广播与发现 _clipnest._tcp（房间标签 ${currentRoomTag.take(6)}）"
-            else ->
-                "局域网直连待命"
+        val otherCount = otherRoomPeersByName.size
+        val note = statusNoteFor(connectedCount, peerList.size, otherCount, isDiscovering)
+        _status.value = LanDiscoveryStatus(true, isAdvertising, isDiscovering, currentRoomTag, peerList, otherCount, connectedCount, note)
+    }
+
+    companion object {
+        internal fun statusNoteFor(connected: Int, peers: Int = 0, otherRoom: Int = 0, discovering: Boolean = false) = when {
+            connected > 0 -> "局域网加密直连已就绪（$connected 台设备）"
+            peers > 0 -> "发现 $peers 台同房间设备，正在建立局域网加密直连…"
+            otherRoom > 0 -> "局域网发现 $otherRoom 台未配对设备（密钥不同，请先统一同步密钥或口令）"
+            discovering -> "正在局域网搜索同房间设备…"
+            else -> "局域网直连待命"
         }
-        _status.value = LanDiscoveryStatus(
-            isEnabled = true,
-            isAdvertising = isAdvertising,
-            isDiscovering = isDiscovering,
-            localRoomTag = currentRoomTag,
-            peers = peerList,
-            connectedPeerCount = connected,
-            statusNote = note
-        )
+
+        internal fun buildServiceName(deviceID: String): String {
+            val trimmed = deviceID.trim()
+            val stripped = trimmed.removePrefix("android-").removePrefix("ANDROID-")
+            val shortId = stripped.filter(Char::isLetterOrDigit).take(8).uppercase(Locale.US)
+                .ifEmpty { trimmed.filter(Char::isLetterOrDigit).take(8).uppercase(Locale.US) }.ifEmpty { "ANDROID" }
+            return "clipnest-$shortId"
+        }
+
+        internal fun selectPreferredHostAddress(addresses: List<InetAddress>): String? {
+            val candidates = addresses.filterNot(InetAddress::isLoopbackAddress).ifEmpty { addresses }
+            return (candidates.firstOrNull { it is Inet4Address && it.isSiteLocalAddress }
+                ?: candidates.firstOrNull { it is Inet4Address }
+                ?: candidates.firstOrNull { !it.isLinkLocalAddress }
+                ?: candidates.firstOrNull())?.hostAddress
+        }
     }
 }

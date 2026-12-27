@@ -8,6 +8,7 @@ import app.fawen.clipnest.model.ClipContentKind
 import app.fawen.clipnest.model.ClipItem
 import app.fawen.clipnest.model.ClipNestJson
 import app.fawen.clipnest.model.SyncEnvelope
+import app.fawen.clipnest.sync.LanDiscoveryManager
 import app.fawen.clipnest.sync.LanFrameCodec
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -15,6 +16,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Test
+import java.net.InetAddress
 import java.time.Instant
 import java.util.Base64
 import javax.crypto.Cipher
@@ -209,5 +211,58 @@ class ProtocolVectorTests {
         crypto.importMasterKeyBase64("clipnest-key:$EXPECTED_MASTER_KEY_B64")
         assertEquals(EXPECTED_ROOM_FINGERPRINT, crypto.roomFingerprint())
         assertEquals("clipnest-key:$EXPECTED_MASTER_KEY_B64", crypto.exportSyncKeyString())
+    }
+
+    @Test
+    fun pairingUriV2ParsingAndImport() {
+        val rawKey = hexToBytes(EXPECTED_MASTER_KEY_HEX)
+        val b64Url = Base64.getUrlEncoder().withoutPadding().encodeToString(rawKey)
+        val uri = "clipnest-pair://v2?k=$b64Url&r=wss%3A%2F%2Frelay.example.test&n=iPhone%2016"
+
+        val parsed = E2EECrypto.parsePairingUri(uri)
+        assertArrayEquals(rawKey, parsed.masterKey)
+        assertEquals("wss://relay.example.test", parsed.relayUrl)
+        assertEquals("iPhone 16", parsed.deviceName)
+
+        val crypto = E2EECrypto(InMemoryKeyProvider())
+        crypto.importMasterKeyBase64(uri)
+        assertEquals(EXPECTED_ROOM_FINGERPRINT, crypto.roomFingerprint())
+
+        val exported = crypto.exportPairingUri(
+            relayUrl = "wss://relay.example.test",
+            deviceName = "OPPO PMA110"
+        )
+        val roundTripped = E2EECrypto.parsePairingUri(exported)
+        assertArrayEquals(rawKey, roundTripped.masterKey)
+        assertEquals("wss://relay.example.test", roundTripped.relayUrl)
+        assertEquals("OPPO PMA110", roundTripped.deviceName)
+
+        // Reject invalid relay URL inside pairing URI
+        try {
+            E2EECrypto.parsePairingUri("clipnest-pair://v2?k=$b64Url&r=http%3A%2F%2Fevil.example.com")
+            fail("Expected InvalidMasterKey for non-loopback http relay URL")
+        } catch (_: E2EEException.InvalidMasterKey) {
+            // expected
+        }
+    }
+
+    @Test
+    fun lanServiceNameAndHostSelection() {
+        assertEquals(
+            "clipnest-0EA32F09",
+            LanDiscoveryManager.buildServiceName("android-0ea32f09-e851-4886-98f6-6270ab46c7fe")
+        )
+        assertEquals(
+            "clipnest-400E8408",
+            LanDiscoveryManager.buildServiceName("400E8408-1234-5678-ABCD-EF0123456789")
+        )
+
+        val linkLocalV6 = InetAddress.getByName("fe80::491:f903:c429:84eb")
+        val lanV4 = InetAddress.getByName("192.168.31.40")
+        val loopback = InetAddress.getByName("127.0.0.1")
+        assertEquals(
+            "192.168.31.40",
+            LanDiscoveryManager.selectPreferredHostAddress(listOf(loopback, linkLocalV6, lanV4))
+        )
     }
 }
