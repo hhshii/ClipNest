@@ -38,12 +38,26 @@ enum ClipConflictResolver {
         return t
     }
 
+    /// A late pin and a fresh copy can refer to the same row. Merge the two clocks separately.
+    static func mergedUpdate(_ incoming: ClipItem, existing: ClipItem) -> ClipItem? {
+        if isNewer(incoming, than: existing) {
+            return preserveOrigin(from: existing, into: incoming)
+        }
+        guard !existing.isDeleted, !incoming.isDeleted, incoming.kind == existing.kind,
+              contentHashesEqual(existing.contentHash, incoming.contentHash),
+              let stamp = incoming.copyTimestamp, stamp > (existing.copyTimestamp ?? "") else { return nil }
+        var result = existing
+        result.copyTimestamp = stamp
+        return result
+    }
+
     static func preserveOrigin(from existing: ClipItem, into incoming: ClipItem) -> ClipItem {
         guard !existing.isDeleted else { return incoming }
         var m = incoming
         if !existing.originDeviceID.isEmpty { m.originDeviceID = existing.originDeviceID }
         if !existing.originDeviceName.isEmpty { m.originDeviceName = existing.originDeviceName }
         if !m.isDeleted && contentHashesEqual(existing.contentHash, m.contentHash) {
+            if let stamp = existing.copyTimestamp, stamp > (m.copyTimestamp ?? "") { m.copyTimestamp = stamp }
             m.localMediaFileName = m.localMediaFileName ?? existing.localMediaFileName
             m.mediaByteSize = m.mediaByteSize ?? existing.mediaByteSize
             m.remoteBlobID = m.remoteBlobID ?? existing.remoteBlobID
@@ -71,6 +85,7 @@ enum ClipConflictResolver {
 
     static func mergeCrossDeviceWinner(_ winner: ClipItem, replacing loser: ClipItem) -> ClipItem {
         var m = winner
+        if let stamp = loser.copyTimestamp, stamp > (m.copyTimestamp ?? "") { m.copyTimestamp = stamp }
         if m.originDeviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
            !loser.originDeviceID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { m.originDeviceID = loser.originDeviceID }
         if m.originDeviceName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -113,6 +128,7 @@ public protocol ClipStore: Sendable {
     func delete(id: UUID) async throws
     func pruneExpired(now: Date, maxUnpinnedItems: Int) async throws
     func item(id: UUID, includeDeleted: Bool) async throws -> ClipItem?
+    func item(copyOrder: String) async throws -> ClipItem?
 }
 
 public extension ClipStore {
@@ -123,10 +139,8 @@ public extension ClipStore {
     func newestItems(limit: Int) async throws -> [ClipItem] {
         guard limit > 0 else { return [] }
         let active = try await list(limit: nil, query: nil, pinnedOnly: false)
-        if limit == 1 {
-            return active.max { l, r in l.createdAt != r.createdAt ? l.createdAt < r.createdAt : ClipConflictResolver.isEarlierCanonical(r, than: l) }.map { [$0] } ?? []
-        }
-        return Array(active.sorted { $0.createdAt > $1.createdAt }.prefix(limit))
+        if limit == 1 { return active.max(by: ClipItem.copiedEarlier).map { [$0] } ?? [] }
+        return Array(active.sorted { ClipItem.copiedEarlier($1, $0) }.prefix(limit))
     }
 
     func referencedMediaFiles() async throws -> Set<String> {
@@ -139,6 +153,10 @@ public extension ClipStore {
 
     func item(id: UUID, includeDeleted: Bool = false) async throws -> ClipItem? {
         try await list(limit: nil, query: nil, pinnedOnly: false, originDeviceID: nil).first { $0.id == id }
+    }
+
+    func item(copyOrder: String) async throws -> ClipItem? {
+        try await list(limit: nil, query: nil, pinnedOnly: false).first { $0.copyOrder == copyOrder }
     }
 
     func upsertBatch(_ items: [ClipItem]) async throws -> [UpsertOutcome] {
@@ -335,8 +353,7 @@ private struct ClipHistory {
         if let existingIdx {
             let existing = items[existingIdx]
             if existing.isDeleted || !Self.isExpired(existing, at: now) {
-                guard ClipConflictResolver.isNewer(item, than: existing) else { return .ignoredDuplicate(existing) }
-                let merged = ClipConflictResolver.preserveOrigin(from: existing, into: item)
+                guard let merged = ClipConflictResolver.mergedUpdate(item, existing: existing) else { return .ignoredDuplicate(existing) }
                 insert(merged, replacing: existingIdx)
                 if merged.isDeleted { purgeEchoesCoveredByTombstone(merged) }
                 return .updated(merged)
@@ -347,7 +364,7 @@ private struct ClipHistory {
         var recent: Int?, latest: ClipItem?
         for (idx, c) in items.enumerated() where !c.isDeleted && !Self.isExpired(c, at: now) {
             if let b = latest {
-                if c.createdAt > b.createdAt || (c.createdAt == b.createdAt && ClipConflictResolver.isEarlierCanonical(c, than: b)) { latest = c }
+                if ClipItem.copiedEarlier(b, c) { latest = c }
             } else { latest = c }
             guard abs(c.createdAt.timeIntervalSince(item.createdAt)) < ClipConflictResolver.crossDeviceDedupWindow,
                   ClipConflictResolver.contentHashesEqual(c.contentHash, item.contentHash) else { continue }
@@ -361,6 +378,12 @@ private struct ClipHistory {
         }
         if let latest, !latest.originDeviceID.isEmpty, latest.originDeviceID == item.originDeviceID,
            item.createdAt >= latest.createdAt, ClipConflictResolver.contentHashesEqual(latest.contentHash, item.contentHash) {
+            if let stamp = item.copyTimestamp, stamp > (latest.copyTimestamp ?? "") {
+                var copied = latest
+                copied.copyTimestamp = stamp
+                insert(copied, replacing: items.firstIndex { $0.id == latest.id })
+                return .updated(copied)
+            }
             return .ignoredDuplicate(latest)
         }
         insert(item, replacing: existingIdx); return .inserted(item)
@@ -484,7 +507,7 @@ private struct ClipHistory {
     }
 
     private static func isOrderedBefore(_ lhs: ClipItem, _ rhs: ClipItem) -> Bool {
-        lhs.isPinned != rhs.isPinned ? lhs.isPinned : lhs.createdAt > rhs.createdAt
+        lhs.isPinned != rhs.isPinned ? lhs.isPinned : ClipItem.copiedEarlier(rhs, lhs)
     }
 
     private static func isExpired(_ item: ClipItem, at date: Date) -> Bool { item.expiresAt.map { $0 <= date } ?? false }

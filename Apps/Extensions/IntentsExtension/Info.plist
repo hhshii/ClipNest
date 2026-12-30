@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>zh_CN</string>
 	<key>CFBundleDisplayName</key>
-	<string>剪存键盘</string>
+	<string>剪存接力</string>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
 	<key>CFBundleIdentifier</key>
@@ -22,23 +22,16 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>CLIPNEST_DEFAULT_RELAY_URL</key>
 	<string>$(CLIPNEST_DEFAULT_RELAY_URL)</string>
-	<key>NSExtension</key>
+	<key>EXAppExtensionAttributes</key>
 	<dict>
-		<key>NSExtensionAttributes</key>
-		<dict>
-			<key>IsASCIICapable</key>
-			<false/>
-			<key>PrefersRightToLeft</key>
-			<false/>
-			<key>PrimaryLanguage</key>
-			<string>mul</string>
-			<key>RequestsOpenAccess</key>
-			<true/>
-		</dict>
-		<key>NSExtensionPointIdentifier</key>
-		<string>com.apple.keyboard-service</string>
-		<key>NSExtensionPrincipalClass</key>
-		<string>$(PRODUCT_MODULE_NAME).KeyboardViewController</string>
+		<key>EXExtensionPointIdentifier</key>
+		<string>com.apple.appintents-extension</string>
 	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>剪存通过局域网发现已配对的设备，加密收发你复制的文字、链接和图片。</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_clipnest._tcp</string>
+	</array>
 </dict>
 </plist>

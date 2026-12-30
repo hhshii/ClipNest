@@ -10,6 +10,9 @@ public actor LANTransport: SyncTransport {
         let connection: NWConnection, peerIdentity: String, mode: PeerTransportMode
         let handshakeDeadline: ContinuousClock.Instant, handshakeTimer: Task<Void, Never>
         var v2HandshakeStarted = false, v2Session: LANv2Session?
+        var requestsOnly = false
+        var isMac = false
+        var supportsMediaParts = false
         var isReady = false, isAuthenticated = false, linkKind: LANLinkKind?, interfaceName: String?
         var readinessWaiters: [CheckedContinuation<Void, any Error>] = []
     }
@@ -19,30 +22,33 @@ public actor LANTransport: SyncTransport {
     private static let discoveredPeerPrefix = "service:"
 
     private let serviceType: String, deviceID: String, credentials: LANSessionCredentials, enableBonjour: Bool, preferPeerToPeer: Bool
+    private let handoffClient: Bool
     private let queue = DispatchQueue(label: "com.clipnest.lan-transport")
     private var listener: NWListener?, v2Listener: NWListener?, browser: NWBrowser?
     private var boundPort: UInt16?, boundV2Port: UInt16?, prohibitedNonP2PInterfaces: [NWInterface] = []
     private var startWaiters: [CheckedContinuation<Void, any Error>] = [], v2StartWaiters: [CheckedContinuation<UInt16, any Error>] = []
     private var connections: [UUID: PeerConnectionEntry] = [:], peerKeyToConnectionID: [String: UUID] = [:], deviceIDToConnectionKey: [String: UUID] = [:]
+    private var requestConnections: [UUID: UUID] = [:]
     private var redialTask: Task<Void, Never>?, redialAttempt = 0
     private var continuation: AsyncStream<SyncEnvelope>.Continuation?, stream: AsyncStream<SyncEnvelope>?, onPeerReady: (@Sendable () async -> Void)?
 
     public init(deviceID: String, credentials: LANSessionCredentials, serviceType: String = AppGroupConfig.bonjourServiceType,
-                enableBonjour: Bool = true, preferPeerToPeer: Bool = false) {
+                enableBonjour: Bool = true, preferPeerToPeer: Bool = false, handoffClient: Bool = false) {
         self.deviceID = deviceID; self.credentials = credentials; self.serviceType = serviceType
         self.enableBonjour = enableBonjour; self.preferPeerToPeer = preferPeerToPeer
+        self.handoffClient = handoffClient
     }
 
     public func setOnPeerReady(_ handler: (@Sendable () async -> Void)?) { onPeerReady = handler }
     public var listeningPort: UInt16? { boundPort }
     public var listeningV2Port: UInt16? { boundV2Port }
-    public var readyConnectionCount: Int { connections.values.reduce(0) { $0 + ($1.isReady ? 1 : 0) } }
+    public var readyConnectionCount: Int { connections.values.filter(\.isReady).count }
     public var totalConnectionCount: Int { connections.count }
-    public func isAvailable() async -> Bool { connections.values.contains(where: \.isReady) }
+    public func isAvailable() async -> Bool { connections.values.contains { $0.isReady && !$0.requestsOnly } }
     public func incomingStream() async -> AsyncStream<SyncEnvelope> { ensureStream(); return stream! }
 
     public func refreshDiscovery() {
-        guard enableBonjour, listener != nil else { return }
+        guard enableBonjour, listener != nil || handoffClient else { return }
         redialTask?.cancel(); redialTask = nil; redialAttempt = 0
         browser?.browseResultsChangedHandler = nil; browser?.cancel(); browser = nil
         startBrowsing()
@@ -62,16 +68,44 @@ public actor LANTransport: SyncTransport {
 
     public func start() async throws {
         ensureStream()
+        if handoffClient {
+            // Dial first. Only advertise a temporary return path if the peer cannot be reached.
+            if preferPeerToPeer, enableBonjour, browser == nil {
+                prohibitedNonP2PInterfaces = await Self.snapshotNonP2PInterfaces(queue: queue)
+            }
+            if enableBonjour, browser == nil { startBrowsing() }
+            return
+        }
         if listener != nil { if boundPort == nil { try await withCheckedThrowingContinuation { startWaiters.append($0) } }; return }
         prohibitedNonP2PInterfaces = (enableBonjour && preferPeerToPeer) ? await Self.snapshotNonP2PInterfaces(queue: queue) : []
         let v2Port = try? await startV2Listener()
+        try startTLSListener(v2Port: v2Port)
+        if boundPort == nil { try await withCheckedThrowingContinuation { startWaiters.append($0) } }
+    }
+
+    /// A local network can permit connections in only one direction. The desktop can
+    /// dial this short-lived TLS service while the shortcut is waiting to send its request.
+    func offerReturnPath() {
+        guard handoffClient, enableBonjour, browser != nil, listener == nil else { return }
+        try? startTLSListener(v2Port: nil)
+    }
+
+    private func startTLSListener(v2Port: UInt16?) throws {
         let params = try connectionParameters()
         if !enableBonjour { params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any) }
         let newListener = try NWListener(using: params)
         if enableBonjour {
-            var txt: [String: String] = ["r": credentials.roomTag]
+            var txt: [String: String] = ["r": credentials.roomTag, "m": "1"]
+            #if os(macOS)
+            txt["os"] = "mac"
+            #endif
             if let v2Port, v2Port > 0 { txt["x"] = String(v2Port) }
-            newListener.service = NWListener.Service(name: localServiceName, type: serviceType, txtRecord: NWTXTRecord(txt))
+            var name = localServiceName
+            if handoffClient {
+                name += "-action-\(UUID().uuidString.prefix(8))"
+                txt["h"] = "1"
+            }
+            newListener.service = NWListener.Service(name: name, type: serviceType, txtRecord: NWTXTRecord(txt))
         }
         newListener.newConnectionHandler = { [weak self, weak newListener] conn in
             guard let self, let newListener else { conn.forceCancel(); return }
@@ -82,7 +116,6 @@ public actor LANTransport: SyncTransport {
             Task { await self?.handleListenerState(state, listener: newListener, isV2: false) }
         }
         listener = newListener; newListener.start(queue: queue)
-        if boundPort == nil { try await withCheckedThrowingContinuation { startWaiters.append($0) } }
     }
 
     private func startV2Listener() async throws -> UInt16 {
@@ -141,6 +174,7 @@ public actor LANTransport: SyncTransport {
         redialTask?.cancel(); redialTask = nil; redialAttempt = 0
         for key in Array(connections.keys) { removeConnection(key: key, error: nil) }
         deviceIDToConnectionKey.removeAll()
+        requestConnections.removeAll()
         continuation?.finish(); continuation = nil; stream = nil
     }
 
@@ -174,7 +208,7 @@ public actor LANTransport: SyncTransport {
     }
 
     public func send(_ envelope: SyncEnvelope) async throws {
-        try await send(envelope, to: connections.values.filter(\.isReady).map { ($0.connection, $0.v2Session) })
+        try await send(envelope, to: connections.values.filter { $0.isReady && !$0.requestsOnly }.map { ($0.connection, $0.v2Session) })
     }
 
     public func send(_ envelope: SyncEnvelope, toPeerDeviceID targetDeviceID: String) async throws {
@@ -182,6 +216,40 @@ public actor LANTransport: SyncTransport {
             try await send(envelope, to: [(entry.connection, entry.v2Session)]); return
         }
         try await send(envelope)
+    }
+
+    /// Keep a request, all its media parts and its expected receipt count on the same sockets.
+    struct HandoffRoute: Sendable {
+        fileprivate let keys: Set<UUID>
+        let supportsMediaParts: Bool
+        var count: Int { keys.count }
+    }
+
+    var macDiscoveryGrace: Duration {
+        guard handoffClient, enableBonjour, !connections.values.contains(where: { $0.isMac && $0.isReady }) else {
+            return .zero
+        }
+        // Discovery callbacks can deliver another device just before the Mac.
+        return connections.values.contains(where: \.isMac) ? .milliseconds(350) : .milliseconds(150)
+    }
+
+    func handoffRoute() -> HandoffRoute {
+        let ready = connections.filter { $0.value.isReady && !$0.value.requestsOnly }
+        let macs = ready.filter { $0.value.isMac }
+        let targets = handoffClient && !macs.isEmpty ? macs : ready
+        return HandoffRoute(keys: Set(targets.keys), supportsMediaParts: targets.values.allSatisfy(\.supportsMediaParts))
+    }
+
+    /// A shortcut and the containing app can have the same device ID. Answer the requesting socket.
+    func responseRoute(to requestID: UUID) throws -> HandoffRoute {
+        guard let key = requestConnections.removeValue(forKey: requestID),
+              let peer = connections[key], peer.isReady else { throw SyncTransportError.notConnected }
+        return HandoffRoute(keys: [key], supportsMediaParts: peer.supportsMediaParts)
+    }
+
+    func send(_ envelope: SyncEnvelope, using route: HandoffRoute) async throws {
+        let peers = route.keys.compactMap { connections[$0] }.filter(\.isReady)
+        try await send(envelope, to: peers.map { ($0.connection, $0.v2Session) })
     }
 
     private func send(_ envelope: SyncEnvelope, to targets: [(connection: NWConnection, v2Session: LANv2Session?)]) async throws {
@@ -248,20 +316,29 @@ public actor LANTransport: SyncTransport {
     }
 
     private func handleBrowseResults(_ results: Set<NWBrowser.Result>, browser b: NWBrowser) {
-        guard self.browser === b, listener != nil else { return }
+        guard self.browser === b, listener != nil || handoffClient else { return }
         let localName = localServiceName
         for result in results {
             guard canRegisterConnection else { break }
-            if case .service(let name, _, _, _) = result.endpoint, name == localName { continue }
+            if case .service(let name, _, _, _) = result.endpoint,
+               name == localName || name.hasPrefix(localName + "-action-") { continue }
             guard case .bonjour(let txt) = result.metadata, txt["r"]?.lowercased() == credentials.roomTag,
                   Self.shouldDialDiscoveredInterfaces(interfaceNames: result.interfaces.map(\.name), preferPeerToPeer: preferPeerToPeer) else { continue }
+            let returnPath = txt["h"] == "1"
+            if returnPath && handoffClient { continue }
             let peerID = Self.peerIdentity(for: result.endpoint)
             guard peerKeyToConnectionID[peerID] == nil else { continue }
             let p2pIface = preferPeerToPeer ? result.interfaces.first { Self.isPeerToPeerInterfaceName($0.name) } : nil
+            let key: UUID?
             if txt["v"] == "2" {
-                _ = registerConnection(NWConnection(to: result.endpoint, using: v2ConnectionParameters(requiredInterface: p2pIface)), peerIdentity: peerID, mode: .cnl2Client)
+                key = registerConnection(NWConnection(to: result.endpoint, using: v2ConnectionParameters(requiredInterface: p2pIface)), peerIdentity: peerID, mode: .cnl2Client)
             } else if let params = try? connectionParameters(requiredInterface: p2pIface) {
-                _ = registerConnection(NWConnection(to: result.endpoint, using: params), peerIdentity: peerID, mode: .tlsPSK)
+                key = registerConnection(NWConnection(to: result.endpoint, using: params), peerIdentity: peerID, mode: .tlsPSK)
+            } else { continue }
+            if let key {
+                connections[key]?.requestsOnly = returnPath
+                connections[key]?.supportsMediaParts = txt["m"] == "1"
+                connections[key]?.isMac = txt["os"] == "mac"
             }
         }
     }
@@ -349,13 +426,14 @@ public actor LANTransport: SyncTransport {
         e.handshakeTimer.cancel()
         if peerKeyToConnectionID[e.peerIdentity] == key { peerKeyToConnectionID.removeValue(forKey: e.peerIdentity) }
         deviceIDToConnectionKey = deviceIDToConnectionKey.filter { $0.value != key }
+        requestConnections = requestConnections.filter { $0.value != key }
         for w in e.readinessWaiters { w.resume(throwing: error ?? SyncTransportError.notConnected) }
         e.connection.forceCancel()
         if e.peerIdentity.hasPrefix(Self.discoveredPeerPrefix) { scheduleRedialOfDiscoveredPeers() }
     }
 
     private func scheduleRedialOfDiscoveredPeers() {
-        guard enableBonjour, listener != nil, browser != nil, redialTask == nil else { return }
+        guard enableBonjour, listener != nil || handoffClient, browser != nil, redialTask == nil else { return }
         let delay = Self.redialDelay(attempt: redialAttempt); redialAttempt += 1
         redialTask = Task { [weak self] in
             guard (try? await Task.sleep(for: delay)) != nil else { return }
@@ -389,7 +467,16 @@ public actor LANTransport: SyncTransport {
     private func handleReceivedEnvelope(_ envelope: SyncEnvelope?, isComplete: Bool, key: UUID) {
         guard let e = connections[key], e.isAuthenticated else { return }
         guard let envelope, envelope.roomID.lowercased() == credentials.roomID else { removeConnection(key: key, error: nil); return }
-        if !envelope.senderDeviceID.isEmpty { deviceIDToConnectionKey[envelope.senderDeviceID] = key }
+        if envelope.lanMedia != nil { connections[key]?.supportsMediaParts = true }
+        if envelope.requestsOnly == true { connections[key]?.requestsOnly = true }
+        if envelope.lanOperation == .latest || envelope.lanOperation == .push {
+            if requestConnections.count >= 128, let first = requestConnections.keys.first {
+                requestConnections.removeValue(forKey: first)
+            }
+            requestConnections[envelope.messageID] = key
+        } else if !e.requestsOnly, envelope.requestsOnly != true, !envelope.senderDeviceID.isEmpty {
+            deviceIDToConnectionKey[envelope.senderDeviceID] = key
+        }
         continuation?.yield(envelope)
         if isComplete { removeConnection(key: key, error: nil) }
         else if let session = e.v2Session { let conn = e.connection; Task { [weak self] in await self?.receiveNextV2Frame(from: conn, session: session, key: key) } }
@@ -407,7 +494,7 @@ public actor LANTransport: SyncTransport {
         connections[key] = e
         for w in waiters { w.resume() }
         guard startReceive else { return }
-        if let onPeerReady { Task { await onPeerReady() } }
+        if !e.requestsOnly, let onPeerReady { Task { await onPeerReady() } }
         if let session = e.v2Session { let conn = e.connection; Task { [weak self] in await self?.receiveNextV2Frame(from: conn, session: session, key: key) } }
         else { receiveNextFrame(from: e.connection, key: key) }
     }

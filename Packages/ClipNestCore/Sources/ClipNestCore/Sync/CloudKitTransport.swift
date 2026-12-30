@@ -284,7 +284,11 @@ public actor CloudKitTransport: SyncTransport {
         let opts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithData(imageData as CFData, opts as CFDictionary) else { return nil }
         let orientation = ((CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any])?[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
-        if let full = CGImageSourceCreateImageAtIndex(source, 0, opts as CFDictionary) {
+        let dimensions = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        if let width = dimensions?[kCGImagePropertyPixelWidth] as? Int,
+           let height = dimensions?[kCGImagePropertyPixelHeight] as? Int, width > 0, height > 0,
+           width <= 4_000_000 / height,
+           let full = CGImageSourceCreateImageAtIndex(source, 0, opts as CFDictionary) {
             let opaque = ClipImageEncoding.flattenedOntoWhite(full)
             for q in [0.78, 0.65, 0.50, 0.35] {
                 if let jpeg = ClipImageEncoding.jpegData(from: opaque, quality: q, orientation: orientation), jpeg.count <= maxBytes { return jpeg }
@@ -347,6 +351,49 @@ public actor CloudKitTransport: SyncTransport {
 
     public nonisolated static func isCloudKitRemoteNotification(_ userInfo: [AnyHashable: Any]) -> Bool {
         CKNotification(fromRemoteNotificationDictionary: userInfo) != nil
+    }
+
+    /// CloudKit can continue waiting for connectivity after cancellation. Keep that wait
+    /// outside a short-lived action and let the system tear down its outstanding request.
+    static func boundedHandoffRequest<Value: Sendable>(
+        _ timeout: Duration, fallback: Value, work: @escaping @Sendable () async -> Value
+    ) async -> Value {
+        guard !Task.isCancelled else { return fallback }
+        let (results, sink) = AsyncStream<Value>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let request = Task { sink.yield(await work()); sink.finish() }
+        let deadline = Task { try? await Task.sleep(for: timeout); sink.finish() }
+        defer { request.cancel(); deadline.cancel(); sink.finish() }
+        var iterator = results.makeAsyncIterator()
+        return await iterator.next() ?? fallback
+    }
+
+    /// Read only metadata first, then retrieve the latest record's payload. This uses the
+    /// existing private zone without advancing the app's CKSyncEngine cursor.
+    static func recentHandoffEnvelopes(roomID: String, deviceID: String) async -> [SyncEnvelope] {
+        await boundedHandoffRequest(.seconds(2), fallback: []) {
+            let db = CKContainer(identifier: AppGroupConfig.iCloudContainerID).privateCloudDatabase
+            let fields = ["sentAt", "roomID", "senderDeviceID"]
+            var cursor: CKServerChangeToken?
+            var candidates: [CKRecord.ID: Date] = [:]
+            repeat {
+                guard !Task.isCancelled,
+                      let changes = try? await db.recordZoneChanges(inZoneWith: customZoneID, since: cursor,
+                                                                     desiredKeys: fields, resultsLimit: 200) else { return [] }
+                for (id, change) in changes.modificationResultsByID {
+                    guard case .success(let value) = change, value.record.recordType == recordType,
+                          value.record["roomID"] as? String == roomID, value.record["senderDeviceID"] as? String != deviceID,
+                          let date = value.record["sentAt"] as? Date, Date().timeIntervalSince(date) <= 120 else { continue }
+                    candidates[id] = date
+                }
+                for deletion in changes.deletions { candidates.removeValue(forKey: deletion.recordID) }
+                cursor = changes.changeToken
+                if !changes.moreComing { break }
+            } while !Task.isCancelled
+            guard !Task.isCancelled, let id = candidates.max(by: { $0.value < $1.value })?.key,
+                  let record = try? await db.record(for: id), var envelope = decodeEnvelope(from: record) else { return [] }
+            envelope.isBackfill = true
+            return [envelope]
+        }
     }
 
     @discardableResult

@@ -32,9 +32,10 @@ struct IOSSyncSettingsSheet: View {
     @State private var cleanupFeedback: CleanupFeedback?
     @State private var expandedChannels: Set<SyncChannelKind> = []
     @State private var showingQRPairing = false
+    @State private var showingHandoff: Bool
     @State private var isApplyingPassphrase = false
 
-    let syncedCleanupPolicy: ICloudCleanupPolicy, syncedRelayURL: String, syncedRelayEnabled: Bool
+    let savedPreferences: IOSSyncPreferences
     let runtimeStatus: SyncRuntimeStatus, iCloudDiagnostics: ICloudDiagnostics, roomFingerprint: String, pairingURI: String
     let onCopyFingerprint: () -> Void, onCopyDiagnostics: () -> Void, onCopyKey: () -> Void
     let onImportKey: (String) -> Bool, onScanPairingURI: (String) -> Bool
@@ -44,6 +45,7 @@ struct IOSSyncSettingsSheet: View {
     let onSave: (IOSSyncPreferences) -> Void
 
     init(
+        showHandoffImmediately: Bool = false,
         initialPreferences: IOSSyncPreferences, runtimeStatus: SyncRuntimeStatus, iCloudDiagnostics: ICloudDiagnostics,
         roomFingerprint: String, pairingURI: String = "",
         onCopyFingerprint: @escaping () -> Void, onCopyDiagnostics: @escaping () -> Void, onCopyKey: @escaping () -> Void,
@@ -52,9 +54,9 @@ struct IOSSyncSettingsSheet: View {
         onRunICloudCleanupNow: @escaping (ICloudCleanupPolicy) async -> ICloudCleanupReport? = { _ in nil },
         onSave: @escaping (IOSSyncPreferences) -> Void
     ) {
+        _showingHandoff = State(initialValue: showHandoffImmediately)
         _draft = State(initialValue: initialPreferences)
-        syncedCleanupPolicy = initialPreferences.iCloudCleanupPolicy
-        syncedRelayURL = initialPreferences.relayURL; syncedRelayEnabled = initialPreferences.relayEnabled
+        savedPreferences = initialPreferences
         self.runtimeStatus = runtimeStatus; self.iCloudDiagnostics = iCloudDiagnostics
         self.roomFingerprint = roomFingerprint; self.pairingURI = pairingURI
         self.onCopyFingerprint = onCopyFingerprint; self.onCopyDiagnostics = onCopyDiagnostics; self.onCopyKey = onCopyKey
@@ -97,15 +99,24 @@ struct IOSSyncSettingsSheet: View {
         NavigationStack {
             Form { connectionStatusSection; autoSyncSection; channelsSection; pairingSection; debugSection }
                 .navigationTitle("设置").navigationBarTitleDisplayMode(.inline)
+                .navigationDestination(isPresented: $showingHandoff) {
+                    HandoffSetupView(roomFingerprint: roomFingerprint, preferences: savedPreferences, status: runtimeStatus,
+                                     pairingURI: pairingURI, onScan: onScanPairingURI, onOpenSettings: onOpenAppSettings) {
+                        var updated = savedPreferences
+                        updated.lanEnabled = true
+                        draft.lanEnabled = true
+                        onSave(updated)
+                    }
+                }
                 .toolbar {
                     ToolbarItem(placement: .cancellationAction) { Button("取消") { dismiss() } }
                     ToolbarItem(placement: .confirmationAction) { Button("保存") { feedbackTrigger += 1; onSave(draft); dismiss() }.fontWeight(.semibold) }
                 }
                 .sensoryFeedback(.success, trigger: feedbackTrigger).sensoryFeedback(.warning, trigger: warningTrigger).sensoryFeedback(.selection, trigger: selectionTrigger)
                 .onAppear { if draft.relayEnabled && draft.normalizedRelayURL == nil { expandedChannels.insert(.relay) } }
-                .onChange(of: syncedCleanupPolicy) { old, new in if draft.iCloudCleanupPolicy == old { withAnimation(smooth) { draft.iCloudCleanupPolicy = new } } }
-                .onChange(of: syncedRelayEnabled) { old, new in if draft.relayEnabled == old { withAnimation(smooth) { draft.relayEnabled = new } } }
-                .onChange(of: syncedRelayURL) { old, new in if draft.relayURL == old { withAnimation(smooth) { draft.relayURL = new } } }
+                .onChange(of: savedPreferences.iCloudCleanupPolicy) { old, new in if draft.iCloudCleanupPolicy == old { withAnimation(smooth) { draft.iCloudCleanupPolicy = new } } }
+                .onChange(of: savedPreferences.relayEnabled) { old, new in if draft.relayEnabled == old { withAnimation(smooth) { draft.relayEnabled = new } } }
+                .onChange(of: savedPreferences.relayURL) { old, new in if draft.relayURL == old { withAnimation(smooth) { draft.relayURL = new } } }
                 .task(id: inlineFeedback?.id) {
                     guard let cur = inlineFeedback else { return }
                     try? await Task.sleep(for: .seconds(3.0))
@@ -155,13 +166,23 @@ struct IOSSyncSettingsSheet: View {
 
     private var autoSyncSection: some View {
         Section {
-            Toggle("打开剪存自动读取剪贴板", isOn: $draft.autoCapture)
+            Button { showingHandoff = true } label: {
+                HStack {
+                    Label("快捷接力", systemImage: "arrow.left.arrow.right.circle.fill")
+                    Spacer()
+                    Text("免打开剪存").font(.subheadline).foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").font(.caption.weight(.semibold)).foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            Toggle("剪存在前台时自动读取剪贴板", isOn: $draft.autoCapture)
             Toggle("收到远程内容自动写入剪贴板", isOn: $draft.autoWriteRemoteToPasteboard)
             Button { selectionTrigger += 1; onOpenAppSettings() } label: {
-                Label("系统设置：从其他 App 粘贴 → 允许", systemImage: "hand.raised").frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                Label("管理粘贴权限", systemImage: "hand.raised").frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
             }.buttonStyle(ScalePressButtonStyle(pressedScale: 0.985, pressedOpacity: 0.86))
         } header: { Text("自动同步行为") } footer: {
-            Text("在 iOS 系统设置中将「从其他 App 粘贴」设为「允许」，回到剪存时即可免弹窗自动同步。")
+            Text("自动读取在剪存位于前台时生效。需要在其他 App 中收发时，使用「快捷接力」。")
         }
     }
 

@@ -74,7 +74,7 @@ public actor SQLiteClipStore: ClipStore {
     private var queryCache: (version: Int64, entries: [ListRequest: Snapshot]) = (-1, [:])
 
     private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
-    private static let currentSchemaVersion: Int32 = 3
+    private static let currentSchemaVersion: Int32 = 4
 
     public init(databaseURL: URL = AppGroupConfig.sharedSQLiteStoreURL(), legacyJSONURL: URL? = nil,
                 maxUnpinnedItems: Int = 200, tombstoneRetention: TimeInterval = ClipStoreDefaults.tombstoneRetention) {
@@ -107,7 +107,7 @@ public actor SQLiteClipStore: ClipStore {
         let handle = try ensureOpen()
         let keys: [StatementKey] = [
             .dataVersion, .beginImmediate, .commit, .rollback, .fetchByID,
-            .fetchNewest(single: true), .fetchNewest(single: false), .fetchRecentSame,
+            .fetchNewest, .fetchRecentSame,
             .fetchCoveringTombstone, .writeRow, .insertFTS, .deleteFTS, .pruneExpiredClips, .pruneOverflow,
         ]
         for key in keys { _ = try prepareCachedStatement(key, db: handle) }
@@ -115,6 +115,27 @@ public actor SQLiteClipStore: ClipStore {
             let version = try queryDataVersionLocked(handle)
             let prefix = ListRequest(limit: 256, query: nil, pinnedOnly: false, device: nil)
             history = (version, Snapshot(prefix, items: try listLocked(prefix, now: Date().timeIntervalSince1970, db: handle)))
+        }
+    }
+
+    /// Serialize gestures from the app, Share and App Intents even when they start in the same millisecond.
+    func reserveCopyTimestamp(deviceID: String, now: Date = Date()) throws -> String {
+        let db = try ensureOpen()
+        return try withWriteTransaction(db) {
+            let key = "last_copy"
+            let previous = try getMetaLocked(key: key, db: db)
+            let newest = try fetchNewestLocked(limit: 1, now: now.timeIntervalSince1970, db: db).first?.copyOrder
+            var clock = HybridLogicalClock(deviceID: deviceID)
+            let stamp: String
+            if let last = [previous, newest].compactMap({ $0 }).max(),
+               let parsed = HLCTimestamp(rawValue: last),
+               Double(parsed.physicalMs) / 1000 <= now.timeIntervalSince1970 + 5 {
+                stamp = clock.receive(last, now: now)
+            } else {
+                stamp = clock.tick(now: now)
+            }
+            try setMetaLocked(key: key, value: stamp, db: db)
+            return stamp
         }
     }
 
@@ -128,7 +149,7 @@ public actor SQLiteClipStore: ClipStore {
             if !item.isDeleted && !item.canUseContent() { return [.ignoredDuplicate(item)] }
             // A stale replay can finish after a single read. New captures still resolve conflicts under the writer lock.
             if let existing = try fetchItemLocked(id: item.id, db: handle),
-               existing.isDeleted || !Self.isExpired(existing, at: Date()), !ClipConflictResolver.isNewer(item, than: existing) {
+               existing.isDeleted || !Self.isExpired(existing, at: Date()), ClipConflictResolver.mergedUpdate(item, existing: existing) == nil {
                 return [.ignoredDuplicate(existing)]
             }
         }
@@ -295,6 +316,15 @@ public actor SQLiteClipStore: ClipStore {
         return (!includeDeleted && (found.isDeleted || Self.isExpired(found, at: Date()))) ? nil : found
     }
 
+    public func item(copyOrder: String) async throws -> ClipItem? {
+        let db = try ensureOpen()
+        return try withCachedStatement(.fetchByCopy, db: db) { stmt in
+            sqlite3_bind_double(stmt, 1, Date().timeIntervalSince1970)
+            try bindText(stmt, index: 2, value: copyOrder)
+            return try nextRow(stmt, db: db) ? decodeRow(stmt) : nil
+        }
+    }
+
     public func journalMode() async throws -> String { try querySingleString(try ensureOpen(), sql: "PRAGMA journal_mode;") ?? "" }
 
     // MARK: - Open, Schema & Migration
@@ -361,7 +391,15 @@ public actor SQLiteClipStore: ClipStore {
                 CREATE TABLE IF NOT EXISTS clipnest_meta (key TEXT PRIMARY KEY NOT NULL, value TEXT NOT NULL);
                 CREATE VIRTUAL TABLE IF NOT EXISTS clips_fts USING fts5(clip_id UNINDEXED, text, tags, origin_device_name, media_file_name, tokenize = 'unicode61');
                 """)
-            if oldVersion > 0 { try alignFTSRowidsLocked(db) }
+            // A second process may already have upgraded the shared DB while we waited for the lock.
+            if try querySingleInt64(db, sql: "SELECT COUNT(*) FROM pragma_table_info('clips') WHERE name = 'copy_timestamp';") == 0 {
+                try exec(db, sql: "ALTER TABLE clips ADD COLUMN copy_timestamp TEXT;")
+            }
+            try exec(db, sql: """
+                CREATE INDEX IF NOT EXISTS idx_clips_copy_order ON clips (deleted_at, \(Self.copyOrder) DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_clips_pinned_copy ON clips (deleted_at, is_pinned DESC, \(Self.copyOrder) DESC, id DESC);
+                """)
+            if oldVersion > 0, try getMetaLocked(key: "fts_rowid_v1", db: db) != "1" { try alignFTSRowidsLocked(db) }
             try setMetaLocked(key: "fts_rowid_v1", value: "1", db: db)
             try migrateLegacyJSONIfNeededLocked(db)
             try exec(db, sql: "PRAGMA user_version = \(Self.currentSchemaVersion);")
@@ -435,7 +473,7 @@ public actor SQLiteClipStore: ClipStore {
             items.removeAll { removed.contains($0.id) }
         }
         if !evicted.contains(item.id) {
-            let index = items.firstIndex { item.isPinned != $0.isPinned ? item.isPinned : item.createdAt > $0.createdAt }
+            let index = items.firstIndex { item.isPinned != $0.isPinned ? item.isPinned : ClipItem.copiedEarlier($0, item) }
             items.insert(item, at: index ?? items.endIndex)
         }
         let all = ListRequest(limit: nil, query: nil, pinnedOnly: false, device: nil)
@@ -471,8 +509,7 @@ public actor SQLiteClipStore: ClipStore {
 
         let existing = try fetchItemLocked(id: item.id, db: db)
         if let existing, existing.isDeleted || !Self.isExpired(existing, at: now) {
-            guard ClipConflictResolver.isNewer(item, than: existing) else { return .ignoredDuplicate(existing) }
-            let merged = ClipConflictResolver.preserveOrigin(from: existing, into: item)
+            guard let merged = ClipConflictResolver.mergedUpdate(item, existing: existing) else { return .ignoredDuplicate(existing) }
             try saveIndexedItem(merged, replacing: existing, db: db)
             return .updated(merged)
         }
@@ -490,6 +527,12 @@ public actor SQLiteClipStore: ClipStore {
             if let latest = try fetchNewestLocked(limit: 1, now: nowSec, db: db).first,
                !latest.originDeviceID.isEmpty, latest.originDeviceID == item.originDeviceID, item.createdAt >= latest.createdAt,
                ClipConflictResolver.contentHashesEqual(latest.contentHash, item.contentHash) {
+                if let stamp = item.copyTimestamp, stamp > (latest.copyTimestamp ?? "") {
+                    var copied = latest
+                    copied.copyTimestamp = stamp
+                    try saveIndexedItem(copied, replacing: latest, db: db)
+                    return .updated(copied)
+                }
                 return .ignoredDuplicate(latest)
             }
         }
@@ -536,8 +579,9 @@ public actor SQLiteClipStore: ClipStore {
     private static let columns = [
         "id", "kind", "text", "payload_data", "thumbnail_data", "media_file_name", "media_mime_type", "media_byte_size",
         "remote_blob_id", "local_media_file_name", "content_hash", "origin_device_id", "origin_device_name",
-        "is_pinned", "tags_json", "tags_text", "created_at", "updated_at", "expires_at", "deleted_at", "hlc_timestamp",
+        "is_pinned", "tags_json", "tags_text", "created_at", "updated_at", "expires_at", "deleted_at", "hlc_timestamp", "copy_timestamp",
     ]
+    private static let copyOrder = "COALESCE(copy_timestamp, printf('%013d-0000-%s', CAST(created_at * 1000 AS INTEGER), origin_device_id))"
     private static let selectColumns = columns.filter { $0 != "tags_text" }.joined(separator: ", ")
     private static let upsertSQL: String = {
         let placeholders = Array(repeating: "?", count: columns.count).joined(separator: ", ")
@@ -551,7 +595,7 @@ public actor SQLiteClipStore: ClipStore {
 
     private enum StatementKey: Hashable {
         case dataVersion, beginImmediate, commit, rollback
-        case fetchByID, fetchNewest(single: Bool), fetchRecentSame, fetchCoveringTombstone
+        case fetchByID, fetchByCopy, fetchNewest, fetchRecentSame, fetchCoveringTombstone
         case purgeEchoes, writeRow, insertFTS, deleteFTS, deleteClipByID
         case list(pinned: Bool, device: Bool, search: Bool, fts: Bool)
         case listDevices, referencedMedia, pruneExpiredClips, pruneOverflow
@@ -565,14 +609,10 @@ public actor SQLiteClipStore: ClipStore {
             case .commit: return "COMMIT;"
             case .rollback: return "ROLLBACK;"
             case .fetchByID: return "SELECT \(cols) FROM clips WHERE id = ? LIMIT 1;"
-            case .fetchNewest(true):
-                return """
-                    SELECT \(cols) FROM clips WHERE \(active)
-                      AND created_at = (SELECT MAX(created_at) FROM clips WHERE \(active))
-                    ORDER BY TRIM(origin_device_id) = '', TRIM(origin_device_id), LOWER(id) LIMIT ?2;
-                    """
-            case .fetchNewest(false):
-                return "SELECT \(cols) FROM clips WHERE \(active) ORDER BY created_at DESC, is_pinned DESC, rowid LIMIT ?2;"
+            case .fetchByCopy:
+                return "SELECT \(cols) FROM clips WHERE \(active) AND \(SQLiteClipStore.copyOrder) = ?2 LIMIT 1;"
+            case .fetchNewest:
+                return "SELECT \(cols) FROM clips WHERE \(active) ORDER BY \(SQLiteClipStore.copyOrder) DESC, id DESC LIMIT ?2;"
             case .fetchRecentSame:
                 return """
                     SELECT \(cols) FROM clips WHERE \(active) AND content_hash = ?2 COLLATE NOCASE
@@ -605,7 +645,7 @@ public actor SQLiteClipStore: ClipStore {
                     if fts { sql += " OR rowid IN (SELECT rowid FROM clips_fts WHERE clips_fts MATCH ?5)" }
                     sql += ")"
                 }
-                return sql + " ORDER BY is_pinned DESC, created_at DESC LIMIT ?2;"
+                return sql + " ORDER BY is_pinned DESC, \(SQLiteClipStore.copyOrder) DESC, id DESC LIMIT ?2;"
             case .referencedMedia:
                 return "SELECT local_media_file_name FROM clips WHERE local_media_file_name IS NOT NULL AND deleted_at IS NULL AND (expires_at IS NULL OR expires_at > ?);"
             case .listDevices:
@@ -622,7 +662,7 @@ public actor SQLiteClipStore: ClipStore {
             case .pruneExpiredClips:
                 return "DELETE FROM clips WHERE rowid IN (SELECT rowid FROM clips WHERE expires_at <= ?1 OR deleted_at <= ?2) AND (deleted_at IS NULL OR deleted_at <= ?2) RETURNING rowid, id;"
             case .pruneOverflow:
-                return "DELETE FROM clips WHERE rowid IN (SELECT rowid FROM clips WHERE deleted_at IS NULL AND is_pinned = 0 ORDER BY created_at DESC LIMIT -1 OFFSET ?) RETURNING rowid, id;"
+                return "DELETE FROM clips WHERE rowid IN (SELECT rowid FROM clips WHERE deleted_at IS NULL AND is_pinned = 0 ORDER BY \(SQLiteClipStore.copyOrder) DESC, id DESC LIMIT -1 OFFSET ?) RETURNING rowid, id;"
             }
         }
     }
@@ -652,7 +692,7 @@ public actor SQLiteClipStore: ClipStore {
     }
 
     private func fetchNewestLocked(limit: Int, now: Double, db: OpaquePointer) throws -> [ClipItem] {
-        try withCachedStatement(.fetchNewest(single: limit == 1), db: db) { stmt in
+        try withCachedStatement(.fetchNewest, db: db) { stmt in
             sqlite3_bind_double(stmt, 1, now); sqlite3_bind_int64(stmt, 2, Int64(limit))
             return try readAllRows(stmt, db: db, capacityHint: limit)
         }
@@ -716,6 +756,7 @@ public actor SQLiteClipStore: ClipStore {
             if let exp = item.expiresAt { sqlite3_bind_double(stmt, 19, exp.timeIntervalSince1970) }
             if let del = item.deletedAt { sqlite3_bind_double(stmt, 20, del.timeIntervalSince1970) }
             try bindText(stmt, index: 21, value: item.hlcTimestamp)
+            try bindText(stmt, index: 22, value: item.copyTimestamp)
             guard try nextRow(stmt, db: db) else { throw statementError(db, code: SQLITE_ERROR) }
             let rowid = sqlite3_column_int64(stmt, 0)
             try stepDone(stmt, db: db)
@@ -760,8 +801,115 @@ public actor SQLiteClipStore: ClipStore {
             contentHash: hash, originDeviceID: devID, originDeviceName: devName, isPinned: sqlite3_column_int(stmt, 13) != 0,
             tags: decodeTags(columnString(stmt, index: 14) ?? "[]"),
             createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 15)), updatedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 16)),
-            expiresAt: optDate(17), deletedAt: optDate(18), hlcTimestamp: columnString(stmt, index: 19)
+            expiresAt: optDate(17), deletedAt: optDate(18), hlcTimestamp: columnString(stmt, index: 19),
+            copyTimestamp: columnString(stmt, index: 20)
         )
+    }
+
+    // MARK: - Cross-process handoff
+
+    private struct PairingScope: Codable {
+        let roomID: String
+        let excludeThrough: String?
+    }
+
+    /// Keep existing history visible after re-pairing. Only fresh gestures may enter the new room.
+    func activateRoom(_ roomID: String) throws -> String? {
+        let db = try ensureOpen()
+        return try withWriteTransaction(db) {
+            let key = "pairing.scope"
+            let existing: PairingScope? = try readState(key, default: nil, db: db)
+            if let existing, existing.roomID == roomID { return existing.excludeThrough }
+            let threshold = existing == nil ? nil : try fetchNewestLocked(limit: 1, now: Date().timeIntervalSince1970, db: db).first?.copyOrder
+            try writeState(PairingScope(roomID: roomID, excludeThrough: threshold), key: key, db: db)
+            return threshold
+        }
+    }
+
+    private struct HandoffState: Codable {
+        var checkpoint = HandoffCheckpoint()
+        var owner: UUID?
+        var acquiredAt: Date?
+    }
+
+    private func readState<T: Decodable>(_ key: String, default value: T, db: OpaquePointer) throws -> T {
+        guard let json = try getMetaLocked(key: key, db: db) else { return value }
+        return try JSONDecoder().decode(T.self, from: Data(json.utf8))
+    }
+
+    private func writeState<T: Encodable>(_ value: T, key: String, db: OpaquePointer) throws {
+        let json = try JSONEncoder().encode(value)
+        try setMetaLocked(key: key, value: String(decoding: json, as: UTF8.self), db: db)
+    }
+
+    /// A bounded lease prevents two automations from choosing opposite directions concurrently.
+    /// No SQLite lock is held while waiting for the network or for a choice.
+    func beginHandoff(roomID: String, owner: UUID, now: Date = Date()) throws -> HandoffCheckpoint {
+        let db = try ensureOpen()
+        return try withWriteTransaction(db) {
+            let key = "handoff.\(roomID)"
+            var state = try readState(key, default: HandoffState(), db: db)
+            if state.owner != nil, let start = state.acquiredAt, (0..<45).contains(now.timeIntervalSince(start)) {
+                throw HandoffError.busy
+            }
+            state.owner = owner
+            state.acquiredAt = now
+            try writeState(state, key: key, db: db)
+            return state.checkpoint
+        }
+    }
+
+    func finishHandoff(roomID: String, owner: UUID, checkpoint: HandoffCheckpoint?) throws {
+        let db = try ensureOpen()
+        try withWriteTransaction(db) {
+            let key = "handoff.\(roomID)"
+            var state = try readState(key, default: HandoffState(), db: db)
+            guard state.owner == owner else { throw HandoffError.stale }
+            if let checkpoint { state.checkpoint = checkpoint }
+            state.owner = nil
+            state.acquiredAt = nil
+            try writeState(state, key: key, db: db)
+        }
+    }
+
+    private func pendingHandoffsLocked(db: OpaquePointer, now: Date) throws -> [PendingHandoff] {
+        let all = try readState("handoff.outbox", default: [PendingHandoff](), db: db)
+        return all.filter { now.timeIntervalSince($0.queuedAt) < PendingBroadcastQueue.lifetime }
+    }
+
+    /// The clip and its retry record must survive the extension being suspended at any point.
+    func saveForHandoff(_ item: ClipItem, roomID: String, owner: UUID?) throws -> UpsertOutcome {
+        let db = try ensureOpen()
+        return try withWriteTransaction(db) {
+            if let owner {
+                let state = try readState("handoff.\(roomID)", default: HandoffState(), db: db)
+                guard state.owner == owner else { throw HandoffError.stale }
+            }
+            let now = Date()
+            let result = try upsertLocked(item, now: now, db: db)
+            guard result.changed else { return result }
+            _ = try pruneExpiredLocked(now: now, maxUnpinnedItems: maxUnpinnedItems, db: db)
+            let saved = result.item
+            guard !saved.isDeleted, saved.canUseContent(), saved.copyOrder == item.copyOrder else { return result }
+            var pending = try pendingHandoffsLocked(db: db, now: now)
+            pending.removeAll { $0.id == saved.id }
+            pending.append(PendingHandoff(id: saved.id, order: saved.copyOrder, roomID: roomID, queuedAt: now))
+            try writeState(Array(pending.suffix(PendingBroadcastQueue.maxEntries)), key: "handoff.outbox", db: db)
+            return result
+        }
+    }
+
+    func pendingHandoffs(roomID: String, now: Date = Date()) throws -> [PendingHandoff] {
+        try pendingHandoffsLocked(db: ensureOpen(), now: now).filter { $0.roomID == roomID }
+    }
+
+    func removePendingHandoff(id: UUID, order: String, roomID: String) throws {
+        let db = try ensureOpen()
+        try withWriteTransaction(db) {
+            var pending = try pendingHandoffsLocked(db: db, now: Date())
+            pending.removeAll { $0.id == id && $0.roomID == roomID && $0.order == order }
+            try writeState(pending, key: "handoff.outbox", db: db)
+        }
     }
 
     private func getMetaLocked(key: String, db: OpaquePointer) throws -> String? {

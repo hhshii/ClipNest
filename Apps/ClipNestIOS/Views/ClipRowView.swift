@@ -74,7 +74,7 @@ struct BentoWidgetTile: View {
                         .foregroundStyle(p.header)
                         Spacer(minLength: 4)
                         if !hasTrailingAccessory {
-                            RelativeTimeLabel(date: item.createdAt).font(.caption).foregroundStyle(p.footer).lineLimit(1).minimumScaleFactor(0.82)
+                            RelativeTimeLabel(date: item.copiedAt).font(.caption).foregroundStyle(p.footer).lineLimit(1).minimumScaleFactor(0.82)
                         }
                     }
                     .padding(.trailing, meta.hasCleanableURL ? 66 : ((item.kind == .image || showsBigBang) ? 30 : 0))
@@ -90,7 +90,7 @@ struct BentoWidgetTile: View {
 
                         if hasTrailingAccessory {
                             Text("·").foregroundStyle(p.footer.opacity(0.6)).accessibilityHidden(true)
-                            RelativeTimeLabel(date: item.createdAt).font(.caption).foregroundStyle(p.footer).lineLimit(1).minimumScaleFactor(0.82)
+                            RelativeTimeLabel(date: item.copiedAt).font(.caption).foregroundStyle(p.footer).lineLimit(1).minimumScaleFactor(0.82)
                         }
                         Spacer(minLength: 4)
                         if item.isPinned {

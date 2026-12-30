@@ -17,7 +17,22 @@
 
 ## 关于剪存
 
-剪存（ClipNest）在复制的瞬间就将内容推送到其他设备，而不是等到粘贴时才临时拉取。通过同一套端到端加密协议，在 Apple、Windows、Android 与鸿蒙设备之间同步文本、链接、颜色、图片和视频。
+剪存（ClipNest）通过同一套端到端加密协议，在 Apple、Windows、Android 与鸿蒙设备之间同步文本、链接、颜色、图片和视频。在 iPhone 上可以留在当前 App，通过控制中心或操作按钮与 Mac 双向接力。
+
+## iPhone 与 Mac 快捷接力
+
+1. 在 Mac 菜单栏打开剪存，开启「复制自动同步」和「自动写入本机剪贴板」。两端打开局域网同步，按系统提示允许本地网络访问和 Mac 传入连接。
+2. 在 iPhone 的「剪存 → 设置 → 快捷接力 → 连接 Mac」核对房间指纹。若指纹不同，点 Mac 剪存设置中的「显示配对码」，用 iPhone 扫码。
+3. 下拉 iPhone 控制中心，点「＋ → 添加控制」，搜索「剪存」，添加「智能接力」。支持操作按钮的机型也可在「设置 → 操作按钮 → 控制」中选它。
+4. 在「设置 → App → 剪存 → 从其他 App 粘贴」选择「允许」。如果还没看到这个选项，先在其他 App 复制一段普通文字，点一次「智能接力」。
+
+日常在一端复制文字、链接或图片，**点一次「智能接力」**，再到另一端粘贴。两边都有新复制时，控制会标记冲突并保留两边内容。可另外添加「发到 Mac」和「从 Mac 取回」控制，明确指定方向。单独使用「从 Mac 取回」只需写入手机剪贴板。
+
+也可以在「快捷接力」中添加系统快捷指令「剪存接力」，由系统提供输入，按提示授权。它支持轻点背面，遇到冲突时弹出方向选择。快捷指令取剪贴板的第一项，超过 9 MB 的图片会在本机临时归档并解包，以保留原图。局域网支持最高 25 MiB 的 PNG 和 JPEG。
+
+**按 App 自动接力**。添加「剪存自动发送」和「剪存自动取回」，先运行一次完成授权、建立基准。在快捷指令中为指定 App 设置离开时发送、进入时取回。自动取回只处理最近两分钟内的更新，并保留本机尚未发送的复制。触发时读取的是系统剪贴板，内容可能来自其他 App。iOS 27 还支持在截屏存入剪贴板时运行「发到 Mac」。
+
+局域网直连独立于 Apple 接力。跨网可使用已启用的云中继或 iCloud。同一房间的设备共享历史记录。
 
 ## 主要功能
 
@@ -31,6 +46,8 @@
 每条剪贴板记录和媒体文件在离开设备前都会在本地完成 AES-256-GCM 加密。Apple 设备通过 iCloud 钥匙串自动同步密钥，跨平台通过自定义口令或同步密钥配对，无需注册账号。macOS 与 Windows 端会自动跳过密码管理器和系统隐藏剪贴板内容。
 
 ## 本地开发
+
+`ClipNestWidgets` 执行控制中心动作，`ClipNestActions` 执行快捷指令扩展动作。两个目标都需要与 iOS 主 App 共用 App Group、钥匙串访问组、iCloud 容器和键值存储。五个已签名模板位于 `Apps/ClipNestIOS/Shortcuts`。修改动作定义后，可在 macOS 上运行 `python3 scripts/build-handoff-shortcuts.py` 重新生成，签名时由 Apple 验证模板。
 
 在 Xcode 中打开 `ClipNest.xcodeproj`，选择 `ClipNestMac` 或 `ClipNestIOS` 方案。首次真机调试时，请在 Signing & Capabilities 中配置 Apple Development Team、App Group、iCloud Keychain 与 CloudKit Container。如需在本地开发时配置默认中继地址，可复制 `Config/Local.xcconfig.example` 为 `Config/Local.xcconfig`（供 Debug Xcode 构建使用）或复制 `.env.local.example` 为 `.env.local`（供中继与跨平台开发使用）。
 

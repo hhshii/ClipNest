@@ -10,6 +10,35 @@ import UIKit
 #endif
 
 public enum ClipImageEncoding {
+    public static let maxImageBytes = 25 * 1024 * 1024
+
+    /// Use the encoded type, even when a peer supplied an inaccurate MIME type or file extension.
+    public static func pasteboardType(for data: Data) -> UTType? {
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let identifier = CGImageSourceGetType(source) as String?,
+              let type = UTType(identifier), type.conforms(to: .image) else { return nil }
+        return type
+    }
+
+    /// Keep the original PNG (including alpha) or JPEG. Only the preview needs decoding.
+    public static func originalImage(_ data: Data, fileName: String, maxBytes: Int = maxImageBytes) -> (data: Data, thumbnail: Data?, fileName: String, mimeType: String)? {
+        guard !data.isEmpty, data.count <= maxBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let identifier = CGImageSourceGetType(source) as String?,
+              let type = UTType(identifier), type == .png || type == .jpeg,
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 64_000_000 / height,
+              let preview = thumbnail(from: source, maxPixelSize: 240) else { return nil }
+        let stem = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+        let ext = type == .png ? "png" : "jpg"
+        let name = "\(stem.isEmpty ? "image" : stem).\(ext)"
+        return (data, jpegData(from: preview, quality: 0.65), name, type == .png ? "image/png" : "image/jpeg")
+    }
+
     public static func thumbnail(from source: CGImageSource, maxPixelSize: Int) -> CGImage? {
         let opts: [CFString: Any] = [
             kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceCreateThumbnailWithTransform: true,

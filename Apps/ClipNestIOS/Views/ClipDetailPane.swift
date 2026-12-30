@@ -87,7 +87,7 @@ struct ClipDetailPane: View {
                     .transition(ClipTransition.pop(reduceMotion: reduceMotion, scale: 0.8))
             }
             Spacer(minLength: 8)
-            Text(item.createdAt, style: .relative).font(.subheadline).monospacedDigit().foregroundStyle(.secondary).contentTransition(.numericText())
+            Text(item.copiedAt, style: .relative).font(.subheadline).monospacedDigit().foregroundStyle(.secondary).contentTransition(.numericText())
         }.clipAnim(ClipMotion.micro, reduceMotion, value: item.isPinned)
     }
 
@@ -291,7 +291,7 @@ struct ClipDetailPane: View {
     private func metadataCard(for item: ClipItem) -> some View {
         VStack(spacing: 12) {
             LabeledContent("来源设备") { Label(item.originDeviceName, systemImage: ClipFormatting.deviceSymbol(for: item.originDeviceName)).foregroundStyle(.secondary) }
-            Divider(); LabeledContent("同步时间") { Text(item.createdAt, format: .dateTime.month().day().hour().minute().second()).foregroundStyle(.secondary).monospacedDigit() }
+            Divider(); LabeledContent("同步时间") { Text(item.copiedAt, format: .dateTime.month().day().hour().minute().second()).foregroundStyle(.secondary).monospacedDigit() }
             if let s = item.formattedMediaSize { Divider(); LabeledContent("媒体大小") { Text(s).foregroundStyle(.secondary).monospacedDigit() } }
             if let f = item.mediaFileName { Divider(); LabeledContent("文件名") { Text(f).foregroundStyle(.secondary).lineLimit(1) } }
             Divider(); LabeledContent("安全保护") { Label("AES-256-GCM 端到端加密", systemImage: "lock.shield").font(.footnote).foregroundStyle(.secondary) }

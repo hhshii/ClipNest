@@ -32,6 +32,108 @@ private func waitUntil(timeout: Duration = .seconds(2), _ condition: () async ->
 
 @Suite("LANTransport Loopback Tests")
 struct LANTransportLoopbackTests {
+    @Test("A shortcut pulls just the newest item, can repeat the request and gets an actual write receipt")
+    func shortcutExchange() async throws {
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let credentials = try crypto.transportCredentials().lan
+        let macLAN = LANTransport(deviceID: "mac", credentials: credentials, enableBonjour: false)
+        let phoneLAN = LANTransport(deviceID: "phone", credentials: credentials, enableBonjour: false, handoffClient: true)
+        let macStore = InMemoryClipStore()
+        let phoneStore = InMemoryClipStore()
+        let mac = SyncCoordinator(deviceID: "mac", deviceName: "Mac", store: macStore, crypto: crypto, lanTransport: macLAN)
+        let phone = SyncCoordinator(deviceID: "phone", deviceName: "iPhone", store: phoneStore, crypto: crypto,
+                                    lanTransport: phoneLAN, automaticHistorySync: false)
+        let old = ClipItem(kind: .video, payloadData: Data(repeating: 1, count: 1024), originDeviceID: "mac",
+                           originDeviceName: "Mac", createdAt: Date().addingTimeInterval(-10))
+        let latest = ClipItem(kind: .text, text: "newest", originDeviceID: "mac", originDeviceName: "Mac")
+        _ = try await macStore.upsertBatch([old, latest])
+        await mac.start()
+        await phone.start()
+        defer { Task { await phone.stop(); await mac.stop() } }
+        let port = try #require(await macLAN.listeningPort)
+        try await phoneLAN.connect(host: "127.0.0.1", port: port)
+        for _ in 0..<3 {
+            #expect(await phone.pullLatestFromLAN()?.id == latest.id)
+        }
+        #expect(try await phoneStore.list().map(\.id) == [latest.id])
+        await mac.setOnLatestRequest { nil }
+        #expect(await phone.pullLatestFromLAN() == nil)
+        let replies = DeliverySignal<String>()
+        await mac.setOnRemoteItemReceivedWithSource { item, _, _ in
+            await replies.post(item.text ?? "")
+            if item.text != "keep local" { await mac.didApplyCopy(item) }
+        }
+        var clock = HybridLogicalClock(deviceID: "phone")
+        for value in ["A", "B", "A", "keep local"] {
+            let item = ClipItem(kind: .text, text: value, originDeviceID: "phone", originDeviceName: "iPhone",
+                                copyTimestamp: clock.tick())
+            let receipt = try await phone.sendForHandoff(item, media: nil, room: credentials.roomID)
+            #expect(receipt == (value == "keep local" ? .received : .copied))
+            #expect(try await replies.next(timeout: .seconds(1)) == value)
+        }
+        #expect(try await macStore.list().filter { $0.text == "A" }.count == 1)
+    }
+
+    @Test("A shortcut negotiates image parts, preserves bytes in both directions and handles an incomplete transfer",
+          arguments: [false, true])
+    func imageHandoff(v2: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let credentials = try crypto.transportCredentials().lan
+        let macLAN = LANTransport(deviceID: "mac", credentials: credentials, enableBonjour: false)
+        let phoneLAN = LANTransport(deviceID: "phone", credentials: credentials, enableBonjour: false, handoffClient: true)
+        let macStore = InMemoryClipStore()
+        let phoneStore = InMemoryClipStore()
+        let desktopMedia = MediaFileStore(baseDirectory: root.appendingPathComponent("mac"))
+        let mobileMedia = MediaFileStore(baseDirectory: root.appendingPathComponent("phone"))
+        let mac = SyncCoordinator(deviceID: "mac", deviceName: "Mac", store: macStore, mediaStore: desktopMedia,
+                                  crypto: crypto, lanTransport: macLAN)
+        let phone = SyncCoordinator(deviceID: "phone", deviceName: "iPhone", store: phoneStore, mediaStore: mobileMedia,
+                                    crypto: crypto, lanTransport: phoneLAN, automaticHistorySync: false)
+        await mac.setOnRemoteItemReceived { [weak mac] item, _ in await mac?.didApplyCopy(item) }
+        await mac.start()
+        await phone.start()
+        defer { Task { await phone.stop(); await mac.stop() } }
+        if v2 {
+            let port = try #require(await macLAN.listeningV2Port)
+            try await phoneLAN.connectV2(host: "127.0.0.1", port: port)
+        } else {
+            let port = try #require(await macLAN.listeningPort)
+            try await phoneLAN.connect(host: "127.0.0.1", port: port)
+        }
+        #expect(await !phoneLAN.handoffRoute().supportsMediaParts)
+        let bytes = Data(repeating: 41, count: 5 * LANMediaParts.partSize + 127)
+        let photo = ClipItem(kind: .image, payloadData: bytes, mediaMimeType: "image/png",
+                             originDeviceID: "mac", originDeviceName: "Mac")
+        _ = try await macStore.upsert(photo)
+        let received = try #require(await phone.pullLatestFromLAN())
+        #expect(received.payloadData == nil)
+        #expect(received.localMediaFileName.flatMap(mobileMedia.loadData(fileName:)) == bytes)
+        #expect(await phoneLAN.handoffRoute().supportsMediaParts)
+
+        var second = bytes
+        second[LANMediaParts.partSize] = 73
+        let image = ClipItem(kind: .image, payloadData: second, mediaMimeType: "image/png", originDeviceID: "phone",
+                             originDeviceName: "iPhone", copyTimestamp: HybridLogicalClock.makeTimestamp(date: Date(), deviceID: "phone"))
+        let receipt = try await phone.sendForHandoff(image, media: second, room: credentials.roomID)
+        #expect(receipt == .copied)
+        let saved = try #require(await macStore.item(id: image.id))
+        #expect(saved.localMediaFileName.flatMap(desktopMedia.loadData(fileName:)) == second)
+
+        var partial = ClipItem(kind: .image, payloadData: bytes, originDeviceID: "phone", originDeviceName: "iPhone")
+        partial.payloadData = nil
+        var message = try crypto.seal(item: partial, senderDeviceID: "phone")
+        message.lanOperation = .push
+        message.lanMedia = .attached
+        let route = await phoneLAN.handoffRoute()
+        try await LANMediaParts.send(bytes.prefix(LANMediaParts.partSize), for: message, crypto: crypto, over: phoneLAN, route: route)
+        try await phoneLAN.send(message, using: route)
+        // A subsequent correlated request is a barrier on this stream.
+        _ = await phone.requestLatestFromLAN()
+        #expect(await macStore.item(id: partial.id) == nil)
+    }
+
     @Test("End-to-end encrypted loopback sync between two SyncCoordinators completes in under 1 second")
     func endToEndEncryptedLoopbackSync() async throws {
         let sharedKey = SymmetricKey(size: .bits256)

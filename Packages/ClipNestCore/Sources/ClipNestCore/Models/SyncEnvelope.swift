@@ -27,6 +27,19 @@ public struct SyncEnvelope: Codable, Hashable, Sendable {
     public let sentAt: Date
     public let ciphertext: Data
     public var isBackfill: Bool?
+    /// Only interpreted on authenticated LAN connections. Older peers ignore the extra keys.
+    enum LANOperation: String, Codable, Sendable {
+        case latest, latestItem, empty, push, received, copied, mediaPart
+    }
+    enum LANMedia: String, Codable, Sendable {
+        case supported, attached
+    }
+    var lanOperation: LANOperation?
+    var replyTo: UUID?
+    var requestsOnly: Bool?
+    var lanMedia: LANMedia?
+    var mediaOffset: Int?
+    var newerThanCopy: String?
 
     public init(
         version: Int = SyncEnvelope.currentVersion,
@@ -54,6 +67,7 @@ public struct SyncEnvelope: Codable, Hashable, Sendable {
         case sentAt
         case ciphertext
         case isBackfill
+        case lanOperation, replyTo, requestsOnly, lanMedia, mediaOffset, newerThanCopy
     }
 
     public init(from decoder: Decoder) throws {
@@ -66,6 +80,12 @@ public struct SyncEnvelope: Codable, Hashable, Sendable {
         self.ciphertext = try container.decode(Data.self, forKey: .ciphertext)
         let decodedBackfill = try container.decodeIfPresent(Bool.self, forKey: .isBackfill)
         self.isBackfill = (decodedBackfill == true) ? true : nil
+        lanOperation = try container.decodeIfPresent(String.self, forKey: .lanOperation).flatMap(LANOperation.init(rawValue:))
+        replyTo = try container.decodeIfPresent(UUID.self, forKey: .replyTo)
+        requestsOnly = try container.decodeIfPresent(Bool.self, forKey: .requestsOnly)
+        lanMedia = try container.decodeIfPresent(String.self, forKey: .lanMedia).flatMap(LANMedia.init(rawValue:))
+        mediaOffset = try container.decodeIfPresent(Int.self, forKey: .mediaOffset)
+        newerThanCopy = try container.decodeIfPresent(String.self, forKey: .newerThanCopy)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -79,12 +99,18 @@ public struct SyncEnvelope: Codable, Hashable, Sendable {
         if isBackfill == true {
             try container.encode(true, forKey: .isBackfill)
         }
+        try container.encodeIfPresent(lanOperation, forKey: .lanOperation)
+        try container.encodeIfPresent(replyTo, forKey: .replyTo)
+        try container.encodeIfPresent(requestsOnly, forKey: .requestsOnly)
+        try container.encodeIfPresent(lanMedia, forKey: .lanMedia)
+        try container.encodeIfPresent(mediaOffset, forKey: .mediaOffset)
+        try container.encodeIfPresent(newerThanCopy, forKey: .newerThanCopy)
     }
 
     /// Lightweight LAN control envelope requesting peers on the same TLS-authenticated room
     /// to reply with their most recent clipboard items. Real AES-GCM payloads are always >= 28 bytes.
     public var isLANPullRequest: Bool {
-        ciphertext.isEmpty
+        ciphertext.isEmpty && (lanOperation == nil || lanOperation == .latest)
     }
 
     public static func lanPullRequest(roomID: String, senderDeviceID: String) -> SyncEnvelope {

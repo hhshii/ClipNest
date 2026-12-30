@@ -31,7 +31,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>剪存需要使用相机扫描配对二维码，以安全导入端到端加密同步密钥。</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>剪存需要访问局域网，以在 iPhone、iPad 与 Mac 之间毫秒级同步剪贴板。</string>
+	<string>剪存通过局域网发现已配对的设备，加密收发你复制的文字、链接和图片。</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

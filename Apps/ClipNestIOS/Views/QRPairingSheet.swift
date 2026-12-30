@@ -45,7 +45,8 @@ struct QRPairingSheet: View {
             .navigationTitle("二维码配对").navigationBarTitleDisplayMode(.inline)
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("关闭") { dismiss() } } }
             .sensoryFeedback(.success, trigger: scanSuccessTrigger).sensoryFeedback(.selection, trigger: selectionTrigger)
-            .task(id: pairingURI) {
+            .task(id: selectedMode == .show ? pairingURI : "") {
+                guard selectedMode == .show else { renderedQRImage = nil; return }
                 let uri = pairingURI.trimmingCharacters(in: .whitespacesAndNewlines)
                 let cg = await Task.detached(priority: .userInitiated) { QRPairingCodec.generateQRCodeImage(from: uri, scale: 12) }.value
                 if !Task.isCancelled { renderedQRImage = cg.map(UIImage.init(cgImage:)) }
@@ -65,7 +66,7 @@ struct QRPairingSheet: View {
                     Group {
                         if let renderedQRImage {
                             Image(uiImage: renderedQRImage).interpolation(.none).resizable().scaledToFit()
-                                .frame(width: 224, height: 224).accessibilityLabel("剪存设备配对二维码")
+                                .frame(width: 224, height: 224).privacySensitive().accessibilityLabel("剪存设备配对二维码")
                         } else {
                             VStack(spacing: 8) {
                                 Image(systemName: "qrcode").font(.system(size: 44, weight: .light)).foregroundStyle(.secondary)

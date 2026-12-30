@@ -1,10 +1,6 @@
 import Foundation
 
-/// Items an extension saved to shared history but could not deliver to any other device.
-///
-/// The keyboard has no sync transports and the share extension may be offline. Both write only to the
-/// local store, and the app would later skip that content as a duplicate, so they leave the item ID
-/// here for the app to broadcast the next time it is opened.
+/// Legacy extension entries. New handoffs store their event and pairing alongside the SQLite row.
 public struct PendingBroadcastQueue {
     public static let maxEntries = 20
     public static let lifetime: TimeInterval = 24 * 60 * 60

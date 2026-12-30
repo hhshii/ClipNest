@@ -379,6 +379,13 @@ public struct AppleSyncPreferences: Equatable, Sendable {
 
     public var normalizedRelayURL: URL? { RelayEndpoint.baseURL(from: relayURL) }
 
+    public func pairingURI(crypto: E2EECrypto, deviceName: String) -> String? {
+        guard let value = try? crypto.exportMasterKeyBase64(), let key = Data(base64Encoded: value) else { return nil }
+        let relay = relayEnabled ? normalizedRelayURL?.absoluteString : nil
+        let payload = QRPairingPayload(masterKey: key, relayURL: relay, deviceName: deviceName)
+        return try? QRPairingCodec.encode(payload)
+    }
+
     public var activeChannelsSummary: String {
         var names: [String] = []
         if lanEnabled { names.append(lanPreferPeerToPeer ? "局域网(仅P2P)" : "局域网") }
@@ -387,9 +394,9 @@ public struct AppleSyncPreferences: Equatable, Sendable {
         return names.isEmpty ? "仅本地模式" : names.joined(separator: " · ")
     }
 
-    public func relayClient(roomAuthToken: String?) -> RelayBlobClient? {
+    public func relayClient(roomAuthToken: String?, session: URLSession = RelayBlobClient.fastSession) -> RelayBlobClient? {
         guard relayEnabled, let url = normalizedRelayURL else { return nil }
-        return RelayBlobClient(relayBaseURL: url, roomAuthToken: roomAuthToken)
+        return RelayBlobClient(relayBaseURL: url, roomAuthToken: roomAuthToken, session: session)
     }
 
     public func makeCoordinator(deviceID: String, deviceName: String, store: any ClipStore, mediaStore: MediaFileStore, crypto: E2EECrypto) -> (SyncCoordinator, CloudKitTransport?) {

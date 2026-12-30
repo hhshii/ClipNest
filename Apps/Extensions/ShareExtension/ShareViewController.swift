@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
 import WidgetKit
 
 /// Share Extension for capturing text, URLs, images, and videos into the shared App Group store
-/// and publishing over enabled remote channels (云中继 + iCloud).
+/// and publishing over the user's enabled channels, including a temporary LAN connection.
 final class ShareViewController: UIViewController {
     private static let maxVideoBytes = 50 * 1024 * 1024
     private static let maxRelayImageBytes = 10 * 1024 * 1024
@@ -35,7 +35,8 @@ final class ShareViewController: UIViewController {
     }
 
     private struct ImagePayload {
-        let fullJPEG: Data
+        let data: Data
+        let fileName: String, mimeType: String
         let compactICloudJPEG, thumbnailJPEG: Data?
     }
 
@@ -55,15 +56,13 @@ final class ShareViewController: UIViewController {
         feedback.prepare()
         Task { [weak self] in
             guard let self else { return }
-            let started = ContinuousClock.now
             let outcome = await handleSharedItems()
-            let elapsed = started.duration(to: .now)
-            if elapsed < .milliseconds(180) { try? await Task.sleep(for: .milliseconds(180) - elapsed) }
             guard !Task.isCancelled else { return }
-            await MainActor.run { self.showResult(outcome) }
-            try? await Task.sleep(for: outcome.succeeded ? .milliseconds(880) : .milliseconds(1380))
+            showResult(outcome)
+            let duration: Duration = UIAccessibility.isVoiceOverRunning ? .seconds(2) : (outcome.succeeded ? .milliseconds(450) : .milliseconds(1350))
+            try? await Task.sleep(for: duration)
             guard !Task.isCancelled else { return }
-            await MainActor.run { self.dismissHUDAndComplete() }
+            dismissHUDAndComplete()
         }
     }
 
@@ -250,22 +249,26 @@ final class ShareViewController: UIViewController {
         let deviceName = UIDevice.current.name
         let deviceID = AppGroupConfig.loadOrCreateDeviceID()
         let prefs = AppleSyncPreferences.load(preferShared: true)
-        let blobClient = prefs.relayClient(roomAuthToken: try? crypto.deriveRoomAuthToken())
-        let cloudPolicy: ICloudCleanupPolicy? = prefs.cloudKitEnabled
-            ? ICloudCleanupPolicy.load(from: UserDefaults(suiteName: AppGroupConfig.appGroupID) ?? .standard, fallback: .standard)
-            : nil
-        let publisher = ExtensionClipPublisher(store: store, mediaStore: mediaStore, crypto: crypto, client: blobClient, cloudPolicy: cloudPolicy)
+        KeychainKeyProvider(synchronizable: true).invalidateCache()
+        guard let session = try? ClipboardHandoff(deviceID: deviceID, deviceName: deviceName, preferences: prefs,
+                                                  store: store, mediaStore: mediaStore, crypto: crypto) else {
+            return ShareOutcome(succeeded: false, title: "同步密钥暂不可用", subtitle: "请解锁设备后再试", symbol: "lock", tone: .orange)
+        }
+        await session.start()
+        let publisher = session.publisher
 
         var savedCount = 0
         var syncedChannels = Set<SyncChannelKind>()
-        var savedVideoWithoutRelay = false
+        var localOnly = 0
+        var videoNeedsNetwork = false
         var seenStrings = Set<String>()
 
         func record(_ channels: [SyncChannelKind]?, isVideo: Bool = false) {
             guard let channels else { return }
             savedCount += 1
             syncedChannels.formUnion(channels)
-            if isVideo && channels.isEmpty && blobClient == nil { savedVideoWithoutRelay = true }
+            if channels.isEmpty { localOnly += 1 }
+            if isVideo && channels.isEmpty && !prefs.relayEnabled && !prefs.lanEnabled { videoNeedsNetwork = true }
         }
 
         for item in extensionItems {
@@ -276,8 +279,8 @@ final class ShareViewController: UIViewController {
                     record(try? await publisher.saveAndPublish(clip, media: data), isVideo: true)
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier),
                           let p = await loadImagePayload(from: provider, needsCompactICloud: prefs.cloudKitEnabled) {
-                    let clip = ClipItem(kind: .image, thumbnailData: p.thumbnailJPEG, mediaFileName: "shared-image.jpg", mediaMimeType: "image/jpeg", mediaByteSize: p.fullJPEG.count, originDeviceID: deviceID, originDeviceName: deviceName, tags: ["image", "shared"])
-                    record(try? await publisher.saveAndPublish(clip, media: p.fullJPEG, compactImage: p.compactICloudJPEG))
+                    let clip = ClipItem(kind: .image, thumbnailData: p.thumbnailJPEG, mediaFileName: p.fileName, mediaMimeType: p.mimeType, mediaByteSize: p.data.count, originDeviceID: deviceID, originDeviceName: deviceName, tags: ["image", "shared"])
+                    record(try? await publisher.saveAndPublish(clip, media: p.data, compactImage: p.compactICloudJPEG))
                 } else if provider.hasItemConformingToTypeIdentifier(UTType.url.identifier),
                           let url = await loadWebURL(from: provider),
                           !ClipItem.isExcludedSecretText(url.absoluteString), seenStrings.insert(url.absoluteString).inserted {
@@ -294,14 +297,24 @@ final class ShareViewController: UIViewController {
             }
         }
 
+        await session.stop()
         guard savedCount > 0 else {
             return ShareOutcome(succeeded: false, title: "未保存新内容", subtitle: "内容可能已存在、受保护或暂不支持此格式", symbol: "exclamationmark.circle.fill", tone: .orange)
         }
         WidgetCenter.shared.reloadAllTimelines()
-        let names = [syncedChannels.contains(.relay) ? "云中继" : nil, syncedChannels.contains(.cloudKit) ? "iCloud" : nil].compactMap { $0 }
-        let subtitle = !names.isEmpty ? "已同步至 \(names.joined(separator: " · "))"
-            : (savedVideoWithoutRelay ? "已保存到本机（视频跨设备需开启云中继）" : "已保存到本机，打开剪存可继续同步")
-        return ShareOutcome(succeeded: true, title: savedCount > 1 ? "已存 \(savedCount) 项到剪存" : "已存到剪存", subtitle: subtitle, symbol: "checkmark.circle.fill", tone: .green)
+        let names = SyncChannelKind.allCases.filter(syncedChannels.contains).map(\.displayName)
+        let subtitle: String
+        if localOnly > 0 && localOnly < savedCount {
+            subtitle = "已发送 \(savedCount - localOnly) 项，其余 \(localOnly) 项保存在本机"
+        } else if !names.isEmpty {
+            subtitle = "已通过\(names.joined(separator: " · "))发送"
+        } else if videoNeedsNetwork {
+            subtitle = "视频已存到本机，跨设备发送需局域网或云中继"
+        } else {
+            subtitle = "内容已保存到本机"
+        }
+        return ShareOutcome(succeeded: true, title: savedCount > 1 ? "已存 \(savedCount) 项到剪存" : "已存到剪存",
+                            subtitle: subtitle, symbol: "checkmark.circle.fill", tone: .green)
     }
 
     // MARK: - Attachment Loaders (Low-Memory Safe)
@@ -339,6 +352,18 @@ final class ShareViewController: UIViewController {
 
     /// Downsamples via ImageIO so 48MP HEIC photos stay under the 120MB extension memory ceiling.
     private func loadImagePayload(from provider: NSItemProvider, needsCompactICloud: Bool) async -> ImagePayload? {
+        func original(_ data: Data) -> ImagePayload? {
+            guard let raw = ClipImageEncoding.originalImage(data, fileName: "shared-image", maxBytes: Self.maxRelayImageBytes) else { return nil }
+            return ImagePayload(data: raw.data, fileName: raw.fileName, mimeType: raw.mimeType,
+                                compactICloudJPEG: nil, thumbnailJPEG: raw.thumbnail)
+        }
+
+        func fromURL(_ url: URL) -> ImagePayload? {
+            if let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= Self.maxRelayImageBytes,
+               let data = try? Data(contentsOf: url, options: .mappedIfSafe), let image = original(data) { return image }
+            return fromSource(CGImageSourceCreateWithURL(url as CFURL, nil))
+        }
+
         func fromSource(_ src: CGImageSource?) -> ImagePayload? {
             guard let src else { return nil }
             return encodePayload(needsCompact: needsCompactICloud) { maxPixel in
@@ -347,21 +372,21 @@ final class ShareViewController: UIViewController {
         }
         if let copied = await copyFileRepresentation(from: provider, typeIdentifier: UTType.image.identifier) {
             defer { try? FileManager.default.removeItem(at: copied) }
-            if let p = fromSource(CGImageSourceCreateWithURL(copied as CFURL, nil)) { return p }
+            if let p = fromURL(copied) { return p }
         }
         if let loaded = try? await provider.loadItem(forTypeIdentifier: UTType.image.identifier) {
             if let url = loaded as? URL {
                 let accessed = url.startAccessingSecurityScopedResource()
                 defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                if let p = fromSource(CGImageSourceCreateWithURL(url as CFURL, nil)) { return p }
+                if let p = fromURL(url) { return p }
             }
-            if let data = loaded as? Data, let p = fromSource(CGImageSourceCreateWithData(data as CFData, nil)) { return p }
+            if let data = loaded as? Data, let p = original(data) ?? fromSource(CGImageSourceCreateWithData(data as CFData, nil)) { return p }
             if let image = loaded as? UIImage {
                 return encodePayload(needsCompact: needsCompactICloud) { ClipImageEncoding.resized(image, maxPixelSize: CGFloat($0)) }
             }
         }
         if let raw = await loadDataRepresentation(from: provider, typeIdentifier: UTType.image.identifier) {
-            return fromSource(CGImageSourceCreateWithData(raw as CFData, nil))
+            return original(raw) ?? fromSource(CGImageSourceCreateWithData(raw as CFData, nil))
         }
         return nil
     }
@@ -375,7 +400,7 @@ final class ShareViewController: UIViewController {
                 if let img = resize(dim), let data = compressedJPEG(img, maxBytes: Self.maxICloudImageBytes) { compact = data; break }
             }
         }
-        return ImagePayload(fullJPEG: fullJPEG, compactICloudJPEG: compact, thumbnailJPEG: thumb)
+        return ImagePayload(data: fullJPEG, fileName: "shared-image.jpg", mimeType: "image/jpeg", compactICloudJPEG: compact, thumbnailJPEG: thumb)
     }
 
     private func compressedJPEG(_ image: UIImage, maxBytes: Int) -> Data? {

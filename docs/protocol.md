@@ -142,6 +142,8 @@ All timestamps use **RFC 3339 / ISO-8601 UTC format** (`YYYY-MM-DDTHH:MM:SSZ`, w
 | `tags` | `string[]` | Yes | Classification/user tags (e.g. `["url"]`, `["code"]`, `["image"]`). Always serialized as a JSON array (`[]` when empty). |
 | `createdAt` | `string` (ISO-8601) | Yes | Creation timestamp |
 | `updatedAt` | `string` (ISO-8601) | Yes | Last-modified timestamp (LWW conflict resolution) |
+| `hlcTimestamp` | `string` | Optional | Hybrid logical clock for edits, including pin changes and deletion |
+| `copyTimestamp` | `string` | Optional | Last copy gesture in `13-digit-milliseconds-4-digit-hex-counter-deviceID` order. The device suffix identifies the copier, while the original author stays on the row. Older items fall back to `createdAt` and `originDeviceID`. |
 | `expiresAt` | `string` (ISO-8601) | Optional | Optional auto-expiry timestamp; items with `expiresAt <= now` MUST NOT be stored, synced, or displayed |
 
 ### 2.2 `ClipItem.computeHash`
@@ -162,6 +164,10 @@ contentHash = hex(SHA256(UTF8(kind) || UTF8(text if present) || payloadData if p
 | `roomID` | `string` | Yes | 48-char lowercase hex room identifier |
 | `senderDeviceID` | `string` | Yes | Sending device identifier (`^[a-zA-Z0-9._-]{1,128}$`) |
 | `sentAt` | `string` (ISO-8601) | Yes | Transmission timestamp |
+| `isBackfill` | `boolean` | Optional | Marks a history response or metadata update |
+| `lanOperation` | `string` | Optional | Authenticated LAN request, payload or receipt, described in §4.5 |
+| `replyTo` | `string` (UUID) | Optional | The LAN request's `messageID` |
+| `requestsOnly` | `boolean` | Optional | A short-lived caller requests replies on this connection and opts out of history broadcasts |
 | `ciphertext` | `string` (Base64) | Yes | Base64 of AES-256-GCM combined box (`12B nonce \|\| ct \|\| 16B tag`) encrypting the UTF-8 JSON `ClipItem` |
 
 ---
@@ -245,6 +251,7 @@ Base URL scheme is normalized `wss -> https`, `ws -> http`, with path/query/frag
   - `r=<lanRoomTag>` (required; 12-char lowercase hex derived via HKDF; never leaks `roomID`).
   - `v=2` (advertised by cross-platform peers such as Android, Windows/Go, and HarmonyOS whose primary SRV port speaks `CNL2` directly).
   - `x=<v2Port>` (advertised by Apple peers whose primary SRV port speaks legacy TLS 1.2 PSK for backward compatibility while `<v2Port>` speaks `CNL2` for cross-platform peers).
+  - `h=1` identifies a temporary return path advertised by a running shortcut if the first outbound connection is slow. The service name adds `-action-<nonce>`. The listener closes with the action.
 - Peers MUST ignore their own instance name and only initiate connections to peers whose TXT key `r` (case-insensitive) equals their own `lanRoomTag`.
 
 ### 4.2 Cross-Platform Transport Security: `CNL2` (LAN v2)
@@ -327,17 +334,34 @@ Over an authenticated LAN stream, each `SyncEnvelope` is framed as:
   - Go `lan.DefaultMaxFrameSize`: `20 MiB` (`20,971,520` bytes), configurable via codec options.
 - Receivers MUST verify `envelope.roomID` (case-insensitive) equals the local `roomID` and drop the connection on malformed headers, oversized frames, invalid JSON, or mismatched room IDs.
 
+### 4.5 Apple clipboard handoff
+
+These operations run only over authenticated LAN connections. Each reply returns on the requesting connection with a matching `replyTo`. The iPhone app and the extension can share a device identifier and still have distinct connections.
+
+- `latest` has empty ciphertext. The Mac checks the current pasteboard generation and looks up that exact copy event. It returns one encrypted `latestItem` with `isBackfill` set, or `empty` when the current content is unavailable, protected, or at/below the optional `newerThanCopy` threshold. An explicit empty reply ends the lookup. An explicit pull omits the threshold.
+- `push` carries an encrypted item. `received` acknowledges storage. `copied` acknowledges a successful local pasteboard write of the same copy event. A completed socket send alone establishes only transport delivery.
+- `empty`, `received` and `copied` carry empty ciphertext. A legacy empty-ciphertext request without an operation still asks for recent history. New clients also accept recent legacy history replies during a pending shortcut request.
+- The Bonjour TXT flag `os=mac` lets the transient client prefer available Macs. A temporary return service uses `h=1`. A connection marked `requestsOnly` accepts direct replies and is excluded from general broadcasts.
+- Native controls check the pasteboard generation before writing. The Shortcuts action returns content only when a retrieval succeeds. Shortcuts performs the final local copy. A subsequent invocation checks its clipboard input against the offered value, so an interrupted paste can be retried.
+
+#### 4.5.1 Image transfer
+
+Apple peers advertise support for image parts with the Bonjour TXT field `m=1` or `lanMedia=supported` on an authenticated request or reply. A sender uses the original inline format for peers without this capability. For negotiated handoff requests and replies, images over 256 KiB and up to 25 MiB can travel as consecutive `mediaPart` envelopes followed by the encrypted clip metadata.
+
+Each part carries the final message ID, the same optional `replyTo` and the starting byte offset in `mediaOffset`. The receiver accepts contiguous 256 KiB parts with a possibly shorter final part. The existing blob encryption authenticates each part with the blob ID `lan-image-v1:<lowercase message UUID>:<decimal offset>` and the room ID. At most three transfers may be pending for up to twelve seconds each.
+
+The final `push` or `latestItem` carries `lanMedia=attached`. Its encrypted clip supplies the original byte count and content hash. The receiver validates both before storing or presenting the image. A change to the Mac clipboard during a requested transfer causes an `empty` reply instead of the final clip.
+
 ---
 
 ## 5. Sync Routing, Deduplication & Safety Invariants
 
-1. **Self-Echo Suppression**: Drop any incoming envelope where `envelope.senderDeviceID == localDeviceID` OR decrypted `item.originDeviceID == localDeviceID`.
+1. **Self-Echo Suppression**: Reject envelopes sent by the local device. A row originally created here can return with a newer edit or an explicit copy by a paired peer.
 2. **Foreign Room Filtering**: Drop any incoming envelope whose `roomID` does not match local `roomID` (case-insensitive) silently before attempting decryption.
 3. **Secret & Expiry Filtering**: Reject outgoing and incoming items where `isExcludedSecretText(text)` is true or `expiresAt <= now`.
 4. **Local Media Path Injection Guard**: Strip `localMediaFileName` before sealing and upon receiving any remote item; validate local filenames to disallow `/`, `\`, `.`, `..`, and any path escaping `Media/`.
 5. **Media Integrity**: Verify `computeHash(kind, text, rawBytes) == item.contentHash` before writing inline or Relay-downloaded media to disk.
 6. **Idempotent Deduplication**:
-   - Same `id`: update only if `incoming.updatedAt > existing.updatedAt`, otherwise ignore duplicate (with special upgrade path: if a Relay blob pointer arrived first without `localMediaFileName`, a subsequent LAN inline payload with matching `(id, kind, contentHash)` attaches the file and cancels the pending blob download).
-   - Same `contentHash` as latest item: ignore duplicate.
-   - Same `(originDeviceID, contentHash)` within `5s` of `createdAt`: ignore duplicate.
-7. **Ordering & Retention**: Pinned items sort before unpinned items; within each group, sort by `createdAt` descending. Pruning removes expired items and trims unpinned items beyond `maxUnpinnedItems` (default `200`).
+   - Apple clients merge the edit clock and the copy clock independently for the same content. An inline payload can complete a matching Relay blob pointer and cancel its pending download.
+   - Within the 30-second duplicate window, identical content shares one canonical row. In the sequence A, B, A, the second copy of A advances the row's copy clock. Replays, OCR and pin changes retain the gesture order.
+7. **Ordering & Retention**: On Apple clients, history lists place pins first and sort by latest copy within each group. Handoff selects by copy order across all groups. Pruning removes expired items and trims unpinned items beyond `maxUnpinnedItems` (default `200`).

@@ -69,8 +69,8 @@ struct ClipTimeSection: Identifiable, Equatable {
     static func group(_ items: [ClipItem], calendar: Calendar = .current) -> [ClipTimeSection] {
         var today: [ClipItem] = [], yesterday: [ClipItem] = [], earlier: [ClipItem] = []
         for item in items {
-            if calendar.isDateInToday(item.createdAt) { today.append(item) }
-            else if calendar.isDateInYesterday(item.createdAt) { yesterday.append(item) }
+            if calendar.isDateInToday(item.copiedAt) { today.append(item) }
+            else if calendar.isDateInYesterday(item.copiedAt) { yesterday.append(item) }
             else { earlier.append(item) }
         }
         return [(.today, today), (.yesterday, yesterday), (.earlier, earlier)].compactMap { $1.isEmpty ? nil : ClipTimeSection(bucket: $0, items: $1) }

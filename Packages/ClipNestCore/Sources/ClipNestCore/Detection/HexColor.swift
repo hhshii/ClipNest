@@ -3,7 +3,7 @@ import Foundation
 /// sRGB color parsed from clipboard text such as `#F0A`, `#FF00AA`, or `#FF00AACC` (RGBA order).
 ///
 /// Accepts exactly the lengths `ContentClassifier` tags as `.color`, so every clip classified as a
-/// color can render a swatch in the app, the keyboard, and the widgets.
+/// color can render a swatch in the app and widgets.
 public struct HexColor: Equatable, Sendable {
     public let red: Double
     public let green: Double

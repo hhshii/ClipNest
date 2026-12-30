@@ -1,7 +1,6 @@
 import Foundation
 
-/// Maps a synced device's display name to an SF Symbol, shared by the apps and the keyboard so the
-/// same device always shows the same glyph.
+/// Uses a consistent SF Symbol for a device across apps and widgets.
 public enum ClipDeviceSymbol {
     public static let unknown = "laptopcomputer.and.iphone"
 

@@ -40,6 +40,11 @@ public struct KeychainKeyProvider: MutableMasterKeyProvider, Sendable {
 
     private var cacheKey: String { "\(service)|\(account)|\(accessGroup ?? "")|\(synchronizable)" }
 
+    /// Another process may have paired with a different room since the last invocation.
+    public func invalidateCache() {
+        _ = Self.cachedKeysLock.withLock { Self.cachedKeys.removeValue(forKey: cacheKey) }
+    }
+
     private func baseQuery(forAdd: Bool = false) -> [String: Any] {
         var q: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
@@ -231,6 +236,10 @@ public struct E2EECrypto: Sendable {
     }
 
     public func deriveRoomID() throws -> String { try derivedBundle().roomID }
+    func refreshedRoomID() throws -> String {
+        (keyProvider as? KeychainKeyProvider)?.invalidateCache()
+        return try deriveRoomID()
+    }
     public func deriveRoomAuthToken() throws -> String { try derivedBundle().roomAuthToken }
     public func lanRoomTag() -> String? { try? derivedBundle().lanRoomTag }
     public func roomFingerprint() -> String { (try? derivedBundle().roomFingerprint) ?? "KEY-ERR" }

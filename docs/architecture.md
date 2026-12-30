@@ -143,18 +143,14 @@ LAN 与 Relay 用 `SyncEnvelope` 传输加密条目。较大的中继媒体单�
 
 ## 5. 多端交互闭环
 
-### 5.1 桌面端 → 移动端（告别 Handoff 转圈）
+### 5.1 桌面端 → 移动端
 1. macOS 菜单栏（或 Windows 托盘）常驻后台监听剪贴板变更，自动过滤密码管理器与系统隐藏内容，并支持 macOS 原生 `SMAppService` 开机自启与全通道 Pull-All。
 2. 监听器检测到变化后，通过已启用的 LAN / Relay / iCloud KVS 通道实时推送。
-3. iPhone / iPad 端通过任意入口秒取：
-   - **主 App（Hero 最新卡片 / iPad 分栏侧边栏）**：打开即可一键复制、预览图片/视频，或使用 **Big Bang 大爆炸分词**按词/URL 结构滑动选取片段。
-   - **主屏幕小组件 / 控制中心 / App Intents**：一键拉取并写回系统剪贴板（支持 `localOnly` 与 `expirationDate` 安全选项）。
+3. iPhone / iPad 控制中心的「从 Mac 取回」通过 `SmartHandoffIntent` 请求当前复制事件，写入前再次核对本机剪贴板版本。「智能接力」在两端都有新复制时保留双方内容。主 App 和小组件继续提供历史记录与指定条目复制。
+4. 系统快捷指令通过 `ClipboardHandoffIntent` 接收输入。iOS 27 使用独立 App Intents 扩展。仅当动作返回有效内容时，快捷指令才将结果写入本机剪贴板。
 
-### 5.2 移动端 → 桌面端与跨平台（比 Handoff 更稳更快）
-1. iPhone / iPad 上通过以下任意方式触发收录并推送：
-   - **操作按钮（Action Button）/ 轻点背面（Back Tap）/ 控制中心**（调用 `SaveClipboardIntent` / `PullLatestClipIntent`）；
-   - **系统分享菜单（`ClipNestShare`）**（文字、链接、图片、视频、文件，支持 iCloud KVS 与 HUD 反馈）；
-   - **主 App 的 `PasteButton`**（免系统权限弹窗）或前台自动读取（开启系统「允许粘贴」后）。
+### 5.2 移动端 → 桌面端与跨平台
+1. iPhone / iPad 可通过控制中心、操作按钮、系统快捷指令、分享扩展和主 App 发送内容。控制中心直接读取本机剪贴板需要「从其他 App 粘贴」授权。按 App 切换触发的个人自动化由用户在快捷指令中配置。
 2. Android 与 HarmonyOS NEXT 端分别通过前台同步服务 / 快捷设置磁贴 / 系统分享以及官方 `PasteButton` 安全组件 / 系统分享收发同一套 E2EE v1 协议。
 3. macOS / Windows 端在后台收到后直接写入系统剪贴板，按 `Cmd+V` / `Ctrl+V` 即可粘贴。
 
@@ -193,6 +189,7 @@ ClipNest/
 │   ├── ClipNestMac/                 # macOS 菜单栏 App (Target: ClipNestMac)
 │   ├── ClipNestIOS/                 # iOS / iPadOS 主 App + App Intents (Target: ClipNestIOS)
 │   ├── Extensions/
+│   │   ├── IntentsExtension/        # 快捷指令后台动作 (Target: ClipNestActions)
 │   │   ├── ShareExtension/          # iOS 系统分享扩展 (Target: ClipNestShare)
 │   │   └── WidgetsExtension/        # 主屏幕小组件与控制中心控件 (Target: ClipNestWidgets)
 │   ├── ClipNestDesktop/             # Windows 桌面端（纯 Go MyGo + Vite/React）
@@ -213,5 +210,5 @@ ClipNest/
 
 - **核心协议与安全（已完成）**：`ClipNestCore` 与 `ClipNestCoreGo`、Android、HarmonyOS 共享 E2EE v1 协议与 `docs/test-vectors.json` 测试向量；覆盖 PBKDF2-HMAC-SHA256、HKDF-SHA256、AES-256-GCM 与多通道幂等去重。
 - **三层同步通道（已完成）**：LAN（Bonjour + TLS 1.2 PSK）、自托管 Cloudflare Workers + Durable Objects 中继（含 SQLite/R2 加密媒体分流与离线热缓存），以及 Apple 端 E2EE iCloud KVS 实时同步 + CloudKit 归档/媒体 + 可配置自动清理。
-- **五端原生客户端（已完成）**：macOS（`ClipNestMac`）、iOS / iPadOS（`ClipNestIOS` + `ClipNestShare` + `ClipNestWidgets`，含 Hero 卡片、iPad 分栏与 Big Bang 分词）、Windows（`ClipNestDesktop`）、Android（`ClipNestAndroid`）与 HarmonyOS NEXT（`ClipNestHarmony`）。
+- **五端原生客户端（已完成）**：macOS（`ClipNestMac`）、iOS / iPadOS（`ClipNestIOS` + `ClipNestShare` + `ClipNestWidgets` + `ClipNestActions`，含 Hero 卡片、iPad 分栏与 Big Bang 分词）、Windows（`ClipNestDesktop`）、Android（`ClipNestAndroid`）与 HarmonyOS NEXT（`ClipNestHarmony`）。
 - **持续优化方向**：跨端体验打磨、媒体传输性能与本机回环基准优化、隐私保护与离线能力增强。

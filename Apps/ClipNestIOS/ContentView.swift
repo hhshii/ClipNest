@@ -24,7 +24,12 @@ struct ContentView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var viewModel = IOSClipViewModel()
-    @State private var showingSettings = false
+    private enum SettingsRoute: String, Identifiable {
+        case settings, handoff
+        var id: String { rawValue }
+    }
+
+    @State private var settingsRoute: SettingsRoute?
     @State private var showingPhotoPicker = false
     @State private var showingArchive = false
     @State private var pickedPhotos: [PhotosPickerItem] = []
@@ -91,8 +96,9 @@ struct ContentView: View {
             TextBigBangSheet(item: item) { viewModel.copyBigBangText($0, from: item, isFullCopy: $1) }
                 .presentationDetents([.large]).presentationDragIndicator(.visible).presentationCornerRadius(28)
         }
-        .sheet(isPresented: $showingSettings) {
+        .sheet(item: $settingsRoute) { route in
             IOSSyncSettingsSheet(
+                showHandoffImmediately: route == .handoff,
                 initialPreferences: viewModel.syncPreferences, runtimeStatus: viewModel.runtimeStatus,
                 iCloudDiagnostics: viewModel.iCloudDiagnostics, roomFingerprint: viewModel.roomFingerprint, pairingURI: viewModel.makePairingURI(),
                 onCopyFingerprint: { viewModel.copyRoomFingerprint() }, onCopyDiagnostics: { viewModel.copyICloudDiagnostics() },
@@ -141,7 +147,7 @@ struct ContentView: View {
                 syncPreferences: viewModel.syncPreferences, runtimeStatus: viewModel.runtimeStatus, iCloudDiagnostics: viewModel.iCloudDiagnostics,
                 isAnyChannelConnected: viewModel.isAnySyncChannelConnected, liveStatusTitle: viewModel.liveStatusTitle,
                 roomFingerprint: viewModel.roomFingerprint, keyMismatchWarning: viewModel.keyMismatchWarning,
-                onCopyFingerprint: { viewModel.copyRoomFingerprint() }, onOpenSettings: { showingSettings = true }
+                onCopyFingerprint: { viewModel.copyRoomFingerprint() }, onOpenSettings: { settingsRoute = .settings }
             ).navigationSplitViewColumnWidth(min: 220, ideal: 250)
         } detail: {
             NavigationStack {
@@ -231,7 +237,7 @@ struct ContentView: View {
                         }.buttonStyle(ScalePressButtonStyle(pressedScale: 0.90)).adaptiveGlassCircle(interactive: true)
                             .accessibilityLabel(isSearchExpanded ? "关闭搜索" : "搜索剪贴板")
 
-                        Button { showingSettings = true } label: {
+                        Button { settingsRoute = .settings } label: {
                             Image(systemName: "gearshape").font(.body.weight(.medium)).foregroundStyle(.primary)
                                 .frame(width: ClipMetrics.minTouchTarget, height: ClipMetrics.minTouchTarget).contentShape(Circle())
                         }.buttonStyle(ScalePressButtonStyle(pressedScale: 0.90)).adaptiveGlassCircle(interactive: true)
@@ -274,7 +280,7 @@ struct ContentView: View {
     }
 
     private var keyMismatchCard: some View {
-        Button { showingSettings = true } label: {
+        Button { settingsRoute = .settings } label: {
             HStack(spacing: 10) {
                 Image(systemName: "exclamationmark.triangle.fill").font(.headline).foregroundStyle(.orange)
                     .symbolEffect(.pulse, options: .repeating, isActive: !reduceMotion)
@@ -311,8 +317,14 @@ struct ContentView: View {
                     ContentUnavailableView("暂无\(viewModel.selectedCategory.rawValue)记录", systemImage: viewModel.selectedCategory.systemImage,
                                            description: Text("切换分类或从其他设备复制内容后会显示在这里。"))
                 } else {
-                    ContentUnavailableView("剪贴板为空", systemImage: "doc.on.clipboard",
-                                           description: Text("在 Mac 或其他设备复制内容后会自动出现在这里，也可以点击底部「推送」或「拉取」。"))
+                    ContentUnavailableView {
+                        Label("还没有复制记录", systemImage: "doc.on.clipboard")
+                    } description: {
+                        Text("设置快捷接力，在常用 App 里就能和 Mac 互相复制。")
+                    } actions: {
+                        Button("设置快捷接力") { settingsRoute = .handoff }
+                            .buttonStyle(.borderedProminent)
+                    }
                 }
             }.id(emptyStateID).transition(ClipTransition.softScale(reduceMotion: reduceMotion))
         }.padding(.vertical, 32).clipAnim(ClipMotion.fluid, reduceMotion, value: emptyStateID)

@@ -4,6 +4,22 @@ import Testing
 
 @Suite("MediaFileStore orphan cleanup")
 struct MediaFileStoreTests {
+    @Test("Media remains readable across directory alias normalization and rejects symbolic links")
+    func mediaPathAliases() throws {
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+            .appendingPathComponent("clipnest-alias-\(UUID().uuidString)", isDirectory: true)
+        let store = MediaFileStore(baseDirectory: root.appendingPathComponent("Media", isDirectory: true))
+        defer { try? FileManager.default.removeItem(at: root) }
+        let data = Data([1, 2, 3])
+        let name = try store.save(data: data, id: UUID(), fileExtension: "png")
+        #expect(store.loadData(fileName: name) == data)
+        let link = store.baseDirectory.appendingPathComponent("alias.png")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: store.fileURL(for: name))
+        #expect(store.validatedURL(for: "alias.png") == nil)
+        #expect(store.validatedURL(for: "../escape") == nil)
+        #expect(store.validatedURL(for: "text\0.png") == nil)
+    }
+
     private func makeStore() -> MediaFileStore {
         MediaFileStore(
             baseDirectory: FileManager.default.temporaryDirectory

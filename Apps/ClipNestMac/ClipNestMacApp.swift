@@ -188,14 +188,14 @@ private enum MacRowDisplayMetaCache {
 
     static func meta(for item: ClipItem) -> MacClipRowDisplayMeta {
         let cal = Calendar.current
-        let k = Key(id: item.id, hash: item.contentHash, sec: Int(item.createdAt.timeIntervalSince1970),
+        let k = Key(id: item.id, hash: item.contentHash, sec: Int(item.copiedAt.timeIntervalSince1970),
                     size: item.mediaByteSize ?? 0, textLen: item.text?.utf8.count ?? 0,
-                    isToday: cal.isDateInToday(item.createdAt), isYesterday: cal.isDateInYesterday(item.createdAt))
+                    isToday: cal.isDateInToday(item.copiedAt), isYesterday: cal.isDateInYesterday(item.copiedAt))
         if let hit = cache[k] { return hit }
-        let time = timeFmt.string(from: item.createdAt)
+        let time = timeFmt.string(from: item.copiedAt)
         let computed = MacClipRowDisplayMeta(
             previewText: item.previewSnippet(maxLength: 200),
-            timeText: k.isToday ? time : (k.isYesterday ? "昨天 \(time)" : dateFmt.string(from: item.createdAt)),
+            timeText: k.isToday ? time : (k.isYesterday ? "昨天 \(time)" : dateFmt.string(from: item.copiedAt)),
             parsedColor: item.kind == .color ? item.text.flatMap(HexColor.init(hexString:)) : nil
         )
         if cache.count > 512 { cache.removeAll(keepingCapacity: true) }
@@ -307,13 +307,22 @@ private final class MacLifecycleBag: @unchecked Sendable {
 final class MacAppViewModel {
     private enum ResetKey { case copiedRow, copiedTarget, inlineFeedback, statusTone, remotePulse, networkReconnect, syncKeyExpiry }
 
+    private struct PendingMediaWrite {
+        let id: UUID
+        let stamp: String
+        let changeCount: Int
+        let manual: Bool
+    }
+
     private struct RuntimeState {
         var searchTextByID: [UUID: String] = [:], copiedRowSlots: [UUID: MacRowCopiedSlot] = [:]
         var recentlyCopiedItemID: UUID?, coordinatorGeneration: UInt64 = 0
         var restartTask: Task<Void, Never>?, statusPollTask: Task<Void, Never>?, periodicICloudPullTask: Task<Void, Never>?
         var resetTasks: [ResetKey: Task<Void, Never>] = [:]
         var lastLocalUserCopyAt: Date?, isManualPullInProgress = false, manualPullImportedItems: [ClipItem] = []
-        var pendingManualPullMediaItemID: UUID?, pendingAutoWriteMediaSourceByItemID: [UUID: SyncReceiveSource] = [:]
+        var pendingMediaWrite: PendingMediaWrite?
+        var lastAppliedCopy: String?
+        var historySelection: UUID?
         var lastNetworkPathSignature: NetworkPathSignature?, syncKeyPasteboardExport: (changeCount: Int, identifier: Data)?
     }
 
@@ -341,6 +350,7 @@ final class MacAppViewModel {
     var runtimeStatus = SyncRuntimeStatus(lanConnected: false, relayConnected: false, cloudKitAvailable: false)
     var iCloudDiagnostics = ICloudDiagnostics()
     var keyMismatchWarning = false
+    private(set) var automaticReadDenied = false
     var copiedTarget: MacCopiedTarget?
     var inlineSettingsFeedback: MacInlineFeedback?
     var isApplyingPassphrase = false
@@ -392,6 +402,7 @@ final class MacAppViewModel {
         startNetworkMonitor(); registerObservers(); bindMonitorCallbacks()
         Task {
             await reload()
+            rt.lastAppliedCopy = try? await store.newestItems(limit: 1).first?.copyOrder
             if isMonitoring { monitor.start() }
             await startCurrentCoordinator(); await reload(); await refreshRuntimeStatus(); startStatusPolling()
         }
@@ -416,17 +427,21 @@ final class MacAppViewModel {
         rt.resetTasks.values.forEach { $0.cancel() }; rt.resetTasks.removeAll(); lifecycle.tearDown()
     }
     private func bindMonitorCallbacks() {
-        monitor.onLocalCopy = { [weak self] text, force in
-            self?.handleLocalCapture(mediaPrefix: nil, progress: nil, failurePrefix: "同步失败", label: "text") { try await $0.captureLocalText(text, forceBroadcast: force) }
-        }
-        monitor.onLocalImageCopy = { [weak self] m, force in
-            self?.handleLocalCapture(mediaPrefix: "图片", progress: "正在同步图片…", failurePrefix: "图片同步失败", label: "image (\(m.data.count) B)") {
-                try await $0.captureLocalImage(m.data, thumbnailData: m.thumbnailData, fileName: m.fileName, mimeType: m.mimeType, forceBroadcast: force)
+        // A new pasteboard generation is an explicit gesture, including another copy of the same text.
+        // The monitor already excludes our writes and remote clipboard markers.
+        monitor.onLocalCopy = { [weak self] text, _ in
+            self?.handleLocalCapture(mediaPrefix: nil, progress: nil, failurePrefix: "同步失败", label: "text") {
+                try await $0.captureLocalText(text, forceBroadcast: true, onStored: $1)
             }
         }
-        monitor.onLocalVideoCopy = { [weak self] m, force in
+        monitor.onLocalImageCopy = { [weak self] m, _ in
+            self?.handleLocalCapture(mediaPrefix: "图片", progress: "正在同步图片…", failurePrefix: "图片同步失败", label: "image (\(m.data.count) B)") {
+                try await $0.captureLocalImage(m.data, thumbnailData: m.thumbnailData, fileName: m.fileName, mimeType: m.mimeType, forceBroadcast: true, onStored: $1)
+            }
+        }
+        monitor.onLocalVideoCopy = { [weak self] m, _ in
             self?.handleLocalCapture(mediaPrefix: "视频", progress: "正在加密同步视频（\(m.fileName)）…", failurePrefix: "视频同步失败", label: "video (\(m.data.count) B)") {
-                try await $0.captureLocalVideo(m.data, thumbnailData: m.thumbnailData, fileName: m.fileName, mimeType: m.mimeType, forceBroadcast: force)
+                try await $0.captureLocalVideo(m.data, thumbnailData: m.thumbnailData, fileName: m.fileName, mimeType: m.mimeType, forceBroadcast: true, onStored: $1)
             }
         }
         monitor.onManualCaptureFailed = { [weak self] in self?.setStatus($0, tone: .warning) }
@@ -434,31 +449,49 @@ final class MacAppViewModel {
 
     private func handleLocalCapture(
         mediaPrefix: String?, progress: String?, failurePrefix: String, label: String,
-        capture: @escaping (SyncCoordinator) async throws -> SyncDeliveryReport
+        capture: @escaping (SyncCoordinator, @escaping SyncCoordinator.LocalSaveHandler) async throws -> SyncDeliveryReport
     ) {
-        let capturedAt = Date()
-        Task { @MainActor in
+        let token = monitor.generation
+        let coord = coordinator
+        rt.lastLocalUserCopyAt = Date()
+        rt.pendingMediaWrite = nil
+        rt.historySelection = nil
+        let stored: SyncCoordinator.LocalSaveHandler = { [weak self] item in
+            await self?.localCaptureSaved(item, token: token)
+        }
+        Task {
+            defer {
+                if monitor.isCurrent(token), monitor.captureInProgress {
+                    monitor.finishCapture(token, stamp: nil)
+                }
+            }
             if let progress { setStatus(progress, tone: .progress) }
             do {
-                let report = try await capture(coordinator)
-                activeLocalPasteboardHash = report.item.contentHash
-                if report.item.originDeviceID != deviceID {
-                    syncLogger.debug("Suppressed echoed remote \(label, privacy: .public) on local pasteboard")
-                    await reload(); return
-                }
-                rt.lastLocalUserCopyAt = max(rt.lastLocalUserCopyAt ?? capturedAt, capturedAt)
-                await refreshRuntimeStatus()
+                let report = try await capture(coord, stored)
+                guard coord === coordinator, monitor.isCurrent(token) else { await reload(); return }
+                if monitor.captureInProgress { localCaptureSaved(report.item, token: token) }
+                guard report.item.copiedByDeviceID == deviceID else { await reload(); return }
                 let delivered = !report.realtimeChannelsUsed.isEmpty || report.archivedToCloudKit
                 setStatus(deliveryStatusText(for: report, mediaPrefix: mediaPrefix),
                           tone: delivered ? .success : (report.cloudError != nil ? .warning : .neutral), autoResetSuccess: delivered)
-                if delivered { syncLogger.info("Synced local \(label, privacy: .public) (room=\(self.roomFingerprint, privacy: .private))") }
-                else { syncLogger.warning("Saved local \(label, privacy: .public) locally only (room=\(self.roomFingerprint, privacy: .private))") }
+                await refreshRuntimeStatus()
             } catch {
+                guard coord === coordinator, monitor.isCurrent(token) else { return }
                 setStatus("\(failurePrefix)：\(error.localizedDescription)", tone: .warning)
-                syncLogger.error("Failed to capture/sync local \(label, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                syncLogger.error("Failed to capture/sync local \(label, privacy: .public): \(error.localizedDescription, privacy: .private)")
             }
             await reload()
         }
+    }
+
+    private func localCaptureSaved(_ item: ClipItem, token: UInt64) {
+        // Reconnecting changes the coordinator, but a committed copy is still
+        // valid in the shared store. Re-pairing invalidates the monitor token.
+        guard monitor.isCurrent(token) else { return }
+        let valid = !item.isDeleted && item.canUseContent() && item.copiedByDeviceID == deviceID
+        monitor.finishCapture(token, stamp: valid ? item.copyTimestamp : nil)
+        activeLocalPasteboardHash = item.contentHash
+        Task { await reload() }
     }
 
     // MARK: - Network Reconnect & Push
@@ -690,8 +723,8 @@ final class MacAppViewModel {
         guard !isPulling else { return }
         guard hasAnySyncChannelEnabled else { setStatus("当前为仅本地模式，请先开启至少一种同步方式", tone: .warning); return }
         Task {
-            let startedAt = ContinuousClock.now
-            rt.isManualPullInProgress = true; rt.manualPullImportedItems.removeAll(keepingCapacity: true); rt.pendingManualPullMediaItemID = nil
+            let pasteboardCount = monitor.changeCount
+            rt.isManualPullInProgress = true; rt.manualPullImportedItems.removeAll(keepingCapacity: true); rt.pendingMediaWrite = nil
             MacClipMotion.run(.snappy) { isPulling = true }
             defer {
                 rt.isManualPullInProgress = false; rt.manualPullImportedItems.removeAll(keepingCapacity: false)
@@ -700,7 +733,7 @@ final class MacAppViewModel {
             setStatus("正在拉取最新内容…", tone: .progress)
             await rt.restartTask?.value
 
-            let beforeIDs = Set(items.map(\.id)), beforeUpdated = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.updatedAt) })
+            let beforeCopies = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0.copyOrder) })
             let coord = coordinator, ck = cloudKitTransport, relayBase = prefs.normalizedRelayURL
             let roomAuth = try? crypto.deriveRoomAuthToken(), roomID = try? crypto.deriveRoomID(), expectedRoom = roomID?.lowercased()
             let (doLAN, doRelay, doCloud, myID) = (lanEnabled, relayEnabled, cloudKitEnabled, deviceID)
@@ -725,31 +758,25 @@ final class MacAppViewModel {
             await reload(); await refreshRuntimeStatus()
 
             let itemsByID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
-            let updatedVisible = items.filter { item in !beforeIDs.contains(item.id) || (beforeUpdated[item.id].map { item.updatedAt > $0 } ?? false) }
+            let updatedVisible = items.filter { beforeCopies[$0.id] != $0.copyOrder }
             var remoteByID: [UUID: ClipItem] = [:]
             for c in relayImported + cloudImported + rt.manualPullImportedItems + updatedVisible {
                 let r = itemsByID[c.id] ?? c
-                if !r.isDeleted, r.canUseContent(), r.originDeviceID != myID { remoteByID[r.id] = r }
+                if !r.isDeleted, r.canUseContent(), r.copiedByDeviceID != myID { remoteByID[r.id] = r }
             }
             let importedRemote = Array(remoteByID.values)
 
             var wroteLatest = false
-            if let newest = importedRemote.max(by: { $0.createdAt < $1.createdAt }),
-               shouldAutoWriteRemoteItemToPasteboard(newest, source: .backfill, forceManualPull: true) {
-                if (newest.kind == .image || newest.kind == .video), newest.localMediaFileName == nil {
-                    rt.pendingManualPullMediaItemID = newest.id; rt.pendingAutoWriteMediaSourceByItemID[newest.id] = .backfill
-                } else { wroteLatest = await writeRemoteItemToPasteboard(newest) }
+            if coord === coordinator, let newest = importedRemote.max(by: ClipItem.copiedEarlier) {
+                wroteLatest = await applyRemoteCopy(newest, manual: true, expectedChangeCount: pasteboardCount)
             }
-
-            let elapsed = ContinuousClock.now - startedAt
-            if elapsed < .milliseconds(260) { try? await Task.sleep(for: .milliseconds(260) - elapsed) }
 
             let imported = max(lanImported, importedRemote.count)
             if imported > 0 {
                 let names = Set(importedRemote.map { $0.originDeviceName.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }).sorted()
                 let src = names.count == 1 ? "（来自 \(names[0])）" : (names.count > 1 ? "（来自 \(names.count) 台设备）" : "")
                 if wroteLatest { setStatus("已拉取 \(imported) 条\(src) · 最新 1 条已写入剪贴板", tone: .success, autoResetSuccess: true) }
-                else if rt.pendingManualPullMediaItemID != nil { setStatus("已拉取 \(imported) 条\(src) · 最新媒体下载中", tone: .progress) }
+                else if rt.pendingMediaWrite?.manual == true { setStatus("已拉取 \(imported) 条\(src) · 最新媒体下载中", tone: .progress) }
                 else { setStatus("已同步 \(imported) 条历史记录\(src)", tone: .success, autoResetSuccess: true) }
             } else if rf.otherRoom + cf.otherRoom > 0 {
                 setStatus("发现其他设备记录，但房间指纹不一致（本机 \(roomFingerprint)）", tone: .warning)
@@ -920,6 +947,11 @@ final class MacAppViewModel {
 
     // MARK: - Pairing Key & Passphrase
 
+    func makePairingCode() async -> CGImage? {
+        guard let uri = prefs.pairingURI(crypto: crypto, deviceName: deviceName) else { return nil }
+        return await Task.detached(priority: .userInitiated) { QRPairingCodec.generateQRCodeImage(from: uri) }.value
+    }
+
     func copySyncKeyToPasteboard() {
         guard let keyBase64 = try? crypto.exportMasterKeyBase64() else { notify("导出同步密钥失败", tone: .warning); return }
         let item = NSPasteboardItem(), id = Data(UUID().uuidString.utf8)
@@ -941,6 +973,9 @@ final class MacAppViewModel {
         pb.clearContents(); monitor.markCurrentPasteboardHandled()
     }
     private func finishKeyUpdate(statusPrefix: String, feedbackPrefix: String, symbol: String, clearPassphrase: Bool = false) {
+        monitor.markCurrentPasteboardHandled()
+        rt.pendingMediaWrite = nil
+        rt.lastAppliedCopy = nil
         CloudKitTransport.clearStoredChangeToken()
         let nextFP = crypto.roomFingerprint()
         MacClipMotion.run(.snappy) { if clearPassphrase { passphraseInput = "" }; roomFingerprint = nextFP; keyMismatchWarning = false }
@@ -1000,31 +1035,58 @@ final class MacAppViewModel {
     }
     func toggleMonitoring() { setAutoSyncLocalCopies(!isMonitoring) }
     func captureCurrentPasteboardManually() {
-        if !monitor.captureCurrentPasteboardNow() { setStatus("当前剪贴板没有可同步的内容", tone: .neutral) }
+        guard !monitor.captureCurrentPasteboardNow() else { return }
+        if monitor.automaticReadDenied {
+            setStatus("请在系统设置中允许剪存访问剪贴板，再重新复制", tone: .warning)
+        } else { setStatus("当前剪贴板没有可同步的内容", tone: .neutral) }
     }
-    private func loadImageOffMainThread(at url: URL) async -> NSImage? {
-        await Task.detached(priority: .userInitiated) { try? Data(contentsOf: url) }.value.flatMap(NSImage.init(data:))
+    private func loadImageOffMainThread(at url: URL) async -> Data? {
+        await Task.detached(priority: .userInitiated) { try? Data(contentsOf: url, options: .mappedIfSafe) }.value
     }
     private func recordLocalCopyFeedback(_ item: ClipItem, message: String) {
-        rt.lastLocalUserCopyAt = Date(); activeLocalPasteboardHash = item.contentHash
-        markRecentlyCopiedItem(item.id); setStatus(message, tone: .success, autoResetSuccess: true)
-    }
-    func copyToPasteboard(_ item: ClipItem) {
-        guard item.canUseContent() else { return }
+        rt.lastLocalUserCopyAt = Date()
+        rt.pendingMediaWrite = nil
+        activeLocalPasteboardHash = item.contentHash
+        markRecentlyCopiedItem(item.id)
+        setStatus(message, tone: .success, autoResetSuccess: true)
+        guard isMonitoring else { return }
+        monitor.beginHistoryCopy()
+        let token = monitor.generation
         let coord = coordinator
+        Task { [weak self] in
+            let report = try? await coord.recopyStoredItem(id: item.id) { [weak self] stored in
+                await self?.localCaptureSaved(stored, token: token)
+            }
+            if report == nil { self?.monitor.finishCapture(token, stamp: nil) }
+        }
+    }
+
+    func copyToPasteboard(_ item: ClipItem) {
+        guard !item.isDeleted, item.canUseContent() else { return }
+        let coord = coordinator
+        let count = monitor.changeCount
+        rt.historySelection = item.id
         if item.kind == .image || item.kind == .video {
             Task {
-                guard let url = await coord.ensureLocalMediaURL(for: item), item.canUseContent() else { setStatus("媒体仍在下载中，请稍候", tone: .warning); return }
-                let image = item.kind == .image ? await loadImageOffMainThread(at: url) : nil
-                guard item.canUseContent() else { return }
-                await coord.suppressLocalEcho(for: item); monitor.writeMediaLocally(image: image, fileURL: url)
-                recordLocalCopyFeedback(item, message: image != nil ? "已复制图片到本机剪贴板" : "已复制视频文件到本机剪贴板，可直接 Cmd+V 粘贴")
+                guard let url = await coord.ensureLocalMediaURL(for: item) else {
+                    if rt.historySelection == item.id { setStatus("媒体仍在下载中，请稍候", tone: .warning) }
+                    return
+                }
+                let imageData = item.kind == .image ? await loadImageOffMainThread(at: url) : nil
+                guard let current = try? await store.item(id: item.id, includeDeleted: false),
+                      current.contentHash == item.contentHash, current.canUseContent(), coord === coordinator,
+                      rt.historySelection == item.id, monitor.changeCount == count else { return }
+                guard (item.kind == .video || imageData != nil), monitor.writeMediaLocally(imageData: imageData, fileURL: url) else {
+                    setStatus("未能复制媒体，请重试", tone: .warning)
+                    return
+                }
+                recordLocalCopyFeedback(item, message: imageData != nil ? "已复制图片到本机剪贴板" : "已复制视频文件到本机剪贴板，可直接 Cmd+V 粘贴")
             }
             return
         }
         guard let text = item.text else { return }
-        Task { await coord.suppressLocalEcho(for: item) }
-        monitor.writeTextLocally(text); recordLocalCopyFeedback(item, message: "已复制到本机剪贴板")
+        guard monitor.writeTextLocally(text) else { setStatus("未能写入剪贴板，请重试", tone: .warning); return }
+        recordLocalCopyFeedback(item, message: "已复制到本机剪贴板")
     }
     func revealMediaInFinder(_ item: ClipItem) {
         guard item.canUseContent() else { return }
@@ -1037,7 +1099,7 @@ final class MacAppViewModel {
         guard item.canUseContent(), let idx = items.firstIndex(where: { $0.id == item.id }) else { return }
         var next = items; next[idx].isPinned.toggle(); next[idx].updatedAt = Date()
         let pinned = next[idx].isPinned
-        next.sort { $0.isPinned != $1.isPinned ? $0.isPinned : $0.createdAt > $1.createdAt }
+        next.sort { $0.isPinned != $1.isPinned ? $0.isPinned : ClipItem.copiedEarlier($1, $0) }
         MacClipMotion.run(.reorder) { items = next }
         setStatus(pinned ? "已置顶该条记录" : "已取消置顶", tone: .neutral)
         Task { _ = try? await coordinator.togglePinAndSync(id: item.id); await reload() }
@@ -1045,8 +1107,9 @@ final class MacAppViewModel {
     func delete(_ item: ClipItem) {
         guard item.canUseContent() else { return }
         if rt.recentlyCopiedItemID == item.id { rt.recentlyCopiedItemID = nil }
-        rt.copiedRowSlots.removeValue(forKey: item.id); rt.pendingAutoWriteMediaSourceByItemID.removeValue(forKey: item.id)
-        if rt.pendingManualPullMediaItemID == item.id { rt.pendingManualPullMediaItemID = nil }
+        rt.copiedRowSlots.removeValue(forKey: item.id)
+        if rt.pendingMediaWrite?.id == item.id { rt.pendingMediaWrite = nil }
+        if rt.historySelection == item.id { rt.historySelection = nil }
         var next = items; next.removeAll { $0.id == item.id }
         MacClipMotion.run(.fluid) { items = next }; setStatus("已删除记录", tone: .neutral)
         Task {
@@ -1088,6 +1151,8 @@ final class MacAppViewModel {
         if next != items { MacClipMotion.run(.fluid) { items = next } }
     }
     func refreshRuntimeStatus() async {
+        let denied = monitor.automaticReadDenied
+        if automaticReadDenied != denied { automaticReadDenied = denied }
         let nextStatus = await coordinator.runtimeStatus(), nextFP = crypto.roomFingerprint()
         let nextDiag = if let ck = cloudKitTransport { await ck.diagnostics() } else { disabledICloudDiagnostics }
         if runtimeStatus != nextStatus { MacClipMotion.run(.smooth) { runtimeStatus = nextStatus } }
@@ -1129,8 +1194,18 @@ final class MacAppViewModel {
     }
     private func startCurrentCoordinator() async {
         let coord = coordinator, ck = cloudKitTransport
-        await coord.setOnRemoteItemReceivedWithSource { [weak self] item, ch, src in await self?.handleRemoteItem(item, via: ch, source: src) }
-        await coord.setOnDiagnosticEvent { [weak self] ev in await self?.handleDiagnosticEvent(ev) }
+        let generation = rt.coordinatorGeneration
+        await coord.setOnLatestRequest { [weak self] in
+            await self?.monitor.latestCopyStamp()
+        }
+        await coord.setOnRemoteItemReceivedWithSource { [weak self] item, ch, src in
+            guard let self, await self.rt.coordinatorGeneration == generation else { return }
+            await self.handleRemoteItem(item, via: ch, source: src)
+        }
+        await coord.setOnDiagnosticEvent { [weak self] ev in
+            guard let self, await self.rt.coordinatorGeneration == generation else { return }
+            await self.handleDiagnosticEvent(ev)
+        }
         if let ck {
             await ck.setOnCleanupPolicySynced { [weak self] p in await MainActor.run { self?.setICloudCleanupPolicy(p, syncToCloud: false) } }
             await ck.setOnRelayURLSynced { [weak self] u in await MainActor.run { self?.applyRemoteRelayURL(u) } }
@@ -1141,33 +1216,48 @@ final class MacAppViewModel {
 
     // MARK: - Remote Delivery & Diagnostics
 
-    private func shouldAutoWriteRemoteItemToPasteboard(_ item: ClipItem, source: SyncReceiveSource, forceManualPull: Bool = false) -> Bool {
-        guard !item.isDeleted, item.canUseContent(), item.originDeviceID != deviceID else { return false }
-        if !forceManualPull && !autoWriteRemoteToPasteboard { return false }
-        if let last = rt.lastLocalUserCopyAt, last > item.createdAt { return false }
-        if source == .backfill && !forceManualPull {
-            guard Date().timeIntervalSince(item.createdAt) <= 120 else { return false }
-            if let newest = items.filter({ !$0.isDeleted && $0.id != item.id }).map(\.createdAt).max(), item.createdAt < newest { return false }
-        } else if forceManualPull {
-            if let newestLocal = items.filter({ !$0.isDeleted && $0.id != item.id && $0.originDeviceID == deviceID }).map(\.createdAt).max(), item.createdAt < newestLocal { return false }
+    private func canWrite(_ item: ClipItem, manual: Bool, expectedChangeCount: Int) -> Bool {
+        guard manual || autoWriteRemoteToPasteboard, monitor.canReplaceClipboard(expectedCount: expectedChangeCount),
+              rt.syncKeyPasteboardExport?.changeCount != expectedChangeCount else { return false }
+        let local = [rt.lastLocalUserCopyAt, monitor.lastExternalChange].compactMap { $0 }.max()
+        return item.canApplyRemoteCopy(deviceID: deviceID, lastLocalCopy: local,
+                                       lastApplied: rt.lastAppliedCopy, manual: manual)
+    }
+
+    @discardableResult
+    private func applyRemoteCopy(_ item: ClipItem, manual: Bool, expectedChangeCount: Int) async -> Bool {
+        let coord = coordinator
+        guard canWrite(item, manual: manual, expectedChangeCount: expectedChangeCount),
+              await coord.isCurrentCopy(item), coord === coordinator else { return false }
+        var imageData: Data?
+        var fileURL: URL?
+        if item.kind == .image || item.kind == .video {
+            guard let name = item.localMediaFileName, let url = mediaStore.validatedURL(for: name),
+                  FileManager.default.fileExists(atPath: url.path) else {
+                rt.pendingMediaWrite = PendingMediaWrite(id: item.id, stamp: item.copyOrder,
+                                                         changeCount: expectedChangeCount, manual: manual)
+                return false
+            }
+            fileURL = url
+            if item.kind == .image {
+                imageData = await loadImageOffMainThread(at: url)
+                guard imageData != nil, await coord.isCurrentCopy(item) else { return false }
+            }
         }
+        guard coord === coordinator, canWrite(item, manual: manual, expectedChangeCount: expectedChangeCount) else { return false }
+        let written: Bool
+        if let fileURL { written = monitor.writeMediaLocally(imageData: imageData, fileURL: fileURL) }
+        else if let text = item.text { written = monitor.writeTextLocally(text) }
+        else { return false }
+        guard written else { return false }
+        rt.lastAppliedCopy = item.copyOrder
+        rt.pendingMediaWrite = nil
+        rt.historySelection = nil
+        activeLocalPasteboardHash = item.contentHash
+        await coord.didApplyCopy(item)
         return true
     }
-    @discardableResult
-    private func writeRemoteItemToPasteboard(_ item: ClipItem) async -> Bool {
-        guard !item.isDeleted, item.canUseContent() else { return false }
-        if item.kind == .image || item.kind == .video {
-            guard let name = item.localMediaFileName else { return false }
-            let url = mediaStore.fileURL(for: name)
-            guard FileManager.default.fileExists(atPath: url.path) else { return false }
-            let image = item.kind == .image ? await loadImageOffMainThread(at: url) : nil
-            guard item.canUseContent() else { return false }
-            await coordinator.suppressLocalEcho(for: item); monitor.writeMediaLocally(image: image, fileURL: url)
-            activeLocalPasteboardHash = item.contentHash; return true
-        }
-        guard let text = item.text else { return false }
-        await coordinator.suppressLocalEcho(for: item); monitor.writeTextLocally(text); activeLocalPasteboardHash = item.contentHash; return true
-    }
+
     private func handleDiagnosticEvent(_ event: SyncDiagnosticEvent) async {
         switch event {
         case .decryptionFailed:
@@ -1175,42 +1265,44 @@ final class MacAppViewModel {
             setStatus("收到设备消息但密钥不一致，请在设置中同步口令/密钥", tone: .warning)
         case .mediaReady(let itemID, let localFileName):
             await reload()
-            guard let item = items.first(where: { $0.id == itemID }), item.canUseContent(), item.localMediaFileName == localFileName else { return }
-            let isManual = (rt.pendingManualPullMediaItemID == itemID); if isManual { rt.pendingManualPullMediaItemID = nil }
-            let src = rt.pendingAutoWriteMediaSourceByItemID.removeValue(forKey: itemID) ?? .realtime
-            let newestID = items.filter { !$0.isDeleted }.max(by: { $0.createdAt < $1.createdAt })?.id
-            if (isManual || newestID == itemID), shouldAutoWriteRemoteItemToPasteboard(item, source: src, forceManualPull: isManual),
-               await writeRemoteItemToPasteboard(item) {
+            guard let pending = rt.pendingMediaWrite, pending.id == itemID,
+                  let item = try? await store.item(id: itemID, includeDeleted: false),
+                  item.copyOrder == pending.stamp, item.localMediaFileName == localFileName else { return }
+            rt.pendingMediaWrite = nil
+            if await applyRemoteCopy(item, manual: pending.manual, expectedChangeCount: pending.changeCount) {
                 setStatus("远程媒体已下载完成，可直接 Cmd+V 粘贴", tone: .success, autoResetSuccess: true)
-            } else { setStatus("远程媒体已缓存到本地历史", tone: .success, autoResetSuccess: true) }
-        case .mediaTransferFailed(_, let reason): setStatus("媒体传输失败：\(reason)", tone: .warning)
+            }
+        case .mediaTransferFailed(let id, let reason):
+            if rt.pendingMediaWrite?.id == id { rt.pendingMediaWrite = nil }
+            setStatus("媒体传输失败：\(reason)", tone: .warning)
         case .ocrCompleted: await reload()
         }
     }
+
     private func handleRemoteItem(_ item: ClipItem, via channel: SyncChannelKind, source: SyncReceiveSource) async {
-        if item.isDeleted { await reload(); await refreshRuntimeStatus(); return }
+        if item.isDeleted { await reload(); return }
         guard item.canUseContent() else { return }
-        pulseRecentRemoteDelivery()
         if keyMismatchWarning { MacClipMotion.run(.snappy) { keyMismatchWarning = false } }
-        if rt.isManualPullInProgress { if item.originDeviceID != deviceID { rt.manualPullImportedItems.append(item) }; return }
-        let shouldWrite = shouldAutoWriteRemoteItemToPasteboard(item, source: source, forceManualPull: false)
-        if item.kind == .image || item.kind == .video {
-            let label = item.kind == .video ? "视频" : "图片"
-            if item.localMediaFileName != nil {
-                if shouldWrite, await writeRemoteItemToPasteboard(item) {
-                    setStatus("刚经 \(channel.displayName) 收到\(label)（来自 \(item.originDeviceName)）", tone: .success, autoResetSuccess: true)
-                } else { setStatus("已同步来自 \(item.originDeviceName) 的\(label)到历史", tone: .neutral) }
-            } else {
-                if rt.pendingAutoWriteMediaSourceByItemID.count > 64 { rt.pendingAutoWriteMediaSourceByItemID.removeAll(keepingCapacity: true) }
-                rt.pendingAutoWriteMediaSourceByItemID[item.id] = source
-                if source == .realtime || shouldWrite { setStatus("收到来自 \(item.originDeviceName) 的\(item.kind == .video ? "视频" : "大图")，正在解密下载…", tone: .progress) }
-            }
-        } else if item.text != nil {
-            if shouldWrite, await writeRemoteItemToPasteboard(item) {
-                setStatus("刚经 \(channel.displayName) 收到来自 \(item.originDeviceName)", tone: .success, autoResetSuccess: true)
-            } else { setStatus("已同步来自 \(item.originDeviceName) 的\(source == .realtime ? "内容到历史" : "历史记录")", tone: .neutral) }
+        if rt.isManualPullInProgress, source == .backfill {
+            if item.copiedByDeviceID != deviceID { rt.manualPullImportedItems.append(item) }
+            return
         }
-        await reload(); await refreshRuntimeStatus()
+        let count = monitor.changeCount
+        let applied = await applyRemoteCopy(item, manual: false, expectedChangeCount: count)
+        if applied {
+            pulseRecentRemoteDelivery()
+            let type = item.kind == .video ? "视频" : (item.kind == .image ? "图片" : "内容")
+            setStatus("已通过\(channel.displayName)收到\(type)，可直接 ⌘V 粘贴", tone: .success, autoResetSuccess: true)
+        } else if rt.pendingMediaWrite?.id == item.id {
+            setStatus("正在下载远程媒体…", tone: .progress)
+        } else if source == .realtime && !autoWriteRemoteToPasteboard {
+            setStatus("已同步到历史，保留本机剪贴板", tone: .neutral)
+        }
+        if !applied, rt.pendingMediaWrite?.stamp != item.copyOrder {
+            rt.lastAppliedCopy = max(rt.lastAppliedCopy ?? "", item.copyOrder)
+        }
+        // A receipt only depends on the write. Refreshing UI and iCloud diagnostics can wait.
+        Task { await reload(); await refreshRuntimeStatus() }
     }
 }
 
@@ -1991,8 +2083,54 @@ private struct ChannelSettingCard<ExtraContent: View>: View {
     }
 }
 
+private struct MacPairingCodeView: View {
+    let viewModel: MacAppViewModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var image: CGImage?
+    @State private var loading = true
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("连接 iPhone 或 iPad").font(.headline)
+                Spacer()
+                Button("关闭") { dismiss() }.controlSize(.small)
+            }
+            if let image {
+                Image(decorative: image, scale: 1)
+                    .interpolation(.none).resizable().scaledToFit()
+                    .frame(width: 200, height: 200)
+                    .padding(18).background(.white, in: RoundedRectangle(cornerRadius: 12))
+                    .privacySensitive()
+                    .accessibilityLabel("设备配对二维码")
+                Text("在手机打开「剪存 → 设置 → 快捷接力 → 连接 Mac」扫码。")
+                    .font(.callout)
+                Label("配对码包含同步密钥，请只让自己的设备扫描。", systemImage: "lock.fill")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else if loading {
+                ProgressView().frame(height: 200)
+            } else {
+                Text("无法生成配对码，请检查同步设置或使用口令配对。")
+            }
+        }
+        .multilineTextAlignment(.center)
+        .frame(width: 256).padding(16)
+        .task(id: viewModel.roomFingerprint) {
+            loading = true
+            image = nil
+            let generated = await viewModel.makePairingCode()
+            guard !Task.isCancelled else { return }
+            image = generated
+            loading = false
+            do { try await Task.sleep(for: .seconds(120)) } catch { return }
+            dismiss()
+        }
+    }
+}
+
 private struct MacSyncSettingsView: View {
     @Bindable var viewModel: MacAppViewModel
+    @State private var showingPairingCode = false
     @State private var showDebugSection = false
     @State private var expandedChannels: Set<SyncChannelKind> = []
     @Environment(\.accessibilityReduceMotion) private var reduce
@@ -2088,6 +2226,10 @@ private struct MacSyncSettingsView: View {
                     statusLabel: viewModel.isMonitoring ? "已开启" : "已关闭", statusColor: viewModel.isMonitoring ? .green : .secondary,
                     isOn: Binding(get: { viewModel.isMonitoring }, set: { viewModel.setAutoSyncLocalCopies($0) }), hasInlineExtraContent: false
                 )
+                if viewModel.isMonitoring && viewModel.automaticReadDenied {
+                    Label("系统已阻止自动读取。请在系统设置中允许剪存访问剪贴板，再重新复制。", systemImage: "hand.raised")
+                        .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                }
                 ChannelSettingCard(
                     icon: "doc.on.clipboard", title: "自动写入本机剪贴板",
                     subtitle: viewModel.autoWriteRemoteToPasteboard ? "收到其他设备新内容后自动写入，可直接 Cmd+V" : "仅保存到历史列表，不自动覆盖当前剪贴板",
@@ -2176,7 +2318,17 @@ private struct MacSyncSettingsView: View {
                 }
                 .buttonStyle(.macTactile(tint: fpCopied ? .green : .accentColor, radius: 5, hPad: 5, vPad: 2)).macAnim(.snappy, value: fpCopied, reduce: reduce)
             }
-            Text("确保 Mac 与手机/iPad 的「房间指纹」一致即可秒传文字、图片和视频。").font(.caption2).foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Button { showingPairingCode = true } label: {
+                    Label("显示配对码", systemImage: "qrcode")
+                }
+                .buttonStyle(.macAction())
+                .popover(isPresented: $showingPairingCode) {
+                    MacPairingCodeView(viewModel: viewModel)
+                }
+                Text("在手机的「快捷接力」中扫码连接。")
+                    .font(.caption2).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 6) {
                 SecureField("输入自定义同步口令", text: $viewModel.passphraseInput).macInputField().onSubmit { viewModel.applyPassphrase() }
                 Button { viewModel.applyPassphrase() } label: { MacSpinnerLabel(isBusy: viewModel.isApplyingPassphrase, busyText: "派生中", idleText: "应用口令") }

@@ -23,17 +23,23 @@ public struct MediaFileStore: Sendable {
 
     public func validatedURL(for fileName: String) -> URL? {
         let trimmed = fileName.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), trimmed != ".", trimmed != ".." else { return nil }
-        let candidate = baseDirectory.appendingPathComponent(trimmed, isDirectory: false).standardizedFileURL
-        let basePath = baseDirectory.path.hasSuffix("/") ? baseDirectory.path : baseDirectory.path + "/"
-        return candidate.path.hasPrefix(basePath) ? candidate : nil
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains("\\"), !trimmed.contains("\0"),
+              trimmed != ".", trimmed != ".." else { return nil }
+        // Standardizing an existing file can rewrite /private/var to /var while the base still
+        // has its original spelling. Validate a single literal component and reject symlinks.
+        let candidate = baseDirectory.appendingPathComponent(trimmed, isDirectory: false)
+        guard candidate.lastPathComponent == trimmed,
+              (try? candidate.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) != true else { return nil }
+        return candidate
     }
 
     public func fileURL(for fileName: String) -> URL {
         validatedURL(for: fileName) ?? baseDirectory.appendingPathComponent("invalid-\(UUID().uuidString).bin", isDirectory: false)
     }
 
-    public func loadData(fileName: String) -> Data? { validatedURL(for: fileName).flatMap { try? Data(contentsOf: $0) } }
+    public func loadData(fileName: String) -> Data? {
+        validatedURL(for: fileName).flatMap { try? Data(contentsOf: $0, options: .mappedIfSafe) }
+    }
     public func exists(fileName: String) -> Bool { validatedURL(for: fileName).map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
     public func delete(fileName: String) { if let url = validatedURL(for: fileName) { try? FileManager.default.removeItem(at: url) } }
 

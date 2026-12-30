@@ -15,6 +15,14 @@ public struct RelayBlobClient: Sendable {
         return URLSession(configuration: c)
     }()
 
+    /// A short-lived extension cannot wait for a desktop-sized media transfer timeout.
+    static let handoffSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.waitsForConnectivity = false
+        configuration.timeoutIntervalForResource = 6
+        return URLSession(configuration: configuration)
+    }()
+
     public init?(relayBaseURL: URL, roomAuthToken: String? = nil, session: URLSession = RelayBlobClient.fastSession) {
         guard session.configuration.identifier == nil, var c = RelayEndpoint.validatedComponents(for: relayBaseURL) else { return nil }
         switch c.scheme { case "wss", "https": c.scheme = "https"; case "ws", "http": c.scheme = "http"; default: return nil }

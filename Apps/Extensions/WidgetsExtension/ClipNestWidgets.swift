@@ -9,7 +9,7 @@ private struct ClipWidgetEntry: TimelineEntry {
 
     var visibleItems: [ClipItem] {
         let now = max(date, Date())
-        return items.filter { $0.canUseContent(at: now) }.sorted { $0.createdAt > $1.createdAt }
+        return items.filter { $0.canUseContent(at: now) }.sorted { ClipItem.copiedEarlier($1, $0) }
     }
 }
 
@@ -29,7 +29,7 @@ private struct ClipWidgetProvider: TimelineProvider {
     func getSnapshot(in context: Context, completion: @escaping @Sendable (ClipWidgetEntry) -> Void) {
         if context.isPreview { completion(placeholder(in: context)); return }
         Task {
-            let items = (try? await Self.store.list(limit: 8, query: nil, pinnedOnly: false)) ?? []
+            let items = (try? await Self.store.newestItems(limit: 8)) ?? []
             completion(ClipWidgetEntry(date: Date(), items: items))
         }
     }
@@ -40,12 +40,12 @@ private struct ClipWidgetProvider: TimelineProvider {
             return
         }
         Task {
-            let items = (try? await Self.store.list(limit: 20, query: nil, pinnedOnly: false)) ?? []
+            let items = (try? await Self.store.newestItems(limit: 20)) ?? []
             let now = Date()
             let dates = [now] + Set(items.compactMap(\.expiresAt).filter { $0 > now }).sorted()
             var entries: [ClipWidgetEntry] = []
             for date in dates {
-                let visible = Array(items.filter { $0.canUseContent(at: date) }.sorted { $0.createdAt > $1.createdAt }.prefix(8))
+                let visible = Array(items.filter { $0.canUseContent(at: date) }.sorted { ClipItem.copiedEarlier($1, $0) }.prefix(8))
                 if entries.last?.items.map(\.id) != visible.map(\.id) {
                     entries.append(ClipWidgetEntry(date: date, items: visible))
                 }
@@ -184,23 +184,42 @@ struct ClipNestQuickSyncWidget: Widget {
     }
 }
 
+private struct HandoffStatusProvider: ControlValueProvider {
+    let previewValue = HandoffControlStatus.ready
+    func currentValue() async throws -> HandoffControlStatus { .current }
+}
+
+struct SmartHandoffControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(kind: SmartHandoffIntent.controlKind, provider: HandoffStatusProvider()) { status in
+            ControlWidgetButton("智能接力", action: SmartHandoffIntent()) { active in
+                Image(systemName: status.symbol)
+                if active { Text("正在接力…") }
+                else if status != .ready { Text(status.title) }
+            }
+        }
+        .displayName("智能接力")
+        .description("一键与 Mac 互传文字、链接和图片。先在「设置」中允许剪存从其他 App 粘贴。")
+    }
+}
+
 struct PushClipboardControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "app.fawen.clipnest.control.push") {
-            ControlWidgetButton(action: SaveClipboardIntent()) { Label("上传剪贴板", systemImage: "arrow.up") }
+            ControlWidgetButton(action: SmartHandoffIntent(direction: .send)) { Label("发到 Mac", systemImage: "arrow.up") }
         }
-        .displayName("上传剪贴板到电脑")
-        .description("打开剪存并将当前系统剪贴板加密同步到 Mac / iPad。")
+        .displayName("发到 Mac")
+        .description("将当前剪贴板加密同步到 Mac 或 iPad。需要允许剪存从其他 App 粘贴。")
     }
 }
 
 struct PullClipboardControl: ControlWidget {
     var body: some ControlWidgetConfiguration {
         StaticControlConfiguration(kind: "app.fawen.clipnest.control.pull") {
-            ControlWidgetButton(action: PullLatestClipIntent()) { Label("刷新剪贴板", systemImage: "arrow.clockwise") }
+            ControlWidgetButton(action: SmartHandoffIntent(direction: .pull)) { Label("从 Mac 取回", systemImage: "arrow.down") }
         }
-        .displayName("免打开刷新最新剪贴板")
-        .description("后台静默拉取其他设备最新复制的内容并写入本机剪贴板。")
+        .displayName("从 Mac 取回")
+        .description("将对方当前的文字、链接或图片拷贝到本机剪贴板。")
     }
 }
 
@@ -208,6 +227,7 @@ struct PullClipboardControl: ControlWidget {
 struct ClipNestWidgetBundle: WidgetBundle {
     var body: some Widget {
         ClipNestQuickSyncWidget()
+        SmartHandoffControl()
         PushClipboardControl()
         PullClipboardControl()
     }

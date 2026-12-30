@@ -57,8 +57,45 @@ private actor LegacyEventRecorder {
 
 @Suite("Sync Strategy, Dedup, Echo Suppression & Device Filtering Tests")
 struct SyncStrategyAndDeviceFilterTests {
+    @Test("A B A is three gestures, two rows. A delayed pin and replay cannot become a new copy")
+    func copyOrderAcrossStores() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let crypto = E2EECrypto(keyProvider: InMemoryKeyProvider())
+        let network = CapturingTransport(channel: .lan)
+        let db = root.appendingPathComponent("source.sqlite")
+        let source = SQLiteClipStore(databaseURL: db)
+        let mac = SyncCoordinator(deviceID: "mac", deviceName: "Mac", store: source, crypto: crypto, lanTransport: network)
+        let first = try await mac.captureLocalText("A")
+        let second = try await mac.captureLocalText("B")
+        let third = try await mac.captureLocalText("A")
+        #expect(first.item.id == third.item.id)
+        #expect(ClipItem.copiedEarlier(second.item, third.item))
+        _ = try await mac.togglePinAndSync(id: second.item.id)
+        let sent = await network.sentEnvelopes
+        try #require(sent.count == 4)
+        await source.close()
+        #expect(try await SQLiteClipStore(databaseURL: db).newestItems(limit: 1).first?.id == first.item.id)
+        let stores: [any ClipStore] = [
+            InMemoryClipStore(), FileClipStore(fileURL: root.appendingPathComponent("history.json")),
+            SQLiteClipStore(databaseURL: root.appendingPathComponent("shared.sqlite"))
+        ]
+        for store in stores {
+            let phone = SyncCoordinator(deviceID: "phone", deviceName: "iPhone", store: store, crypto: crypto)
+            let recorded = SourceEventRecorder()
+            await phone.setOnRemoteItemReceivedWithSource { await recorded.record($0, channel: $1, source: $2) }
+            for n in [0, 1, 2, 3, 1, 0] { _ = await phone.handleIncoming(envelope: sent[n], via: .lan) }
+            let all = try await store.list(limit: nil, query: nil, pinnedOnly: false)
+            #expect(all.count == 2)
+            #expect(all.first?.id == second.item.id)
+            #expect(all.first?.isPinned == true)
+            #expect(try await store.newestItems(limit: 1).first?.id == first.item.id)
+            #expect(await recorded.entries.filter { $0.source == .realtime }.map(\.item.text) == ["A", "B", "A"])
+        }
+    }
 
-    // MARK: - 1. Device Listing & Filtering across InMemory, File, SQLite (incl. v2->v3 migration & warm snapshot)
+
+    // MARK: - 1. Device Listing & Filtering across InMemory, File, SQLite (incl. v2->v4 migration & warm snapshot)
 
     @Test("listDevices and originDeviceID filtering work identically across InMemory, File, and SQLite stores")
     func deviceListingAndFilteringAcrossAllStores() async throws {
@@ -170,7 +207,7 @@ struct SyncStrategyAndDeviceFilterTests {
         }
     }
 
-    @Test("SQLiteClipStore upgrades v2 database to v3, creates idx_clips_device_list_order, and supports cold shared snapshot reads")
+    @Test("SQLiteClipStore upgrades v2 database to v4, creates idx_clips_device_list_order, and supports cold shared snapshot reads")
     func sqliteV2ToV3MigrationAndWarmSnapshot() async throws {
         let tempDir = try makeTempDirectory()
         defer { try? FileManager.default.removeItem(at: tempDir) }
@@ -238,7 +275,7 @@ struct SyncStrategyAndDeviceFilterTests {
         await store.close()
         await secondStore.close()
 
-        // Inspect user_version == 3 and index existence directly in SQLite
+        // Inspect the migrated version and index directly in SQLite.
         var inspectDB: OpaquePointer?
         #expect(sqlite3_open(dbURL.path, &inspectDB) == SQLITE_OK)
         let inspect = try #require(inspectDB)
@@ -247,7 +284,7 @@ struct SyncStrategyAndDeviceFilterTests {
         var versionStmt: OpaquePointer?
         #expect(sqlite3_prepare_v2(inspect, "PRAGMA user_version;", -1, &versionStmt, nil) == SQLITE_OK)
         #expect(sqlite3_step(versionStmt) == SQLITE_ROW)
-        #expect(sqlite3_column_int(versionStmt, 0) == 3)
+        #expect(sqlite3_column_int(versionStmt, 0) == 4)
         sqlite3_finalize(versionStmt)
 
         var idxStmt: OpaquePointer?
