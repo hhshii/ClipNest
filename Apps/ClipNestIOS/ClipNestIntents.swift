@@ -90,7 +90,7 @@ extension ClipNestIntentHelper {
 struct SmartHandoffIntent: AppIntent {
     static let controlKind = "app.fawen.clipnest.control.handoff"
     static let title: LocalizedStringResource = "智能接力"
-    static let description = IntentDescription("与 Mac 双向收发剪贴板。两端都有更新时保留两边内容。请先在系统设置中允许剪存从其他 App 粘贴。")
+    static let description = IntentDescription("自动发送或取回剪贴板内容。两端都有新内容时分别保留。请先在系统设置中允许从其他 App 粘贴。")
     static let authenticationPolicy: IntentAuthenticationPolicy = .requiresLocalDeviceAuthentication
     static let openAppWhenRun = false
     @available(iOS 26.0, *)

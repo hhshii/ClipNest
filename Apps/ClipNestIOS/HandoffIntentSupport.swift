@@ -11,8 +11,8 @@ enum HandoffDirection: String, AppEnum {
     static let typeDisplayRepresentation: TypeDisplayRepresentation = "接力方式"
     static let caseDisplayRepresentations: [Self: DisplayRepresentation] = [
         .smart: "智能收发",
-        .send: "发送到 Mac",
-        .pull: "从 Mac 取回",
+        .send: "发送到电脑",
+        .pull: "从电脑取回",
         .sendChanges: "仅发送本机变化",
         .pullUpdates: "仅取回远端更新",
     ]
